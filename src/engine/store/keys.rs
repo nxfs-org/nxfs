@@ -52,6 +52,13 @@ impl<D: BlockDevice> Store<D> {
     /// The same for a `root` that has no changes: an open transaction, which
     /// has those of others, goes on.
     pub(crate) fn forget_keys(&mut self, root: u64) {
+        if self
+            .check_pin
+            .as_ref()
+            .is_some_and(|p| p.unlocked_roots.contains(&root))
+        {
+            self.revoke_check_pin(check_pin::CheckAbort::StateChanged);
+        }
         if let Some(keys) = self.crypt_keys.as_mut() {
             keys.remove(&root);
             if keys.is_empty() {

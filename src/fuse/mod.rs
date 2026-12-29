@@ -22,6 +22,8 @@ use nxfs::engine::fs::{
     RECLAIM_ITEMS_PER_TXN, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
     SetAttr, Strip, SubvolInfo, Volume,
 };
+use nxfs::engine::fsck::{CheckOptions, format_report};
+use nxfs::engine::fsck_online::OnlineCheckCursor;
 use nxfs::engine::send::{SendCursor, SendOptions};
 use nxfs::storage::BlockDevice;
 use std::collections::{HashMap, HashSet, VecDeque};

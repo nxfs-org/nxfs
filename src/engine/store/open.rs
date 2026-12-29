@@ -383,6 +383,9 @@ impl<D: BlockDevice> Store<D> {
             pool_chunks: Vec::new(),
             pool_blocked: RangeSet::default(),
             crypt_keys: None,
+            check_pin: None,
+            next_pin_id: 0,
+            last_pin_abort: None,
         })
     }
 

@@ -9,7 +9,7 @@ use super::pool::{Gone, remember};
 use super::pool_copy::{Goal, Mended};
 use super::*;
 use crate::engine::pool::{MemberState, Pool, moved_item};
-use crate::engine::store::{MODE_DEVICE, MODE_META};
+use crate::engine::store::{CheckAbort, MODE_DEVICE, MODE_META};
 use crate::format::items::device::MigrateMut;
 
 /// How far the removal of a member has come.
@@ -434,6 +434,8 @@ impl<M: BlockDevice> Volume<Pool<M>> {
         let key = c.ok_or(NxfsError::Corrupted)?.key();
         let old = self.store.get(DEVICE_TREE, &key)?;
         let item = moved_item(&old.ok_or(NxfsError::Corrupted)?, mv)?;
+        // (Only what is in use has been copied, not what an online check still reads.)
+        self.store.revoke_check_pin(CheckAbort::StateChanged);
         let (before, generation) = (self.store.dev.before(), self.store.generation());
         let chunk = self.store.dev.switch(mv, &item)?;
         let done = self.store.change_device_tree(self.now, &|store| {

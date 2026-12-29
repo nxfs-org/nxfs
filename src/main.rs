@@ -104,6 +104,7 @@ Usage (IMG = an image, a device, or pool members as a,b,c):
                                         loaders (no compression, no pool)
                                         --force: overwrite existing content
   nxfs fsck <IMG> [--unlock ...]        read-only check
+  nxfs fsck --online <MOUNT>            read-only metadata check of a mounted volume
   nxfs repair <IMG> [--raise-refcounts] [--trust-data] [--salvage] [--drop-tree=<number>] [--unlock ...]
   nxfs statfs <IMG>
   nxfs features <IMG>                   list the features required to open the volume
@@ -219,9 +220,59 @@ fn run() -> Result<(), String> {
         "version" | "--version" | "-V" => println!("nxfs {}", env!("CARGO_PKG_VERSION")),
         "mkfs" => cmd_mkfs(rest)?,
         "fsck" => {
+            if rest.first().map(String::as_str) == Some("--online") {
+                if let Some(opt) = rest.get(2) {
+                    if opt.starts_with("--unlock")
+                        || opt == "--key-file"
+                        || opt == "--passphrase"
+                        || opt == "--passphrase-fd"
+                        || opt == "--recovery-key"
+                    {
+                        return Err(
+                            "nxfs fsck --online: --unlock is not used online; locked encrypted subvolumes are checked from their open headers and unlocked ones from the mount"
+                                .into(),
+                        );
+                    }
+                    return Err(format!(
+                        "nxfs fsck --online: unexpected argument {opt}\n{USAGE}"
+                    ));
+                }
+                let wish = WISH.get();
+                if wish.is_some_and(|w| w.degraded || w.part.is_some()) {
+                    return Err(
+                        "nxfs fsck --online: --degraded and --part do not apply to a mounted volume"
+                            .into(),
+                    );
+                }
+                let mount = rest.get(1).map(String::as_str).ok_or_else(|| {
+                    format!("nxfs fsck --online requires a mountpoint or control socket\n{USAGE}")
+                })?;
+                let mut stream = ctl::connect(mount)?;
+                ctl::write_request(&mut stream, &["fsck"])
+                    .map_err(|e| format!("write control request: {e}"))?;
+                let mut out = io::stdout();
+                let (errno, msg) = ctl::read_stream_chunks(&mut stream, |chunk| {
+                    out.write_all(chunk)
+                        .map_err(|e| format!("write stdout: {e}"))
+                })?;
+                let _ = out.flush();
+                if errno != 0 {
+                    return Err(if msg.is_empty() {
+                        format!("nxfs fsck --online: failed (errno {errno})")
+                    } else {
+                        msg
+                    });
+                }
+                return Ok(());
+            }
             let mut unlock = Vec::new();
             let mut i = 1;
             while i < rest.len() {
+                if rest[i] == "--online" {
+                    return Err(format!(
+                        "nxfs fsck: --online must come before <MOUNT>\n{USAGE}"
+                    ));
+                }
                 if !crypt_cli::parse_unlock(rest, &mut i, &mut unlock)? {
                     return Err(format!("unknown option {}\n{USAGE}", rest[i]));
                 }

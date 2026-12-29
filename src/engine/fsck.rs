@@ -96,7 +96,7 @@ pub(crate) struct DamagedNode {
 }
 
 /// A node with `error`, in one word. (A read error is not damage: REPAIR 1.)
-fn what_it_is(error: NxfsError) -> &'static str {
+pub(super) fn what_it_is(error: NxfsError) -> &'static str {
     match error {
         NxfsError::Io => "unreadable",
         _ => "damaged",
@@ -106,7 +106,7 @@ fn what_it_is(error: NxfsError) -> &'static str {
 /// Most problems a report records; the others are only counted, so that a badly
 /// damaged volume cannot fill the memory.
 pub const MAX_PROBLEMS: usize = 1000;
-const MAX_DAMAGED_NODES: usize = 64;
+pub(super) const MAX_DAMAGED_NODES: usize = 64;
 /// Most files with damaged data that a report names.
 pub(crate) const MAX_DAMAGED_FILES: usize = 1000;
 
@@ -243,6 +243,57 @@ impl Report {
     }
 }
 
+/// Format a check report identically to CLI output (`no_std`).
+pub fn format_report(report: &Report) -> String {
+    use core::fmt::Write as _;
+    let mut out = String::new();
+    for (i, p) in report.problems.iter().enumerate() {
+        if report.no_memory {
+            let _ = writeln!(out, "error: {p}");
+            continue;
+        }
+        match report.severity(i) {
+            Severity::Leak => {
+                let _ = writeln!(out, "leak: {p}");
+            }
+            Severity::Corruption => {
+                let _ = writeln!(out, "CORRUPT: {p}");
+            }
+        }
+    }
+    if report.suppressed > 0 {
+        let _ = writeln!(out, "... {} more problem(s) not shown", report.suppressed);
+    }
+    for p in &report.pending {
+        let _ = writeln!(out, "pending: {p}");
+    }
+    for n in &report.notes {
+        let _ = writeln!(out, "note: {n}");
+    }
+    if let Some(g) = report.fallback_from {
+        let _ = writeln!(
+            out,
+            "WARNING: newest commit (generation {g}) cannot be read or has damaged trees; \
+             checked an older commit, read-only"
+        );
+    }
+    if !report.older_slots.is_empty() {
+        let _ = writeln!(out, "older commit slots: {:?}", report.older_slots);
+    }
+    if report.no_memory {
+        let _ = writeln!(out, "nxfs fsck: not complete");
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "nxfs fsck: {} corruption finding(s), {} leak(s), {} pending",
+        report.count(Severity::Corruption),
+        report.count(Severity::Leak),
+        report.pending.len()
+    );
+    out
+}
+
 /// Every tree: those whose roots are in the commit slot, and those that the root
 /// tree has. The subvolumes of which a part is given back come last: if one shares a node
 /// with another tree, all of that node counts, not only what the deletion has left.
@@ -294,7 +345,7 @@ fn check_device_tree<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
         },
     );
     if let Some(p) = s.dev.pool() {
-        for what in p.check(&s.slot_bytes, &items) {
+        for what in p.check(&s.slot_bytes, &items, &[]) {
             r.bad(format!("device tree: {what}"));
         }
     }
@@ -323,7 +374,7 @@ fn read_device<D: BlockDevice>(s: &Store<D>, i: usize, b: u64, buf: &mut [u8; BL
 /// The three labels of each device: good, and the same but for their places
 /// (FORMAT 2).
 #[inline(never)]
-fn check_labels<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
+pub(super) fn check_labels<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
     let mut first = [0u8; BLOCK];
     let mut buf = [0u8; BLOCK];
     for (i, (name, total)) in devices(s).into_iter().enumerate() {
@@ -358,7 +409,7 @@ fn check_labels<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
 
 /// Numbers in the slot that follow from items: use counts of features and the
 /// flag for unfinished work.
-fn check_uses(
+pub(super) fn check_uses(
     slot: &CommitSlot,
     lz4: Option<u64>,
     subvols: &BTreeMap<u64, SubvolMeta>,
@@ -396,7 +447,7 @@ fn check_uses(
 /// A copy of a commit slot that cannot be read: the other one is the only one left
 /// of that commit, or a newer commit may be there.
 #[inline(never)]
-fn check_slots_readable<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
+pub(super) fn check_slots_readable<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
     let mut buf = [0u8; BLOCK];
     for (i, (name, total)) in devices(s).into_iter().enumerate() {
         for b in (0..RING_SLOTS).flat_map(|k| slot_blocks(total, k)) {
@@ -410,7 +461,7 @@ fn check_slots_readable<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
 /// What a volume that has grown says about its old ends, and that nothing stands there
 /// (FORMAT 3.3).
 #[inline(never)]
-fn check_old_ends<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
+pub(super) fn check_old_ends<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
     if s.old_sizes_damaged() {
         r.bad(format!(
             "commit slot: {}",
@@ -513,7 +564,7 @@ fn window_items<D: BlockDevice>(
 
 /// What one encryption root has under `T_CRYPT_ROOT` in the root tree.
 #[derive(Default)]
-struct CryptRootCheck {
+pub(super) struct CryptRootCheck {
     has_header: bool,
     /// Items at the offsets of slots, whatever is in them.
     slot_items: usize,
@@ -527,7 +578,7 @@ struct CryptRootCheck {
 /// Validate one `(root_id, T_CRYPT_ROOT, offset)` item and record it into
 /// `crypt_roots`. Kept out-of-line so plain `check()` stack frames stay small.
 #[inline(never)]
-fn check_crypt_root_item(
+pub(super) fn check_crypt_root_item(
     k: Key,
     v: &[u8],
     crypt_roots: &mut BTreeMap<u64, CryptRootCheck>,
@@ -596,7 +647,7 @@ fn check_crypt_root_item(
 
 /// Finish cross-item validation of all encryption roots recorded in `ROOT_TREE`.
 #[inline(never)]
-fn finish_crypt_root_checks(
+pub(super) fn finish_crypt_root_checks(
     crypt_roots: &BTreeMap<u64, CryptRootCheck>,
     subvols: &BTreeMap<u64, SubvolMeta>,
     unlocked_encrypted: &BTreeSet<u64>,
@@ -675,9 +726,9 @@ fn finish_crypt_root_checks(
 
 /// Summary of one `T_SUBVOL` item kept for structural checks.
 #[derive(Clone, Copy)]
-struct SubvolMeta {
-    flags: u32,
-    root: TreePtr,
+pub(super) struct SubvolMeta {
+    pub(super) flags: u32,
+    pub(super) root: TreePtr,
 }
 
 /// One item of a subvolume, right in itself.
@@ -1459,23 +1510,23 @@ struct TagWalkState<'a> {
 
 /// The numbers of the slot about trees (FORMAT 3.1), as the check finds them.
 #[derive(Default)]
-struct SeenCounts {
+pub(super) struct SeenCounts {
     /// Volume tree -> its nodes, if all of it could be read.
-    nodes: BTreeMap<u64, Option<u64>>,
-    extents: u64,
-    lz4: u64,
-    heights: [u8; 2],
+    pub(super) nodes: BTreeMap<u64, Option<u64>>,
+    pub(super) extents: u64,
+    pub(super) lz4: u64,
+    pub(super) heights: [u8; 2],
 }
 
 impl SeenCounts {
-    fn height(&mut self, tree: u64, level: u8) {
+    pub(super) fn height(&mut self, tree: u64, level: u8) {
         if !is_volume_tree(tree) {
             let h = &mut self.heights[usize::from(super::store::is_tag_tree_id(tree))];
             *h = (*h).max(level + 1);
         }
     }
 
-    fn compare(&self, slot: &TreeCounts, r: &mut Report) {
+    pub(super) fn compare(&self, slot: &TreeCounts, r: &mut Report) {
         for (said, tree) in slot.nodes.iter().zip(1u64..) {
             let there = self.nodes.get(&tree).copied().unwrap_or(Some(0));
             if there.is_some_and(|n| n != *said) {
@@ -1507,11 +1558,11 @@ impl SeenCounts {
 /// What pointers say about how full their nodes are (FORMAT 4), compared while
 /// a tree is walked. Only the pointers beside the present path are kept.
 #[derive(Default)]
-struct Fills(BTreeMap<u64, u16>);
+pub(super) struct Fills(BTreeMap<u64, u16>);
 
 impl Fills {
     /// The number in the pointer, if the node is not so full.
-    fn visit(&mut self, block: u64, n: &Node, first: bool) -> Option<u16> {
+    pub(super) fn visit(&mut self, block: u64, n: &Node, first: bool) -> Option<u16> {
         if first && let Body::Internal(children) = &n.body {
             self.0
                 .extend(children.iter().map(|(_, p)| (p.block, p.fill)));
@@ -1522,7 +1573,7 @@ impl Fills {
 
 /// Neighbours below `n`, a node of `tree`, that should be one node (SPACE 5): the
 /// first key of the left one, both blocks, and how many bytes they use.
-fn unjoined(tree: u64, n: &Node) -> impl Iterator<Item = (Key, u64, u64, usize)> {
+pub(super) fn unjoined(tree: u64, n: &Node) -> impl Iterator<Item = (Key, u64, u64, usize)> {
     let children = match &n.body {
         Body::Internal(children) if must_join(tree) => &children[..],
         _ => &[],
@@ -1561,7 +1612,7 @@ pub(crate) fn odd_nodes<D: BlockDevice>(s: &mut Store<D>, tree: u64) -> Result<[
 }
 
 /// Note what `n` says of its children in window `w`: generation and CRC.
-fn child_pointers(n: &Node, w: &Window, out: &mut BTreeMap<u64, (u64, u32)>) {
+pub(super) fn child_pointers(n: &Node, w: &Window, out: &mut BTreeMap<u64, (u64, u32)>) {
     if let Body::Internal(children) = &n.body {
         let here = children.iter().filter(|(_, p)| w.holds(p.block));
         out.extend(here.map(|(_, p)| (p.block, (p.generation, p.crc))));

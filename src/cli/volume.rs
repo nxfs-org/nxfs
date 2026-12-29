@@ -100,45 +100,7 @@ pub(super) fn split_parent<'a, D: BlockDevice>(
 }
 
 pub(super) fn print_report(report: &nxfs::engine::fsck::Report) {
-    use nxfs::engine::fsck::Severity;
-    for (i, p) in report.problems.iter().enumerate() {
-        if report.no_memory {
-            println!("error: {p}");
-            continue;
-        }
-        match report.severity(i) {
-            Severity::Leak => println!("leak: {p}"),
-            Severity::Corruption => println!("CORRUPT: {p}"),
-        }
-    }
-    if report.suppressed > 0 {
-        println!("... {} more problem(s) not shown", report.suppressed);
-    }
-    for p in &report.pending {
-        println!("pending: {p}");
-    }
-    for n in &report.notes {
-        println!("note: {n}");
-    }
-    if let Some(g) = report.fallback_from {
-        println!(
-            "WARNING: newest commit (generation {g}) cannot be read or has damaged trees; \
-             checked an older commit, read-only"
-        );
-    }
-    if !report.older_slots.is_empty() {
-        println!("older commit slots: {:?}", report.older_slots);
-    }
-    if report.no_memory {
-        println!("nxfs fsck: not complete");
-        return;
-    }
-    println!(
-        "nxfs fsck: {} corruption finding(s), {} leak(s), {} pending",
-        report.count(Severity::Corruption),
-        report.count(Severity::Leak),
-        report.pending.len()
-    );
+    print!("{}", nxfs::engine::fsck::format_report(report));
 }
 
 /// User and group of this process.

@@ -34,6 +34,8 @@ use crate::storage::BlockDevice;
 
 mod change;
 pub(crate) use change::{JOINED_FILL, must_join};
+mod check_pin;
+pub(crate) use check_pin::{CheckAbort, PinnedNodeVisit};
 mod commit;
 mod cost;
 mod data;
@@ -1756,6 +1758,10 @@ pub struct Store<D: BlockDevice> {
     /// Boxed: `Store` is moved through mount frames.
     #[allow(clippy::box_collection)]
     crypt_keys: Option<Box<BTreeMap<u64, RootSessionKeys>>>,
+    /// Active online metadata-check pin (8 bytes when idle).
+    check_pin: Option<Box<check_pin::CheckPin>>,
+    next_pin_id: u64,
+    last_pin_abort: Option<(u64, check_pin::CheckAbort)>,
 }
 
 /// Allocation zones of a pool (POOLS 3, 5.2 and 7):

@@ -622,6 +622,7 @@ impl<D> Pool<D> {
         &self,
         slot: &[u8; BLOCK_SIZE],
         items: &[(Key, Vec<u8>)],
+        made: &[ChunkItem],
     ) -> Vec<String> {
         let mut bad = Vec::new();
         let vol = pool_volume(self.label.block_group_blocks);
@@ -661,7 +662,9 @@ impl<D> Pool<D> {
         if there > 0 && is_set() == Ok(false) {
             bad.push("the feature raidz is in use, but not set in the commit slot".into());
         }
-        if tree.chunks != self.chunks || tree.moves != self.moves {
+        let is_made = |c: &ChunkItem| made.iter().any(|m| m.logical == c.logical);
+        let old = self.chunks.iter().filter(|(_, c)| !is_made(c));
+        if !tree.chunks.iter().eq(old) || tree.moves != self.moves {
             bad.push("it is not what the pool was mounted with".into());
         }
         bad

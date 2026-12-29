@@ -13,6 +13,7 @@ pub(crate) use fallible::{try_push, try_vec_from_slice};
 pub mod format;
 pub mod fs;
 pub mod fsck;
+pub mod fsck_online;
 /// Fuzz entry points (`test-internals`, hosted only).
 #[cfg(all(
     feature = "test-internals",
@@ -143,6 +144,8 @@ mod nomem_tests;
 mod numbers_tests;
 #[cfg(all(test, feature = "test-internals"))]
 mod odd_item_tests;
+#[cfg(test)]
+mod online_check_tests;
 #[cfg(test)]
 mod opening_tests;
 #[cfg(test)]

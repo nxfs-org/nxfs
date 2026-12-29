@@ -28,7 +28,7 @@ the FUSE mount on Linux. Section 5 describes the maturity of the release.
 | Discard | freed blocks are reported to the device (TRIM) |
 | Limits | volumes up to 1 EiB, files up to 8 EiB. Single-device volumes can be grown, pools can be extended with members |
 | **Maintenance** | |
-| `fsck` | complete read-only check |
+| `fsck` | complete read-only check; `fsck --online` runs a read-only metadata check on a mounted volume |
 | `repair` | corrects what can be determined with certainty; `--salvage` recovers all readable data and reports what was lost |
 | **On-disk format** | |
 | Specification | every byte is documented in [`v1/`](v1/), and an independent reader was written from the specification alone |
@@ -47,7 +47,8 @@ the FUSE mount on Linux. Section 5 describes the maturity of the release.
 
 - **A mount exposes one subvolume.** Any subvolume or snapshot can be mounted with `-o subvol=NAME` or
   `-o subvolid=N`, but two subvolumes of the same volume cannot be mounted at the same time.
-- **Check, repair and scrub require an unmounted volume.**
+- **Full check, repair and scrub require an unmounted volume.** `fsck --online` checks the metadata of a mounted volume,
+  but not names, directories and file data.
 - **Single-device volumes cannot be shrunk.** Members can be removed from a pool.
 - **Existing data is not rebalanced across new members.** As a result, adding one drive to a full mirror provides
   no additional space ([`GUIDE.md`](GUIDE.md) 6).
@@ -67,7 +68,7 @@ No release dates are given. "Existing volumes" states whether a volume created t
 | Next | Existing volumes |
 |---|---|
 | Per-file compression control (`chattr +c`) | yes |
-| Online `fsck`, followed by online `scrub` | yes |
+| Online `fsck` of names and file data, followed by online `scrub` | yes |
 | Rebalancing pool data across added members | yes |
 | Snapshots and `send` for encrypted subvolumes, after an independent review | yes |
 | Kernel module: pools, long-term tests, packages | yes |

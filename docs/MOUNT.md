@@ -85,7 +85,10 @@ subvolume and includes every write that had completed beforehand. The space of d
 take some time after a large deletion; other programs are not blocked. `delete-subvol --mount` refuses to delete the
 currently mounted subvolume (`EBUSY`) or the default subvolume (`EINVAL`).
 
-`fsck`, `repair` and all other commands that open a volume require an unmounted volume.
+`fsck --online <DIR>` runs a read-only metadata check of the last committed generation on a mounted volume (namespace
+and file data are not checked). It yields to writers and stops cleanly if the volume is unmounted or runs out of space.
+
+`fsck` (full check), `repair` and all other commands that open a volume require an unmounted volume.
 
 ## 4. Differences from other filesystems
 

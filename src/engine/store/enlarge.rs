@@ -87,6 +87,7 @@ impl<D: BlockDevice> Store<D> {
             }
         }
         self.write_new_end(total)?;
+        self.revoke_check_pin(check_pin::CheckAbort::StateChanged);
         self.begin()?;
         let tgen = self.txn_gen();
         let before = (self.committed, self.old_ends.clone());

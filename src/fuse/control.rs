@@ -9,6 +9,16 @@ pub(super) const CTL_SEND_STEP_BUDGET: usize = 4 * 1024 * 1024;
 /// Maximum concurrent `send` streams served by one mounted daemon.
 pub(super) const MAX_CONCURRENT_SENDS: usize = 2;
 
+/// Nodes that an online `fsck` reads before it lets go of the shared lock. Few: on a
+/// disk with moving heads each can take 10 ms, for which writers wait.
+pub(super) const CTL_FSCK_STEP_BUDGET: usize = 16;
+
+/// It goes on with the lock for this time if the nodes come quickly.
+pub(super) const CTL_FSCK_HOLD: Duration = Duration::from_millis(2);
+
+/// Maximum concurrent online metadata checks served by one mounted daemon.
+pub(super) const MAX_CONCURRENT_CHECKS: usize = 1;
+
 /// Maximum concurrent control-socket handler threads.
 pub(super) const MAX_CTL_CONNS: usize = 16;
 
@@ -34,6 +44,64 @@ impl<D: BlockDevice> Drop for SendCursorGuard<D> {
             v.send_end(cur);
         }
     }
+}
+
+pub(super) struct OnlineCheckGuard<D: BlockDevice> {
+    pub(super) vol: Shared<D>,
+    pub(super) cur: Option<OnlineCheckCursor>,
+}
+
+impl<D: BlockDevice> Drop for OnlineCheckGuard<D> {
+    fn drop(&mut self) {
+        if let Some(cur) = self.cur.take()
+            && let Ok(mut guard) = self.vol.write()
+            && let Some(v) = guard.as_mut()
+        {
+            let _ = v.check_online_end(cur);
+        }
+    }
+}
+
+/// Non-blocking check for whether the peer has closed or hung up the control socket.
+pub(super) fn peer_disconnected(stream: &UnixStream) -> bool {
+    let mut events = libc::POLLHUP | libc::POLLERR | libc::POLLIN;
+    #[cfg(target_os = "linux")]
+    {
+        events |= libc::POLLRDHUP;
+    }
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    // SAFETY: valid pollfd pointer for 1 descriptor and timeout 0.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if rc <= 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if pfd.revents & libc::POLLRDHUP != 0 {
+        return true;
+    }
+    if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+        return true;
+    }
+    if pfd.revents & libc::POLLIN != 0 {
+        let mut byte = 0u8;
+        // SAFETY: valid 1-byte buffer with MSG_PEEK | MSG_DONTWAIT.
+        let n = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                (&mut byte as *mut u8).cast::<libc::c_void>(),
+                1,
+                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+            )
+        };
+        if n == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// How long a snapshot waits for the kernel's page cache.
@@ -187,6 +255,7 @@ impl BoundControl {
         let stop_bg = Arc::clone(&stop);
         let unmounting_bg = Arc::clone(&unmounting);
         let active_sends = Arc::new(AtomicUsize::new(0));
+        let active_checks = Arc::new(AtomicUsize::new(0));
         let active_conns = Arc::new(AtomicUsize::new(0));
         let active = Arc::clone(&active_conns);
 
@@ -219,6 +288,7 @@ impl BoundControl {
                             let vol = Arc::clone(&vol);
                             let write_back = Arc::clone(&write_back);
                             let active_sends = Arc::clone(&active_sends);
+                            let active_checks = Arc::clone(&active_checks);
                             let conn_guard = AtomicDecGuard(Arc::clone(&active_conns));
                             let unmounting = Arc::clone(&unmounting_bg);
                             let _ = std::thread::Builder::new()
@@ -230,6 +300,7 @@ impl BoundControl {
                                         vol,
                                         &*write_back,
                                         active_sends,
+                                        active_checks,
                                         unmounting,
                                     );
                                 });
@@ -363,6 +434,7 @@ pub(super) fn handle_ctl_connection<D: BlockDevice>(
     vol: Shared<D>,
     write_back: &WriteBack,
     active_sends: Arc<AtomicUsize>,
+    active_checks: Arc<AtomicUsize>,
     unmounting: Arc<AtomicBool>,
 ) {
     // One deadline for the whole request, not per read(): a peer that
@@ -603,6 +675,7 @@ pub(super) fn handle_ctl_connection<D: BlockDevice>(
             }
         }
         "send" => handle_ctl_send(&mut stream, &args[1..], vol, active_sends, unmounting),
+        "fsck" => handle_ctl_fsck(&mut stream, &args[1..], vol, active_checks, unmounting),
         other => {
             let _ = ctl::write_status(
                 &mut stream,
@@ -785,5 +858,172 @@ pub(super) fn handle_ctl_send<D: BlockDevice>(
         Some((errno, msg)) => {
             let _ = ctl::write_status(stream, errno as u32, &msg);
         }
+    }
+}
+
+pub(super) fn handle_ctl_fsck<D: BlockDevice>(
+    stream: &mut UnixStream,
+    args: &[String],
+    vol: Shared<D>,
+    active_checks: Arc<AtomicUsize>,
+    unmounting: Arc<AtomicBool>,
+) {
+    if !args.is_empty() {
+        send_ctl_abort(
+            stream,
+            libc::EINVAL,
+            &format!("fsck: unexpected argument {}", args[0]),
+        );
+        return;
+    }
+    if active_checks
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < MAX_CONCURRENT_CHECKS).then_some(n + 1)
+        })
+        .is_err()
+    {
+        send_ctl_abort(
+            stream,
+            libc::EBUSY,
+            "fsck: an online check is already running",
+        );
+        return;
+    }
+    let active_guard = AtomicDecGuard(active_checks);
+
+    let begin_res = if unmounting.load(Ordering::Acquire) {
+        Err((libc::ENODEV, "fsck: volume is unmounting".into()))
+    } else {
+        match vol.write() {
+            Err(_) => Err((libc::EIO, "fsck: volume lock poisoned".into())),
+            Ok(mut guard) => match guard.as_mut() {
+                None => Err((libc::ENODEV, "fsck: volume is unmounting".into())),
+                Some(v) => v
+                    .check_online_begin(&CheckOptions::default())
+                    .map_err(|e| match e {
+                        NxfsError::Invalid => (
+                            libc::EBUSY,
+                            "fsck: an online check is already running".into(),
+                        ),
+                        other => (other.errno(), format!("fsck: {other}")),
+                    }),
+            },
+        }
+    };
+
+    let cur = match begin_res {
+        Ok(c) => c,
+        Err((errno, msg)) => {
+            drop(active_guard);
+            send_ctl_abort(stream, errno, &msg);
+            return;
+        }
+    };
+
+    let mut cur_guard = OnlineCheckGuard {
+        vol: Arc::clone(&vol),
+        cur: Some(cur),
+    };
+
+    let abort_err = loop {
+        if unmounting.load(Ordering::Acquire) {
+            break Some((libc::ENODEV, "fsck: volume is unmounting".into()));
+        }
+        if peer_disconnected(stream) {
+            drop(cur_guard);
+            drop(active_guard);
+            return;
+        }
+        let step_res = {
+            let Ok(guard) = vol.read() else {
+                break Some((libc::EIO, "fsck: volume lock poisoned".into()));
+            };
+            let Some(v) = guard.as_ref() else {
+                break Some((libc::ENODEV, "fsck: volume is unmounting".into()));
+            };
+            let cur = cur_guard.cur.as_mut().expect("cursor live");
+            let start = Instant::now();
+            loop {
+                let step = v.check_online_step(cur, CTL_FSCK_STEP_BUDGET);
+                if !matches!(step, Ok(false)) || start.elapsed() >= CTL_FSCK_HOLD {
+                    break step;
+                }
+            }
+        };
+        match step_res {
+            Ok(true) => break None,
+            Ok(false) => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(NxfsError::NoSpace) => {
+                break Some((
+                    libc::ENOSPC,
+                    "fsck: stopped because writes needed the space that the check had kept; run it again later".into(),
+                ));
+            }
+            Err(NxfsError::NoMem) => {
+                break Some((libc::ENOMEM, "fsck: stopped because memory is low".into()));
+            }
+            Err(NxfsError::Invalid) => {
+                break Some((
+                    libc::EAGAIN,
+                    "fsck: stopped because volume state changed; retry".into(),
+                ));
+            }
+            Err(e) => {
+                break Some((e.errno(), format!("fsck: {e}")));
+            }
+        }
+    };
+
+    if let Some((errno, msg)) = abort_err {
+        drop(cur_guard);
+        drop(active_guard);
+        send_ctl_abort(stream, errno, &msg);
+        return;
+    }
+
+    let report = {
+        let Some(cur) = cur_guard.cur.take() else {
+            drop(active_guard);
+            send_ctl_abort(stream, libc::EIO, "fsck: missing cursor");
+            return;
+        };
+        match vol.write() {
+            Ok(mut guard) => match guard.as_mut() {
+                Some(v) => v.check_online_end(cur),
+                None => {
+                    drop(active_guard);
+                    send_ctl_abort(stream, libc::ENODEV, "fsck: volume is unmounting");
+                    return;
+                }
+            },
+            Err(_) => {
+                drop(active_guard);
+                send_ctl_abort(stream, libc::EIO, "fsck: volume lock poisoned");
+                return;
+            }
+        }
+    };
+    drop(cur_guard);
+    drop(active_guard);
+
+    let text = format_report(&report);
+    for chunk in text.as_bytes().chunks(64 * 1024) {
+        if ctl::write_stream_chunk(stream, chunk).is_err() {
+            return;
+        }
+    }
+    let _ = ctl::write_stream_chunk(stream, &[]);
+    if report.ok() {
+        let _ = ctl::write_status(stream, 0, "");
+    } else if report.no_memory {
+        let _ = ctl::write_status(stream, libc::ENOMEM as u32, "nxfs fsck: not enough memory");
+    } else {
+        let _ = ctl::write_status(
+            stream,
+            NxfsError::Corrupted.errno() as u32,
+            "nxfs fsck: problems found",
+        );
     }
 }

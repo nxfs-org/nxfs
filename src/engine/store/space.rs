@@ -46,6 +46,15 @@ impl<D: BlockDevice> Store<D> {
                 Err(NxfsError::NoSpace) if min == 1 && !self.undiscarded.is_empty() => {
                     self.drain_undiscarded();
                 }
+                // Give up an online-check pin before dipping into the 4-commit
+                // crash recovery ring (`deferred`), so full-volume writes and
+                // deletions never fail due to an online check.
+                Err(NxfsError::NoSpace)
+                    if (min == 1 || mode != MODE_DATA || !self.zones.raidz.is_empty())
+                        && self.has_check_pin_held() =>
+                {
+                    self.revoke_check_pin(check_pin::CheckAbort::NoSpace);
+                }
                 Err(NxfsError::NoSpace) if min == 1 && !self.deferred.is_empty() => {
                     let mut unlimited = usize::MAX;
                     self.release_oldest_deferred(&mut unlimited);
@@ -129,6 +138,10 @@ impl<D: BlockDevice> Store<D> {
                             (a < run_end && b > s).then_some((a.max(s), b.min(run_end)))
                         });
                     let held = self.deferred_all.first_overlap(s, run_end);
+                    let check_held = self
+                        .check_pin
+                        .as_ref()
+                        .and_then(|p| p.held.first_overlap(s, run_end));
                     let t = self.txn()?;
                     let blocked = t
                         .allocated
@@ -136,6 +149,7 @@ impl<D: BlockDevice> Store<D> {
                         .into_iter()
                         .chain(t.pinned.first_overlap(s, run_end))
                         .chain(held)
+                        .chain(check_held)
                         .chain(local)
                         .chain(excl)
                         .min_by_key(|r| r.0.max(s));
@@ -224,6 +238,9 @@ impl<D: BlockDevice> Store<D> {
                             t.allocated.first_overlap(p, q),
                             t.pinned.first_overlap(p, q),
                             self.deferred_all.first_overlap(p, q),
+                            self.check_pin
+                                .as_ref()
+                                .and_then(|pin| pin.held.first_overlap(p, q)),
                             self.zones.excl[mode].first_overlap(p, q),
                         ];
                         let taken = taken.into_iter().flatten().min_by_key(|r| r.0.max(p));

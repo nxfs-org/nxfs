@@ -379,7 +379,10 @@ fn shrink_respects_second_chance_order() {
         let _ = v.lookup(dir, name(i).as_bytes()).unwrap();
     }
     let filled = v.cache_nodes();
-    assert!(filled >= before_hot + 8, "filled {filled}, base {before_hot}");
+    assert!(
+        filled >= before_hot + 8,
+        "filled {filled}, base {before_hot}"
+    );
 
     // Cold leaves (used == false) are evicted before the hot leaf (used == true).
     assert_eq!(v.shrink_cache(4), 4);

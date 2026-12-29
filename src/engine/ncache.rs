@@ -370,6 +370,13 @@ impl NodeCache {
         Some((e.origin, NodeArc::clone(&e.node)))
     }
 
+    /// Read-only lookup at `block` without touching `used` or mutating the cache.
+    pub(crate) fn peek(&self, block: u64) -> Option<(Origin, NodeArc)> {
+        let idx = self.find(block)?;
+        let e = self.slots[idx].as_ref()?;
+        Some((e.origin, NodeArc::clone(&e.node)))
+    }
+
     /// Is `block` cached? Does not count as a use.
     pub(crate) fn has(&self, block: u64) -> bool {
         self.find(block).is_some()

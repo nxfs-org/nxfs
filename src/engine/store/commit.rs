@@ -421,6 +421,7 @@ impl<D: BlockDevice> Store<D> {
         self.data_cursor = t.data_cursor;
         // Nodes just written are clean now.
         self.nc.get_mut().free_room();
+        self.record_commit_for_pin(&t.allocated, &t.pinned);
         let Txn { dirty, pinned, .. } = t;
         for (b, dn) in dirty {
             let n = &dn.node;
@@ -681,7 +682,7 @@ impl<D: BlockDevice> Store<D> {
             return;
         };
         for (&a, &e) in &set.0 {
-            self.undiscarded.insert(a, e - a);
+            self.release_deferred_range(a, e);
         }
         self.discard_some(budget);
     }
@@ -690,6 +691,7 @@ impl<D: BlockDevice> Store<D> {
     /// after which the in-memory record is gone anyway. The blocks were
     /// already free in the bitmaps.
     pub(super) fn forget_deferred(&mut self) {
+        self.revoke_check_pin(check_pin::CheckAbort::StateChanged);
         self.deferred.clear();
         self.undiscarded = RangeSet::default();
         self.deferred_all = RangeSet::default();

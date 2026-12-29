@@ -366,8 +366,13 @@ impl<D: BlockDevice> PoolHooks for Pool<D> {
         d.read_block(b, buf)
     }
 
-    fn check(&self, slot: &[u8; BLOCK_SIZE], items: &[(Key, Vec<u8>)]) -> Vec<String> {
-        self.check_items(slot, items)
+    fn check(
+        &self,
+        slot: &[u8; BLOCK_SIZE],
+        items: &[(Key, Vec<u8>)],
+        made: &[ChunkItem],
+    ) -> Vec<String> {
+        self.check_items(slot, items, made)
     }
 
     fn stranger(&self) -> Option<Stranger> {

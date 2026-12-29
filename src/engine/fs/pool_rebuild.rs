@@ -7,6 +7,7 @@
 use super::pool_copy::{Goal, Mended, Proof};
 use super::*;
 use crate::engine::pool::{Member, MemberState, Pool};
+use crate::engine::store::CheckAbort;
 
 /// So many blocks does a scrub look at in one go.
 const SCRUB_BLOCKS: u64 = 4096;
@@ -115,6 +116,8 @@ impl<M: BlockDevice> Volume<Pool<M>> {
             };
         }
         if whole {
+            // (It has nothing that an online check reads and that was free already.)
+            self.store.revoke_check_pin(CheckAbort::StateChanged);
             self.store.dev.rebuilt(m);
         } else {
             self.store.dev.rebuilt_up_to(m, at);

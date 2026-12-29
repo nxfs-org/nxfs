@@ -46,7 +46,8 @@ NXFS is used through the `nxfs` command and a FUSE mount.
   power loss has only been simulated, at every individual write.
 - The encryption has not been reviewed by an independent party.
 - Encrypted subvolumes do not support snapshots, clones or send.
-- A volume must be unmounted for checking and repair.
+- A volume must be unmounted for full checking (including namespace and data) and repair; `fsck --online` checks
+  metadata of a mounted volume.
 - Reads run in parallel; modifications are serialised.
 - The Linux kernel module in `kmod/linux` is an experimental preview, intended for virtual
   machines only.
@@ -102,6 +103,7 @@ nxfs send disk.img day2 --parent day1 | nxfs receive backup.img
                                         loaders (no compression, no pool)
                                         --force: overwrite existing content
   nxfs fsck <IMG> [--unlock ...]        read-only check
+  nxfs fsck --online <MOUNT>            read-only metadata check of a mounted volume
   nxfs repair <IMG> [--raise-refcounts] [--trust-data] [--salvage] [--drop-tree=<number>] [--unlock ...]
   nxfs statfs <IMG>
   nxfs features <IMG>                   list the features required to open the volume

@@ -26,6 +26,40 @@ impl<D: BlockDevice> Volume<D> {
         r
     }
 
+    /// Begin a read-only online metadata check of the currently committed
+    /// generation (`G0`). Does not commit or write to disk.
+    pub fn check_online_begin(
+        &mut self,
+        opts: &super::super::fsck::CheckOptions,
+    ) -> Result<super::super::fsck_online::OnlineCheckCursor> {
+        super::super::fsck_online::begin_online_check(&mut self.store, opts)
+    }
+
+    /// Advance an online metadata check by at most `node_budget` node loads.
+    /// Takes `&self` so callers may hold a shared read lock.
+    /// Returns `Ok(true)` once finished.
+    pub fn check_online_step(
+        &self,
+        cursor: &mut super::super::fsck_online::OnlineCheckCursor,
+        node_budget: usize,
+    ) -> Result<bool> {
+        super::super::fsck_online::step_online_check(&self.store, cursor, node_budget)
+    }
+
+    /// Release the online-check pin and return the final report.
+    pub fn check_online_end(
+        &mut self,
+        cursor: super::super::fsck_online::OnlineCheckCursor,
+    ) -> Report {
+        super::super::fsck_online::end_online_check(&mut self.store, cursor)
+    }
+
+    /// Whether an online metadata check currently holds a pin on this volume.
+    #[cfg(any(test, feature = "fuse"))]
+    pub fn has_check_pin(&self) -> bool {
+        self.store.has_check_pin()
+    }
+
     #[inline(never)]
     fn check_inner(&mut self, opts: &super::super::fsck::CheckOptions) -> Report {
         let mut r = super::super::fsck::check_with(&mut self.store, opts);

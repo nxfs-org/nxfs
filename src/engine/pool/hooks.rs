@@ -52,8 +52,14 @@ pub trait PoolHooks {
     /// The members that count as good: number and blocks; and a block of the `i`-th.
     fn devices(&self) -> Vec<(u16, u64)>;
     fn read_device(&self, i: usize, b: u64, buf: &mut [u8; BLOCK_SIZE]) -> DevResult<()>;
-    /// What is wrong with the items of the device tree under `slot`.
-    fn check(&self, slot: &[u8; BLOCK_SIZE], items: &[(Key, Vec<u8>)]) -> Vec<String>;
+    /// What is wrong with the items of the device tree under `slot`. `made`: chunks
+    /// that are mapped, but not in it, because their transaction is still open.
+    fn check(
+        &self,
+        slot: &[u8; BLOCK_SIZE],
+        items: &[(Key, Vec<u8>)],
+        made: &[ChunkItem],
+    ) -> Vec<String>;
 
     /// A device that is explained only for now, and is to get a `GONE` item before
     /// anything else is changed (POOLS 5); `stranger_known`: it has it.

@@ -31,6 +31,7 @@ Each connection carries one request. All integers are little-endian.
 | `snapshot <name> [--read-only]` | snapshots the mounted subvolume. On a writable volume, requests the kernel to write back its cached pages, and commits before responding. If this fails or takes longer than two minutes, no snapshot is created. Returns `EROFS` if the volume itself is mounted read-only. |
 | `delete-subvol <name or number>` | returns `EBUSY` if currently mounted or pinned by an active `send`, `EINVAL` if default, `ENOENT` if missing or already being deleted, and `EROFS` if the volume itself is mounted read-only. |
 | `send <snapshot> [--parent <snapshot>] [--lz4]` | snapshots are specified by name or number |
+| `fsck` | read-only online metadata check of the last committed generation (`G0`); namespace and file data are not checked |
 
 **Response,** except for `send`: `errno: u32` (0 on success), `len: u32` (at most 1 MiB), followed by the text. A
 subvolume list that exceeds this limit returns `E2BIG`.
@@ -38,6 +39,18 @@ subvolume list that exceeds this limit returns `E2BIG`.
 **Response to `send`:** chunks of `len: u32` (at most 16 MiB) followed by the bytes; then `0: u32`; then a response as
 above. If an error occurs during transmission, the chunks end and the response contains the error number. The data
 received up to that point is not a complete stream.
+
+**Response to `fsck`:** framed UTF-8 report chunks as for `send`, followed by `0: u32` and a status frame (`0` if clean,
+`EILSEQ` if problems were found, `ENOMEM` if memory was short or pin limits were exceeded, `ENOSPC` if the check was
+aborted because writes needed the freed blocks that it had kept, which can also happen in a pool that is not full,
+`EBUSY` if another online check is running, `EAGAIN` if a state change invalidated the pinned view, or `ENODEV` if the
+volume is unmounting).
+
+A `fsck` operation pins the last committed generation in memory without forcing a commit or writing to disk, acquires
+only a shared read lock for about 2 ms at a time, and releases the pin immediately if the client disconnects or crashes.
+Two steps hold it for longer: the first one, which reads the lists of subvolumes and block groups, and the one at the end
+of each 4 GiB of the volume (up to about 100 ms; more if locked encrypted subvolumes have much metadata there). At most
+one online check runs at a time.
 
 A `send` operation locks the volume only while it produces a chunk of about 4 MiB, never while it waits for the
 client. Its snapshots cannot be deleted during the transfer (`EBUSY`). At most two transfers can run at the same time.

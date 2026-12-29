@@ -237,6 +237,10 @@ A device that fails while mounted is excluded, and operation continues if suffic
 - `check` reads the complete volume without modifying it. The volume is consistent if `problems` is empty and
   `no_memory` is not set. `pending` and `notes` do not indicate errors. After 1000 problems, further ones are only counted
   (`suppressed`).
+- `check_online_begin`, `check_online_step` (`&self`) and `check_online_end` run a resumable read-only metadata check
+  of the last committed generation pinned in memory. Namespace and file data are not checked. Steps return `NoSpace` if
+  space pressure revokes the pin, `NoMem` if pin memory bounds are exceeded, or `Invalid` if a state change (locking an
+  unlocked encryption root, moving a chunk to another pool member, or the end of a rebuild) invalidates the pin.
 - `repair(RepairOptions)` corrects what can be determined with certainty from the remaining data. Repairs that can lose
   data must be enabled explicitly: `raise_refcounts`, `trust_data`, `salvage`, `drop_tree`. The `RepairLog` records
   what was repaired, what was refused, and which files lost data. [`v1/REPAIR.md`](v1/REPAIR.md) describes each option.

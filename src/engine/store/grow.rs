@@ -33,6 +33,11 @@ impl<D: BlockDevice> Store<D> {
         all
     }
 
+    /// The chunks that the running transaction has made.
+    pub(crate) fn chunks_not_committed(&self) -> &[ChunkItem] {
+        self.txn.as_ref().map_or(&[], |t| &t.new_chunks)
+    }
+
     /// Rebuild the allocation zones from the pool's chunks (dynamic pools,
     /// after a chunk is made or dropped).
     pub(super) fn rebuild_zones(&mut self) {

@@ -12,7 +12,7 @@ use crate::format::items::extent::{GroupMut, GroupRef};
 use crate::format::registry::{GROUP_DATA, GROUP_METADATA, GROUP_MIXED, GROUP_SYSTEM};
 
 /// Blocks that one bitmap block stands for.
-const BITS: u64 = 8 * BLOCK as u64;
+pub(super) const BITS: u64 = 8 * BLOCK as u64;
 
 type Bits = Box<[u8; BLOCK]>;
 
@@ -50,7 +50,7 @@ pub(super) struct NewGroup {
 }
 
 /// Give the bits `[from, to)` the value `set`: how many had the other one.
-fn change(b: &mut [u8; BLOCK], from: u64, to: u64, set: bool) -> u64 {
+pub(super) fn change(b: &mut [u8; BLOCK], from: u64, to: u64, set: bool) -> u64 {
     let mut changed = 0;
     let mut at = from;
     while at < to {
@@ -178,6 +178,61 @@ impl Group {
     /// A bitmap block that was read is lost.
     pub(crate) fn has_lost_bits(&self) -> bool {
         self.bits.iter().any(Option::is_none)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_parts(
+        start: u64,
+        len: u64,
+        used: u64,
+        kind: u8,
+        bitmap: u64,
+        valid: u8,
+        written: u8,
+        crcs: [u32; 8],
+    ) -> Self {
+        Self {
+            start,
+            len,
+            used,
+            kind,
+            bitmap,
+            valid,
+            written,
+            crcs,
+            bits: Vec::new(),
+            closed: false,
+            stale: 0,
+            last: 0,
+        }
+    }
+
+    pub(super) fn written_bit(&self, i: u64) -> u8 {
+        (self.written >> i) & 1
+    }
+
+    pub(super) fn crc_at(&self, i: usize) -> u32 {
+        self.crcs[i]
+    }
+
+    pub(super) fn place_at(&self, i: u64, n: u64) -> u64 {
+        self.place(i, n)
+    }
+
+    pub(super) fn set_bits(&mut self, bits: Vec<Option<Bits>>) {
+        self.bits = bits;
+    }
+
+    pub(super) fn set_closed(&mut self, closed: bool) {
+        self.closed = closed;
+    }
+
+    pub(super) fn count_range(&self, from: u64, to: u64) -> u64 {
+        self.count(from, to)
+    }
+
+    pub(super) fn find_bit(&self, from: u64, to: u64, set: bool) -> Option<u64> {
+        self.find(from, to, set)
     }
 }
 
@@ -962,10 +1017,12 @@ impl<D: BlockDevice> Store<D> {
     /// The commit with these groups is durable.
     pub(super) fn groups_committed(&mut self, folded: Vec<NewGroup>) {
         let mut closed = false;
+        let mut revoke_pin = false;
         for new in folded {
             let Some(g) = self.groups.as_mut().and_then(|m| m.get_mut(&new.start)) else {
                 continue;
             };
+            let prev_written = g.written;
             g.used = new.used;
             g.valid = new.valid;
             g.written = new.written;
@@ -976,8 +1033,18 @@ impl<D: BlockDevice> Store<D> {
             self.group_clock += 1;
             g.last = self.group_clock;
             for (i, _, bits) in new.bits {
+                if prev_written & (1u8 << i) != 0
+                    && let Some(old) = g.bits[i].take()
+                    && let Some(pin) = self.check_pin.as_deref_mut()
+                    && !pin.save_bitmap(new.start, i, old)
+                {
+                    revoke_pin = true;
+                }
                 g.bits[i] = Some(bits);
             }
+        }
+        if revoke_pin {
+            self.revoke_check_pin(check_pin::CheckAbort::NoMem);
         }
         if closed {
             self.count_kinds();

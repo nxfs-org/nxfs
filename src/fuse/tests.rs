@@ -2306,3 +2306,147 @@ fn writeback_with_compress_compresses_and_handles_enospc() {
     assert!(saw_enospc, "expected ENOSPC");
     assert!(v.check().ok());
 }
+
+#[test]
+fn control_fsck_clean_corrupted_and_concurrent_writer() {
+    use super::super::ctl;
+    use super::{BoundControl, ControlSocketOpt};
+
+    let base = std::env::temp_dir().join(format!("nxfs-ctl-fsck-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let sock_path = base.join("fsck.sock");
+    let sock_str = sock_path.to_str().unwrap();
+
+    let mut v = Volume::format(MemoryDisk::new(8192), [9; 16], [10; 16], (1000, 0)).unwrap();
+    let root = v.root().unwrap();
+    let f = v.create(root, b"seed.txt", 0o644).unwrap();
+    v.write_at(f, 0, b"seed-payload").unwrap();
+    v.sync().unwrap();
+    let vol: Shared<MemoryDisk> = Arc::new(super::VolLock::new(Some(v)));
+    let unmounting = Arc::new(AtomicBool::new(false));
+
+    let bound = BoundControl::bind(
+        "/unused",
+        &ControlSocketOpt::Path(sock_str.to_string()),
+        Arc::clone(&unmounting),
+    )
+    .unwrap()
+    .expect("expected bound control socket");
+    let server = bound.start(Arc::clone(&vol), Arc::new(|| Ok(()))).unwrap();
+
+    // Clean check while a writer thread concurrently commits.
+    let writer_vol = Arc::clone(&vol);
+    let writer = std::thread::spawn(move || {
+        for i in 0..8 {
+            let mut guard = writer_vol.write().unwrap();
+            let v = guard.as_mut().unwrap();
+            let root = v.root().unwrap();
+            let g = v.create(root, format!("w{i}").as_bytes(), 0o644).unwrap();
+            v.write_at(g, 0, &[i as u8; 4096]).unwrap();
+            v.sync().unwrap();
+        }
+    });
+
+    let mut conn = ctl::connect(sock_str).unwrap();
+    ctl::write_request(&mut conn, &["fsck"]).unwrap();
+    let mut out = Vec::new();
+    let (errno, msg) = ctl::read_stream_chunks(&mut conn, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })
+    .unwrap();
+    writer.join().unwrap();
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(errno, 0, "clean fsck failed: {msg}\n{text}");
+    assert!(
+        text.contains("online metadata check of commit generation"),
+        "{text}"
+    );
+    assert!(!vol.read().unwrap().as_ref().unwrap().has_check_pin());
+
+    // Corrupt the primary label (block 16) on the underlying disk; remounting
+    // still succeeds via the backup label (block 48), and control fsck reports
+    // non-zero errno plus a CORRUPT finding.
+    {
+        let v = vol.write().unwrap().take().unwrap();
+        let mut disk = v.unmount().unwrap();
+        let mut blk = [0u8; BLOCK_SIZE];
+        disk.read_block(16, &mut blk).unwrap();
+        blk[0] ^= 0xff;
+        disk.write_block(16, &blk).unwrap();
+        let v = Volume::mount(disk, true, (2000, 0)).unwrap();
+        *vol.write().unwrap() = Some(v);
+    }
+    let mut conn = ctl::connect(sock_str).unwrap();
+    ctl::write_request(&mut conn, &["fsck"]).unwrap();
+    let mut out = Vec::new();
+    let (errno, msg) = ctl::read_stream_chunks(&mut conn, |chunk| {
+        out.extend_from_slice(chunk);
+        Ok(())
+    })
+    .unwrap();
+    let text = String::from_utf8_lossy(&out);
+    assert_ne!(errno, 0, "corrupted fsck unexpectedly succeeded: {text}");
+    assert!(msg.contains("problems found"), "{msg}");
+    assert!(text.contains("CORRUPT:"), "{text}");
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn control_fsck_disconnect_unmount_and_busy_release_pin() {
+    use super::super::ctl;
+    use std::os::unix::net::UnixStream;
+
+    let mut v = Volume::format(MemoryDisk::new(8192), [11; 16], [12; 16], (1000, 0)).unwrap();
+    let root = v.root().unwrap();
+    let f = v.create(root, b"seed", 0o644).unwrap();
+    v.write_at(f, 0, b"payload").unwrap();
+    v.sync().unwrap();
+    let vol: Shared<MemoryDisk> = Arc::new(super::VolLock::new(Some(v)));
+
+    // 1. Peer disconnect releases pin immediately via OnlineCheckGuard.
+    let (mut server_s, client_s) = UnixStream::pair().unwrap();
+    drop(client_s);
+    let active_checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let unmounting = Arc::new(AtomicBool::new(false));
+    super::handle_ctl_fsck(
+        &mut server_s,
+        &[],
+        Arc::clone(&vol),
+        Arc::clone(&active_checks),
+        Arc::clone(&unmounting),
+    );
+    assert_eq!(active_checks.load(Ordering::Acquire), 0);
+    assert!(!vol.read().unwrap().as_ref().unwrap().has_check_pin());
+
+    // 2. Unmounting aborts with ENODEV and releases pin.
+    unmounting.store(true, Ordering::Release);
+    let (mut server_s, mut client_s) = UnixStream::pair().unwrap();
+    super::handle_ctl_fsck(
+        &mut server_s,
+        &[],
+        Arc::clone(&vol),
+        Arc::clone(&active_checks),
+        Arc::clone(&unmounting),
+    );
+    let (errno, _) = ctl::read_stream_chunks(&mut client_s, |_| Ok(())).unwrap();
+    assert_eq!(errno, libc::ENODEV as u32);
+    assert_eq!(active_checks.load(Ordering::Acquire), 0);
+    assert!(!vol.read().unwrap().as_ref().unwrap().has_check_pin());
+
+    // 3. Second concurrent online check fails with EBUSY.
+    unmounting.store(false, Ordering::Release);
+    let busy_checks = Arc::new(std::sync::atomic::AtomicUsize::new(1));
+    let (mut server_s, mut client_s) = UnixStream::pair().unwrap();
+    super::handle_ctl_fsck(
+        &mut server_s,
+        &[],
+        Arc::clone(&vol),
+        Arc::clone(&busy_checks),
+        Arc::clone(&unmounting),
+    );
+    let (errno, _) = ctl::read_stream_chunks(&mut client_s, |_| Ok(())).unwrap();
+    assert_eq!(errno, libc::EBUSY as u32);
+}
