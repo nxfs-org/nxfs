@@ -3,6 +3,23 @@
 
 use super::*;
 
+/// How much is stored uncompressed after a chunk that LZ4 did not make smaller,
+/// before the next chunk is tried. It doubles each time: data that does not
+/// compress neither ends up in many small extents nor is tried chunk by chunk.
+struct PlainPieces(u64);
+
+impl PlainPieces {
+    fn new() -> Self {
+        Self(COMPRESS_MAX_BLOCKS)
+    }
+
+    fn next(&mut self, want: u64) -> u64 {
+        let n = self.0.min(want);
+        self.0 = (self.0 * 2).min(MAX_WRITE_RUN);
+        n
+    }
+}
+
 impl<D: BlockDevice> Volume<D> {
     /// Write `data` at `off`. A write of up to `WRITE_TXN_BLOCKS` blocks is
     /// one transaction. A larger one, or one that has no room as a whole, is
@@ -277,6 +294,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut fb = b0;
         let mut run = Vec::new();
         let mut crcs = Vec::new();
+        let mut plain = PlainPieces::new();
         while fb < b1 {
             // Writing into a preallocated range converts it in place: the
             // reserved blocks are written directly (no committed state reads
@@ -298,14 +316,18 @@ impl<D: BlockDevice> Volume<D> {
             };
             // LZ4: a chunk of up to 16 blocks is stored compressed
             // when that saves at least one block.
-            if self.compress_on(i) && want >= 2 {
+            let plain_want = if self.compress_on(i) && want >= 2 {
                 let n = want.min(COMPRESS_MAX_BLOCKS);
                 if self.write_compressed_plain(&ctx, i, fb, n, hint, &mut crcs)? {
                     fb += n;
+                    plain = PlainPieces::new();
                     continue;
                 }
-            }
-            let (ds, n) = self.store.alloc_data(want, hint, backref)?;
+                plain.next(want)
+            } else {
+                want
+            };
+            let (ds, n) = self.store.alloc_data(plain_want, hint, backref)?;
             run.clear();
             crcs.clear();
             crcs.try_reserve_exact(n as usize).map_err(|_| no_mem())?;
@@ -395,6 +417,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut run = Vec::new();
         let mut crcs = Vec::new();
         let mut tags: Vec<[u8; TAG_LEN]> = Vec::new();
+        let mut plain = PlainPieces::new();
         while fb < b1 {
             // In-place conversion of unwritten EXT_PREALLOC extents: encrypt
             // each written block with `tg`, the generation of the written piece.
@@ -461,7 +484,7 @@ impl<D: BlockDevice> Volume<D> {
             let hint = self.hint_at(ino, fb)?;
             let backref = self.store.data_backref(ino, fb * BLOCK as u64);
             // LZ4 before encryption when `CRYPT_FLAG_LZ4` is enabled on the root.
-            if self.compress_on(i) && want >= 2 {
+            let plain_want = if self.compress_on(i) && want >= 2 {
                 let n = want.min(COMPRESS_MAX_BLOCKS);
                 let mut raw = Vec::new();
                 raw.try_reserve_exact(n as usize * BLOCK)
@@ -549,12 +572,16 @@ impl<D: BlockDevice> Volume<D> {
                             .and_then(|b| b.checked_sub(freed))
                             .ok_or(NxfsError::Corrupted)?;
                         fb += n;
+                        plain = PlainPieces::new();
                         continue;
                     }
                 }
                 comp.as_mut_slice().zeroize();
-            }
-            let (ds, n) = self.store.alloc_data(want, hint, backref)?;
+                plain.next(want)
+            } else {
+                want
+            };
+            let (ds, n) = self.store.alloc_data(plain_want, hint, backref)?;
             let tg = self.store.txn_gen();
             run.clear();
             crcs.clear();

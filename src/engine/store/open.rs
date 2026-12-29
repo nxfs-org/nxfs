@@ -8,7 +8,7 @@ use super::*;
 use crate::format::FormatError;
 use crate::format::feature::{Access, KNOWN, Used, Wish, access, used_features};
 use crate::format::label::{LABEL_BLOCKS, LabelRef, last_label_block};
-use crate::format::registry::{POOL_FEATURE, RAIDZ_FEATURE};
+use crate::format::registry::{LZ4_FEATURE, POOL_FEATURE, RAIDZ_FEATURE};
 use crate::format::slot::SlotRef;
 
 /// A good slot, and where it is.
@@ -226,12 +226,25 @@ impl<D: BlockDevice> Store<D> {
 
     /// Mount directly into a heap-allocated `Store` so `Volume::mount_with`
     /// never keeps a `Store<D>` temporary on the stack.
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn mount_boxed_with_caps(
         dev: D,
         read_only: bool,
         cache_limit: usize,
         cache_bytes: usize,
+    ) -> Result<Box<Self>> {
+        Self::mount_boxed_with_lz4(dev, read_only, cache_limit, cache_bytes, false)
+    }
+
+    /// As `mount_boxed_with_caps`; when `require_lz4` is true, refuses a volume
+    /// without the `lz4` feature before `begin_session` writes anything.
+    #[inline(never)]
+    pub(crate) fn mount_boxed_with_lz4(
+        dev: D,
+        read_only: bool,
+        cache_limit: usize,
+        cache_bytes: usize,
+        require_lz4: bool,
     ) -> Result<Box<Self>> {
         if dev.total_blocks() < MIN_TOTAL_BLOCKS {
             return Err(NxfsError::Invalid);
@@ -243,6 +256,9 @@ impl<D: BlockDevice> Store<D> {
             s.read_only = read_only;
             s.asked_read_only = read_only;
             s.select_pool_slot()?;
+            if require_lz4 && !s.committed.incompat.has(LZ4_FEATURE.bit) {
+                return Err(NxfsError::NotSupported);
+            }
             return s.begin_session();
         }
         let (label, place) = find_label(&dev)?;
@@ -255,6 +271,9 @@ impl<D: BlockDevice> Store<D> {
         s.read_only = read_only;
         s.asked_read_only = read_only;
         s.select_slot(&rings)?;
+        if require_lz4 && !s.committed.incompat.has(LZ4_FEATURE.bit) {
+            return Err(NxfsError::NotSupported);
+        }
         s.begin_session()
     }
 

@@ -99,12 +99,18 @@ impl<D: BlockDevice> Store<D> {
             .is_some_and(|m| m.contains_key(&Self::enc_root_of_tree(tree)))
     }
 
+    /// Whether unlocked encryption root `root` permits LZ4 compression
+    /// (`CRYPT_FLAG_LZ4` in its `CRYPT_META`).
+    #[inline]
+    pub(crate) fn allow_lz4_for_root(&self, root: u64) -> bool {
+        self.get_crypt_keys(root).is_some_and(|keys| keys.allow_lz4)
+    }
+
     /// Whether the currently selected encrypted root permits LZ4 compression
     /// (`CRYPT_FLAG_LZ4` in its `CRYPT_META`).
     #[inline]
     pub(crate) fn allow_lz4_for_selected(&self) -> bool {
-        self.get_crypt_keys(self.selected)
-            .is_some_and(|keys| keys.allow_lz4)
+        self.allow_lz4_for_root(self.selected)
     }
 
     /// The back-reference of a data extent the running transaction adds to

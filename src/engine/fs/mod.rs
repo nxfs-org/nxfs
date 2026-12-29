@@ -554,6 +554,12 @@ pub struct MountOptions {
     /// Put the data of small files into the tree. Files that have it there keep it
     /// without this too.
     pub inline_data: bool,
+    /// Compress new file writes with LZ4 (requires the volume's `lz4` feature;
+    /// mounting a volume without it fails with `NotSupported` without modifying
+    /// the volume). Data that does not save at least one 4 KiB block is stored
+    /// uncompressed. Has no effect in a basic subvolume (FORMAT 9); refused on
+    /// an encrypted subvolume without `CRYPT_FLAG_LZ4` (ENCRYPTION 7). Default off.
+    pub compress: bool,
     /// When the device is told about blocks that are free. Default: in each commit.
     pub discards: Discards,
     /// Where random numbers come from. Default: the system, where there is one.
@@ -607,6 +613,7 @@ impl Default for MountOptions {
             reclaim_items_per_txn: RECLAIM_ITEMS_PER_TXN,
             locality: false,
             inline_data: false,
+            compress: false,
             discards: Discards::default(),
             random: RANDOM,
         }
@@ -1376,6 +1383,8 @@ pub struct Volume<D: BlockDevice> {
     pub(crate) sv_basic: bool,
     /// See `MountOptions::inline_data`.
     inline: bool,
+    /// See `MountOptions::compress`.
+    compress: bool,
     /// See `MountOptions::random`.
     random: Option<RandomSource>,
     /// See `set_tell_lost`.

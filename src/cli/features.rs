@@ -47,6 +47,39 @@ fn unknown_line(u: &Unknown) -> String {
     }
 }
 
+/// Message shown when `mount -o compress` is requested on a volume without the
+/// `lz4` incompat feature.
+pub(super) const NO_LZ4_MOUNT_ERR: &str = "nxfs mount: -o compress requires the lz4 feature, \
+    which this volume does not have (format with `nxfs mkfs --lz4`)";
+
+/// True if the newest readable commit across `paths` is understood by this
+/// version (not refused for an unknown feature) and does not have `lz4`.
+/// Read-only; returns `false` on I/O or format errors so the caller keeps
+/// its original mount error.
+pub(super) fn lacks_lz4_on_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut newest: Option<Needs> = None;
+    for path in paths {
+        let Ok(disk) = open_disk(path, true, IN_USE_WAIT) else {
+            continue;
+        };
+        let Ok(n) = required_features(&disk) else {
+            continue;
+        };
+        if newest.as_ref().is_none_or(|b| b.generation < n.generation) {
+            newest = Some(n);
+        }
+    }
+    let Some(n) = newest else {
+        return false;
+    };
+    if matches!(n.access, Access::Refused(_)) {
+        return false;
+    }
+    !n.features
+        .iter()
+        .any(|f| f.class == Class::Incompat && f.bit == nxfs::format::registry::LZ4_FEATURE.bit)
+}
+
 /// What the newest commit on the devices of `spec` needs.
 fn needs(spec: &str) -> Result<Needs, String> {
     let mut newest: Option<Needs> = None;

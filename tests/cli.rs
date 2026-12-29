@@ -2589,3 +2589,79 @@ fn mount_subvol_options_and_error_cases() {
     ok(&["fsck", &img]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(feature = "fuse")]
+#[test]
+fn mount_compress_refuses_volume_without_lz4_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tmpdir("mount-compress");
+    let path = |n: &str| dir.join(n).to_str().unwrap().to_string();
+    let mnt = dir.join("mnt");
+    std::fs::create_dir_all(&mnt).unwrap();
+    let mnt_str = mnt.to_str().unwrap();
+
+    // Single-device volume without --lz4 is refused RW and RO without writes.
+    let img = path("plain.img");
+    ok(&["mkfs", &img, "4096"]);
+    let before = std::fs::read(&img).unwrap();
+    for opts in ["compress", "ro,compress"] {
+        let (good, out) = nxfs(&["mount", &img, mnt_str, "-o", opts]);
+        assert!(
+            !good && out.contains("lz4") && out.contains("mkfs --lz4"),
+            "{opts}: {out}"
+        );
+        assert_eq!(std::fs::read(&img).unwrap(), before, "{opts}");
+    }
+
+    // Pool without --lz4 is refused without modifying any member.
+    let (pa, pb) = (path("a.img"), path("b.img"));
+    let spec = format!("{pa},{pb}");
+    ok(&["mkfs", &spec, "8192", "--profile", "mirror2"]);
+    let (ba, bb) = (std::fs::read(&pa).unwrap(), std::fs::read(&pb).unwrap());
+    let (good, out) = nxfs(&["mount", &spec, mnt_str, "-o", "compress"]);
+    assert!(
+        !good && out.contains("lz4") && out.contains("mkfs --lz4"),
+        "{out}"
+    );
+    assert_eq!(std::fs::read(&pa).unwrap(), ba);
+    assert_eq!(std::fs::read(&pb).unwrap(), bb);
+
+    // Volume with --lz4 and encrypted subvolume without --lz4 refuses -o compress.
+    let limg = path("lz4.img");
+    let key = path("k");
+    let rec = path("rec");
+    let mut random = vec![0u8; 64];
+    std::io::Read::read_exact(
+        &mut std::fs::File::open("/dev/urandom").unwrap(),
+        &mut random,
+    )
+    .unwrap();
+    std::fs::write(&key, &random).unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    ok(&["mkfs", &limg, "8192", "--lz4"]);
+    ok(&[
+        "crypt",
+        "create",
+        &limg,
+        "vault",
+        "--key-file",
+        &key,
+        "--recovery-key-out",
+        &rec,
+    ]);
+    let (good, out) = nxfs(&[
+        "mount",
+        &limg,
+        mnt_str,
+        "-o",
+        "compress",
+        "--unlock",
+        "vault",
+        "--key-file",
+        &key,
+    ]);
+    assert!(!good && out.contains("crypt create --lz4"), "{out}");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

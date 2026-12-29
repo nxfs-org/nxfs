@@ -67,6 +67,10 @@ impl Given {
         Some(&found.0)
     }
 
+    pub(super) fn paths(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(p, _)| p.as_str())
+    }
+
     /// One line for each, below a message that names devices by their uuid.
     fn list(&self) -> String {
         let line = |(p, id): &(String, Option<[u8; 16]>)| match id {
@@ -117,6 +121,11 @@ pub(super) fn open_pool(
     let mut v = Volume::mount_pool_with(disks, clock(), opts, &pool).map_err(|e| {
         let named;
         let hint = match e.reason() {
+            PoolError::Fs(NxfsError::NotSupported)
+                if opts.compress && features::lacks_lz4_on_paths(given.paths()) =>
+            {
+                return features::NO_LZ4_MOUNT_ERR.to_string();
+            }
             PoolError::Fs(_) => return format!("{e}"),
             // (To name a part could give up the newest commits.)
             PoolError::TreeDamaged { .. } => "\nThese are here:",

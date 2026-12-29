@@ -350,6 +350,10 @@ impl<D: BlockDevice> Volume<D> {
             return Err(NxfsError::Invalid);
         }
         self.crypt_unlock_with(unlocked)?;
+        if self.compress && !self.store.allow_lz4_for_root(unlocked.root) {
+            self.forget_root_key(unlocked.root);
+            return Err(NxfsError::NotSupported);
+        }
         if !self.reclaim_on_request {
             self.mount_reclaim();
         }

@@ -129,11 +129,15 @@ impl<D: BlockDevice> Volume<D> {
         len: u64,
         most: u64,
     ) -> Result<(u64, Cost)> {
+        let dst_run = match self.inode(dst) {
+            Ok(i) if self.compress_on(&i) => IO_RUN_BLOCKS.min(COMPRESS_MAX_BLOCKS),
+            _ => IO_RUN_BLOCKS,
+        };
         let copied = (WRITE_TXN_BLOCKS / self.reclaim_items_per_txn as u64).max(1) * most;
         let whole = len / BLOCK as u64;
         let sb = src_off / BLOCK as u64;
-        let (mut n, mut shared, mut holes, mut copies) = (0, 0, 0, 0);
-        while n < whole && shared < most && holes < most && copies < copied {
+        let (mut n, mut shared, mut holes, mut copies, mut copied_runs) = (0, 0, 0, 0, 0);
+        while n < whole && shared < most && holes < most && copies < copied && copied_runs < most {
             let (blocks, part) = match self.part_of(src, sb + n, sb + whole) {
                 // Up to there it can be done.
                 Err(NxfsError::Io) if n > 0 => break,
@@ -151,6 +155,7 @@ impl<D: BlockDevice> Volume<D> {
                 Part::Copied => {
                     let blocks = blocks.min(copied - copies);
                     copies += blocks;
+                    copied_runs += blocks.div_ceil(dst_run);
                     blocks
                 }
             };
@@ -163,6 +168,7 @@ impl<D: BlockDevice> Volume<D> {
                     r?;
                     n += 1;
                     copies += 1;
+                    copied_runs += 1;
                 }
             }
         }
@@ -187,7 +193,7 @@ impl<D: BlockDevice> Volume<D> {
         };
         cost = cost + Cost::punched(replaced) + Cost::INODE + self.strip_cost(dst)?;
         if copies > 0 {
-            let pieces = copies.min(copies.div_ceil(IO_RUN_BLOCKS) + 4);
+            let pieces = copies.min(copied_runs.max(copies.div_ceil(dst_run)) + 4);
             cost = cost + Cost::write(copies, pieces, 0);
         }
         Ok(((n * BLOCK as u64).min(len), cost))

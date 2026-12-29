@@ -88,6 +88,8 @@ pub struct MountArgs {
     pub locality: bool,
     /// Data of small files goes into the tree (`-o noinline`: not).
     pub inline: bool,
+    /// Compress new file writes with LZ4 (`-o compress`; default off).
+    pub compress: bool,
     /// Tell the device about blocks that are free (`-o nodiscard`: not).
     pub discard: bool,
     pub degraded: bool,
@@ -250,6 +252,8 @@ pub(super) fn apply_comma_mount_options(
             "nolocality" => out.locality = false,
             "inline" => out.inline = true,
             "noinline" => out.inline = false,
+            "compress" => out.compress = true,
+            "nocompress" => out.compress = false,
             "discard" => out.discard = true,
             "nodiscard" => out.discard = false,
             "degraded" => out.degraded = true,
@@ -298,6 +302,7 @@ pub fn parse_mount_args(args: &[String], usage: &str) -> Result<MountArgs, Strin
         no_dir_atime: false,
         locality: false,
         inline: true,
+        compress: false,
         discard: true,
         degraded: false,
         part: None,

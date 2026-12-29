@@ -26,7 +26,16 @@ pub(super) fn mount_with_opts(
         let d = disks.pop().ok_or("no image")?;
         return Volume::mount_with(d, ro, clock(), opts)
             .map(Vol::Single)
-            .map_err(err);
+            .map_err(|e| {
+                if opts.compress
+                    && e == NxfsError::NotSupported
+                    && features::lacks_lz4_on_paths([paths[0]])
+                {
+                    features::NO_LZ4_MOUNT_ERR.to_string()
+                } else {
+                    err(e)
+                }
+            });
     }
     let given = Given::of(&paths, &disks);
     let v = open_pool(disks, &given, ro, opts, wish)?;

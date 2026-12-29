@@ -51,6 +51,9 @@ impl<D: BlockDevice> Volume<D> {
             }
             Ok(())
         })?;
+        if unused.iter().any(|f| f.bit == LZ4_FEATURE.bit) {
+            self.compress = false;
+        }
         Ok(unused.iter().map(|f| f.name).collect())
     }
 }

@@ -30,7 +30,8 @@ NXFS is used through the `nxfs` command and a FUSE mount.
   ([`docs/v1/SPACE.md`](docs/v1/SPACE.md)).
 - **POSIX file support.** Hard links, symbolic links, device nodes, extended attributes,
   POSIX ACLs, preallocation, sparse files, block-sharing copies, inline storage of small
-  files, and optional per-file LZ4 compression (engine only; not yet exposed by the tools).
+  files, and optional LZ4 compression (`mount -o compress` on volumes formatted with `--lz4`;
+  per-file `chattr +c` is not yet exposed).
 - **Check and repair.** `nxfs fsck` performs a complete read-only check. Repair runs only
   on explicit request ([`docs/v1/REPAIR.md`](docs/v1/REPAIR.md)).
 - **Encrypted subvolumes** (experimental, see below).
@@ -147,6 +148,7 @@ nxfs send disk.img day2 --parent day1 | nxfs receive backup.img
               negative_ttl=N  negative dentry cache seconds (0-300, default 1)
               attr_ttl=N  name/attribute cache seconds (0-300, default 30)
               noinline  store the data of small files in separate blocks, not in the tree
+              compress  compress new file writes with LZ4 (requires a volume formatted with --lz4)
               nodiscard  do not report freed blocks to the device
               writeback  enable kernel writeback caching (default off)
               control=PATH  override control socket path

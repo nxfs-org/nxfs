@@ -57,6 +57,7 @@ and closes the volume. Data written by programs after that point is lost.
 | `attr_ttl=N` | 30 | seconds for which the kernel caches names and attributes, 0 to 300 |
 | `negative_ttl=N` | 1 | seconds for which the kernel caches the absence of a name, 0 to 300 |
 | `noinline` | off | store the data of small files in separate blocks |
+| `compress` | off | compress new file writes with LZ4 (opposite: `nocompress`); refuses volumes without `--lz4` and encrypted subvolumes without `crypt create --lz4`. Data is tried in chunks of 64 KiB, and a chunk that does not become at least one 4 KiB block smaller is stored uncompressed; after such a chunk, increasing amounts of data are stored without a new attempt. Each write is compressed on its own, so a program that writes 4 KiB at a time saves space only together with `writeback`. Has no effect in a basic subvolume |
 | `nodiscard` | off | do not report freed blocks to the device |
 | `locality` | off | keep data and metadata in different halves of the device |
 | `degraded` | off | pools: permit writes while members are missing |

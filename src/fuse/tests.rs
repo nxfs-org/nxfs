@@ -2221,3 +2221,88 @@ fn control_server_non_default_and_read_only_subvols() {
     server.stop();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn parse_mount_args_compress_options() {
+    let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+    let def = parse_mount_args(&s(&["/mnt"]), "usage").unwrap();
+    assert!(!def.compress);
+    let on = parse_mount_args(&s(&["/mnt", "-o", "compress"]), "usage").unwrap();
+    assert!(on.compress);
+    let off = parse_mount_args(&s(&["/mnt", "-o", "compress,nocompress"]), "usage").unwrap();
+    assert!(!off.compress);
+    let back_on = parse_mount_args(&s(&["/mnt", "-o", "nocompress,compress"]), "usage").unwrap();
+    assert!(back_on.compress);
+    let both = parse_mount_args(&s(&["/mnt", "-o", "compress,writeback"]), "usage").unwrap();
+    assert!(both.compress && both.writeback);
+}
+
+#[test]
+fn writeback_with_compress_compresses_and_handles_enospc() {
+    use nxfs::engine::format::WITH_LZ4;
+    use nxfs::engine::fs::MountOptions;
+
+    let dev = Volume::format_features(
+        MemoryDisk::new(4096),
+        [1; 16],
+        [2; 16],
+        (1000, 0),
+        1024,
+        WITH_LZ4,
+    )
+    .unwrap()
+    .unmount()
+    .unwrap();
+    let mut opts = MountOptions::default();
+    opts.compress = true;
+    let mut v = Volume::mount_with(dev, false, (2000, 0), &opts).unwrap();
+    v.set_durability(Durability::Batched {
+        max_dirty_nodes: 4096,
+    })
+    .unwrap();
+    let privs = Mutex::new(PrivCache::default());
+    let root = v.root().unwrap();
+    let base = v.statfs().1;
+    let f = v.create(root, b"wb_comp", 0o644).unwrap();
+    let data: Vec<u8> = (0..128 * 1024)
+        .map(|i| ((i / 512) as u8).wrapping_add(7))
+        .collect();
+    let n = write_cached_after_privilege_strip(&mut v, &privs, f, 0, &data, false, false).unwrap();
+    assert_eq!(n, data.len());
+    v.sync().unwrap();
+    assert!(v.statfs().1 - base < 20);
+    assert_eq!(v.getattr(f).unwrap().blocks, 32);
+    let mut out = vec![0u8; data.len()];
+    assert_eq!(v.read_at(f, 0, &mut out).unwrap(), data.len());
+    assert_eq!(out, data);
+
+    // Fill the volume with pseudo-random data until ENOSPC and verify
+    // write_cached_after_privilege_strip returns ENOSPC rather than a short write.
+    let mut state = 1u64;
+    let noise: Vec<u8> = (0..64 * BLOCK_SIZE)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    let mut saw_enospc = false;
+    for i in 0..200usize {
+        let name = format!("fill_{i}");
+        let Ok(ff) = v.create(root, name.as_bytes(), 0o644) else {
+            saw_enospc = true;
+            break;
+        };
+        match write_cached_after_privilege_strip(&mut v, &privs, ff, 0, &noise, false, false) {
+            Ok(w) => assert_eq!(w, noise.len()),
+            Err(libc::ENOSPC) => {
+                saw_enospc = true;
+                break;
+            }
+            Err(code) => panic!("unexpected errno {code}"),
+        }
+    }
+    assert!(saw_enospc, "expected ENOSPC");
+    assert!(v.check().ok());
+}

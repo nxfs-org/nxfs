@@ -1114,8 +1114,14 @@ pub(crate) fn unlock_for_mount<D: BlockDevice>(
     arg: &UnlockArg,
 ) -> Result<(), String> {
     let unlocked = open_unlock_arg(v, arg, false)?;
-    v.crypt_mount(&unlocked.tok)
-        .map_err(|e| format!("unlock {}: {}", arg.target, err(e)))
+    match v.crypt_mount(&unlocked.tok) {
+        Ok(()) => Ok(()),
+        Err(NxfsError::NotSupported) if v.compress_enabled() => Err(format!(
+            "unlock {}: -o compress requires an encrypted subvolume created with `nxfs crypt create --lz4`",
+            arg.target
+        )),
+        Err(e) => Err(format!("unlock {}: {}", arg.target, err(e))),
+    }
 }
 
 fn cmd_crypt_add_slot(args: &[String]) -> Result<(), String> {

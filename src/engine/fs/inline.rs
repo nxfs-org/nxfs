@@ -5,10 +5,39 @@ use super::super::node::{TreeSort, make_room};
 use super::*;
 
 impl<D: BlockDevice> Volume<D> {
-    /// New data of this inode is compressed: the inode has the flag, the subvolume
-    /// is not a basic one (FORMAT 9), and an encrypted one allows it.
+    /// Whether the volume has the `lz4` incompat feature enabled.
+    pub fn has_lz4_feature(&self) -> bool {
+        self.store
+            .committed
+            .incompat
+            .has(crate::format::registry::LZ4_FEATURE.bit)
+    }
+
+    /// Whether session-wide LZ4 compression for new writes is enabled.
+    pub fn compress_enabled(&self) -> bool {
+        self.compress
+    }
+
+    /// Enable or disable session-wide LZ4 compression for new writes
+    /// (`MountOptions::compress`). Turning it on requires the volume's `lz4`
+    /// feature and, in an encrypted subvolume, `CRYPT_FLAG_LZ4`.
+    pub fn set_compress(&mut self, on: bool) -> Result<()> {
+        if on
+            && (!self.has_lz4_feature()
+                || (self.selected_is_encrypted() && !self.store.allow_lz4_for_selected()))
+        {
+            return Err(NxfsError::NotSupported);
+        }
+        self.compress = on;
+        Ok(())
+    }
+
+    /// New data of this inode is compressed: the inode has the flag or session
+    /// compression is enabled (with the volume's `lz4` feature present), the
+    /// subvolume is not a basic one (FORMAT 9), and an encrypted one allows it.
     pub(super) fn compress_on(&self, i: &InodeItem) -> bool {
-        i.flags & INODE_COMPRESS != 0
+        let wanted = i.flags & INODE_COMPRESS != 0 || (self.compress && self.has_lz4_feature());
+        wanted
             && !self.sv_basic
             && (!self.selected_is_encrypted() || self.store.allow_lz4_for_selected())
     }

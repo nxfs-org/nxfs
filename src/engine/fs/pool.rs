@@ -62,11 +62,12 @@ impl<M: BlockDevice> Volume<Pool<M>> {
             return Err(NxfsError::Invalid.into());
         }
         let dev = Pool::open(devs, pool)?;
-        let store = Store::mount_boxed_with_caps(
+        let store = Store::mount_boxed_with_lz4(
             dev,
             pool.read_only,
             opts.cache_limit,
             opts.cache_bytes.unwrap_or(usize::MAX),
+            opts.compress,
         )?;
         let mut v = Self::try_wrap_boxed(store, now)?;
         v.remember_strangers()?;

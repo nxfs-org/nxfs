@@ -125,7 +125,8 @@ return `Stale`. `inode_ref` creates a reference from a number alone.
 - **Open files:** a file deleted between `open` and `release` keeps its data until `release`.
 - **Data:** `read_at`, `write_at`, `truncate`, `fallocate` (`FALLOC_KEEP_SIZE`, `FALLOC_PUNCH_HOLE`,
   `FALLOC_ZERO_RANGE`),
-  `clone_range` (copies by sharing blocks), `seek_data`, `seek_hole`, `set_compression`.
+  `clone_range` (copies by sharing blocks), `seek_data`, `seek_hole`, `set_compression`,
+  `set_compress`, `compress_enabled`, `has_lz4_feature`.
 - **Removing privileges on modification:** within `with_strip(strip, f)`, each change of data, size or owner
   also removes the set-ID bits and file capabilities in the same transaction.
 
@@ -192,7 +193,7 @@ Only the selected subvolume can be modified, and the selection cannot be changed
 therefore cannot alternate writes between two subvolumes.
 
 A **basic** subvolume (`WITH_BASIC`) remains readable by minimal readers such as boot loaders: its contents are never
-compressed (`set_compression` has no effect until `clear_basic`) or encrypted. A call that would make
+compressed (`set_compression` and `MountOptions::compress` have no effect until `clear_basic`) or encrypted. A call that would make
 the volume as a whole unreadable for such readers, for example one that converts it to a pool, returns `BasicSubvolume`.
 Other subvolumes of the volume can be compressed or encrypted.
 

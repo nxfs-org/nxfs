@@ -132,8 +132,13 @@ impl<D: BlockDevice> Volume<D> {
         if flags & (SUBVOL_DELETING | SUBVOL_RECEIVING) != 0 {
             return Err(NxfsError::NotFound);
         }
-        if flags & SUBVOL_F_ENCRYPTED != 0 && !self.store.is_root_unlocked(id) {
-            return Err(NxfsError::Locked);
+        if flags & SUBVOL_F_ENCRYPTED != 0 {
+            if !self.store.is_root_unlocked(id) {
+                return Err(NxfsError::Locked);
+            }
+            if self.compress && !self.store.allow_lz4_for_root(id) {
+                return Err(NxfsError::NotSupported);
+            }
         }
         self.store.select_subvol(id)?;
         self.sv_read_only = flags & SUBVOL_READ_ONLY != 0;

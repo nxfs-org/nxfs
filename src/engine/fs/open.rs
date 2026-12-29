@@ -89,6 +89,7 @@ impl<D: BlockDevice> Volume<D> {
             sv_last_snapshot: 0,
             sv_basic: false,
             inline: false,
+            compress: false,
             random: RANDOM,
             tell_lost: None,
             creator: (0, 0),
@@ -130,6 +131,7 @@ impl<D: BlockDevice> Volume<D> {
             sv_last_snapshot: 0,
             sv_basic: false,
             inline: false,
+            compress: false,
             random: RANDOM,
             tell_lost: None,
             creator: (0, 0),
@@ -177,11 +179,12 @@ impl<D: BlockDevice> Volume<D> {
         if !valid_time(now) || opts.reclaim_items_per_txn < MIN_RECLAIM_ITEMS_PER_TXN {
             return Err(NxfsError::Invalid);
         }
-        let store = Store::mount_boxed_with_caps(
+        let store = Store::mount_boxed_with_lz4(
             dev,
             read_only,
             opts.cache_limit,
             opts.cache_bytes.unwrap_or(usize::MAX),
+            opts.compress,
         )?;
         let mut v = Self::try_wrap_boxed(store, now)?;
         v.finish_mount(opts)?;
@@ -194,6 +197,7 @@ impl<D: BlockDevice> Volume<D> {
     pub(super) fn finish_mount(&mut self, opts: &MountOptions) -> Result<()> {
         let v = self;
         v.inline = opts.inline_data;
+        v.compress = opts.compress;
         v.random = opts.random;
         v.set_bitmap_bytes(opts.bitmap_bytes);
         v.start_session();

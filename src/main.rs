@@ -150,6 +150,7 @@ Usage (IMG = an image, a device, or pool members as a,b,c):
               negative_ttl=N  negative dentry cache seconds (0-300, default 1)
               attr_ttl=N  name/attribute cache seconds (0-300, default 30)
               noinline  store the data of small files in separate blocks, not in the tree
+              compress  compress new file writes with LZ4 (requires a volume formatted with --lz4)
               nodiscard  do not report freed blocks to the device
               writeback  enable kernel writeback caching (default off)
               control=PATH  override control socket path
@@ -474,6 +475,7 @@ fn run() -> Result<(), String> {
             vol_opts.no_dir_atime = args.no_dir_atime;
             vol_opts.locality = args.locality;
             vol_opts.inline_data = args.inline;
+            vol_opts.compress = args.compress;
             fuse::background_work(&args, &mut vol_opts);
             let before = wish();
             let wish = PoolWish {
