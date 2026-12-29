@@ -995,8 +995,11 @@ fn data_promised_calls_use_the_reserve() {
     for i in 0..2100 {
         let name = alloc::format!("{}{i}", if i < 900 { "old" } else { "kept" });
         let r = v.create(root, name.as_bytes(), 0o644).unwrap();
-        v.write_at(r, 0, &rng.data(1500)).unwrap();
-        if i >= 900 {
+        if i < 900 {
+            v.write_at(r, 0, &rng.data(1500)).unwrap();
+        } else {
+            // (Few of them fit into a leaf: the snapshot shares many leaves.)
+            v.set_xattr(r, b"user.x", &rng.data(1000), 0).unwrap();
             kept.push(r.ino);
         }
     }
@@ -1041,8 +1044,9 @@ fn data_promised_calls_use_the_reserve() {
     }
     // All pages that the shim admits fit without the reserve.
     assert!((page as u64 - promised) * PAGE_CHARGE >= room);
-    // Times need less than a page, but each of these copies a leaf that the
-    // snapshot holds: then it is full for them too, not for promised ones.
+    // Times may use what is kept for work that gives space back, but each of these
+    // copies a leaf that the snapshot holds: in the end it is full for them too, not
+    // for promised ones.
     let full = kept.into_iter().find(|&ino| match set(ino, &req) {
         0 => false,
         -28 => m.commit() == 0 && set(ino, &req) == -28,

@@ -220,3 +220,18 @@ fn a_write_that_fails_leaves_nothing_in_the_io_block() {
     let block = v.io_block.get_mut().as_ref().unwrap();
     assert!(!block.windows(SECRET.len()).any(|w| *w == SECRET));
 }
+
+#[test]
+fn shrink_cache_wipes_evicted_encrypted_nodes() {
+    let (mut v, enc, _) = unlocked(0x46);
+    v.store.begin().unwrap();
+    put(&mut v, enc, 0, 60);
+    v.store.commit((2000, 0)).unwrap();
+    let cached = v.cache_nodes();
+    assert!(cached > 0, "expected cached encrypted nodes");
+    leaves_nothing(&SECRET, || {
+        let freed = v.shrink_cache(usize::MAX);
+        assert_eq!(freed, cached);
+        assert_eq!(v.cache_nodes(), 0);
+    });
+}

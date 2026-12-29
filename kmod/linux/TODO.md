@@ -18,7 +18,6 @@ that must be met before the module can leave preview status.
 
 | Item | Notes |
 |---|---|
-| `fallocate`, `SEEK_DATA`, `SEEK_HOLE`, `FICLONE` | Supported by the engine (`WRITE_DESIGN.md`, section 12). |
 | `chattr +c`, and the flags "immutable" and "append only" | The engine supports the first, but not the others. |
 | Mounting another subvolume, `subvol=` | Supported through FUSE (`-o subvol=NAME`, `-o subvolid=N`); not yet in the kernel module. |
 | Pools | The module opens a single device. Pools require the member set, degraded reads, and repair. |
@@ -34,13 +33,12 @@ that must be met before the module can leave preview status.
 | Directory listing | Every call takes the mount-wide lock. |
 | Concurrent writers | Modifications are serialised by the same lock. |
 | Large uncached reads | To be measured again: read-ahead no longer blocks since `WRITE_DESIGN.md`, section 10. |
-| Node cache | No shrinker: the cache keeps 1/64 of the memory (4 to 128 MiB) for each mount, even under memory pressure. |
 
 ## Security
 
 | Item | Notes |
 |---|---|
-| Labels of new files | `security_inode_init_security()` is not called: with SELinux or Smack, files created by the module have no label. |
+| EVM labels of new files | SELinux and Smack labels are stored in the creating transaction (`security_inode_init_security()`). EVM (`evm_inode_init_security()`) is not supported yet because `inode->i_ino` and `i_generation` are assigned inside the core transaction after `security_inode_init_security()` runs. |
 
 ## Build and distribution
 

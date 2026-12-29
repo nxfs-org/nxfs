@@ -54,6 +54,16 @@ impl<D: BlockDevice> Volume<D> {
         })
     }
 
+    /// Whether a write of `len` bytes at `off` goes only to blocks that `fallocate` has
+    /// reserved. It may then use what deletions need, like a `promised` one, and a
+    /// frontend need not refuse it because `cached_room` is used up.
+    pub fn write_is_reserved(&mut self, r: InodeRef, off: u64, len: u64) -> Result<bool> {
+        self.writable(r)?;
+        let end = off.checked_add(len).ok_or(NxfsError::FileTooLarge)?;
+        let (b0, b1) = (off / BLOCK as u64, end.div_ceil(BLOCK as u64));
+        Ok(self.write_cost(r.ino, b0, b1)?.1)
+    }
+
     /// `setattr_with` for changes the frontend accepted earlier (file times).
     pub fn setattr_promised(&mut self, r: InodeRef, a: &SetAttr) -> Result<InodeItem> {
         self.setattr_as(Class::Giving, r, a)

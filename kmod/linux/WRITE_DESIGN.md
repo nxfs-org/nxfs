@@ -32,6 +32,7 @@ Per mount (`struct nxfs_sb_info`):
 | `times_short` | The last commit did not make room for access times. |
 | `wb_reserve`, `wb_reserve_lock` | A writeback run of 128 KiB for when there is no memory. |
 | `wq`, `commit_work` | One worker with a fresh stack; the periodic commit. |
+| `shrinker`, `cache_nodes` | Per-mount shrinker for clean tree nodes, and their last count. |
 
 Per inode (`struct nxfs_inode_info`): `wb_sem` (section 3), `dirty_pages` (for
 `i_blocks`), `core_size` (the size the core knows), `pinned_open` (removed, but
@@ -161,6 +162,20 @@ ordinary writes can use, less what the open batch needs for its commit.
   and reclaims, for as long as that helps (`nxfs_make_room()`). Pages that are
   written count as what they really took. The high charge therefore costs time
   there, and no space.
+- **A write into space reserved with `fallocate`** does not fail on a full
+  volume: `nxfs_write_reserved()` asks the core whether all blocks of the page
+  are reserved (`nxfs_k_write_is_reserved()`), accepts the page without room, and
+  waits until it is written. The core uses its reserve for the tree nodes. That
+  is limited: many scattered single pages, each of which splits an extent, can
+  use it up (some 770 on a volume of 128 MiB), and then a write gets `ENOSPC`
+  after all. A refused
+  write leaves neither its data nor its size behind. Whether the page was lost is
+  told by `lost_runs`, not by the errors that the mapping keeps for `fsync`. The
+  folio is written back first, because one that a mapping has made dirty is
+  written as a whole; if a driver has it pinned, the write gets `ENOSPC`. A
+  store through a shared mapping cannot wait for that: it gets `SIGBUS` there,
+  as in section 4.5. A second write to the same block is copy-on-write, and
+  needs space like any other.
 - **A call that frees something** goes on to the core even if pages of others
   stay all the time: a full volume must let files go. Any other gets `ENOSPC`.
 - **If the estimate is wrong after all**, `nxfs_do_write_run()` commits, then
@@ -235,9 +250,9 @@ writes and flushes.
   - Integer overflow in the core is a panic too (`overflow-checks`), so a wrong
     calculation is not written to the disk.
 
-`fail_write_after`, `fail_flush_after`, `fail_bio_after`, `fail_charge`,
-`fail_large_alloc`, `panic_after`, `panic_null` and `no_stack` are module
-parameters that cause these cases in tests.
+`fail_write_after`, `fail_flush_after`, `fail_bio_after`, `fail_copy_every`,
+`fail_charge`, `fail_large_alloc`, `panic_after`, `panic_null` and `no_stack` are
+module parameters that cause these cases in tests.
 
 ## 8. Memory and stack
 
@@ -266,8 +281,17 @@ parameters that cause these cases in tests.
   (`NXFS_STACK_USE`); the rest is for the longer path to a real drive.
   `core/build-kernel-obj.sh` refuses an object in which a
   single function takes more than 3 KiB.
-- The node cache has no shrinker. Its size is fixed at the mount and does not
-  shrink when the system runs out of memory.
+- The node cache has a per-mount shrinker (`shrinker_alloc()` / `shrinker_register()`).
+  `nxfs_shrink_count()` and `nxfs_shrink_scan()` return immediately without
+  `__GFP_FS`. `nxfs_shrink_count()` reads `sbi->cache_nodes`, updated under
+  `sbi->lock`. `nxfs_shrink_scan()` uses `mutex_trylock(&sbi->lock)`, saves
+  `PF_MEMALLOC_NOFS`, and calls `nxfs_k_shrink_cache()` through
+  `nxfs_c_try_direct()` so it runs on the caller's stack without queuing work,
+  allocating memory, or dropping uncommitted nodes. `nxfs_put_super()` calls
+  `shrinker_free()` before tearing down `commit_work` or the core.
+  So any node may have to be read again. Within a change that was accepted this
+  must not fail for lack of memory: `nxfs_write_inode()` and `nxfs_refresh_dir()`
+  use `nxfs_k_getattr_changing()`, whose small allocations wait.
 
 ## 9. Names, attributes, open files
 
@@ -282,6 +306,12 @@ parameters that cause these cases in tests.
 - **A new inode** is allocated before the core makes the file. The other way
   round, a lack of memory would leave a file that had not been reported to the caller.
 - **An ACL and the mode** it implies are changed in one transaction.
+- **Security labels of new inodes** (`security_inode_init_security()`) are
+  obtained before `sbi->lock` is taken, after `new_inode()` initializes
+  `i_mode`, `i_uid` and `i_gid` (including `S_ISGID` inheritance). The
+  resulting `security.*` attributes are staged with `nxfs_k_next_xattrs()` and
+  stored in the same transaction as creation (and any ACLs) for regular files,
+  directories, symbolic links and special files.
 - **`getattr`** does not ask the core, except for the blocks of a file whose end
   is still being freed.
 
@@ -314,20 +344,41 @@ parameters that cause these cases in tests.
 | `O_DIRECT`, swap files | no `direct_IO`, `swap_activate` or `bmap` in `nxfs_aops` |
 | Export over NFS | no `s_export_op` |
 | `RENAME_WHITEOUT` and unknown flags | `nxfs_rename()`: `EINVAL` |
-| `fallocate` | `nxfs_fallocate_unsup()`: `EOPNOTSUPP` |
-| `FICLONE` | no `remap_file_range` |
+| `fallocate` (unsupported modes) | `nxfs_fallocate()`: `EOPNOTSUPP` |
+| `FIDEDUPERANGE` | `nxfs_remap_file_range()`: `EOPNOTSUPP` |
 | Writing `nex.*` attributes | `EPERM` |
 
-## 12. When `fallocate`, `SEEK_*` and `FICLONE` are added
+## 12. `fallocate`, `SEEK_*` and `FICLONE`
 
-The engine has them. What the shim must do:
+Implemented in `nxfs_fallocate()`, `nxfs_llseek()`, and
+`nxfs_remap_file_range()` over `nxfs_k_fallocate()`, `nxfs_k_seek()`, and
+`nxfs_k_clone_range()`:
 
-- Hold `i_rwsem` and `invalidate_lock` exclusively, wait for `O_DIRECT` users of
-  the pages, write back the range, and take the pages out of the cache only after
-  the core has done its part. `page_mkwrite` already waits for `invalidate_lock`.
-- Work in pieces, for example 16 MiB, each with its own space promised: one
-  transaction over a whole file could need more than any reserve.
-- `SEEK_DATA` and `SEEK_HOLE` must know the dirty pages, or write them back
-  first.
-- `FICLONE` needs both files written back, and their locks in the order that
-  `lock_two_nondirectories()` gives.
+- `nxfs_fallocate()` supports default preallocation, `KEEP_SIZE`,
+  `PUNCH_HOLE | KEEP_SIZE`, and `ZERO_RANGE` (with or without `KEEP_SIZE`).
+  It checks `s_maxbytes`, `inode_newsize_ok()` (when growing), strips
+  privileges with `file_remove_privs()`, waits for `inode_dio_wait()`, and
+  processes the range in pieces of at most 16 MiB (`NXFS_K_RANGE_MAX`).
+  Intermediate pieces of a growing call carry `NXFS_K_FALLOC_KEEP_SIZE` so an
+  early failure does not leave `i_size` partially extended. Each piece reserves
+  its own space through `nxfs_reserve_calls()` (`frees = true` for
+  `PUNCH_HOLE`, `false` otherwise). For `PUNCH_HOLE` and `ZERO_RANGE`, shared
+  PTEs covering full 64 KiB folios are unmapped and flushed under exclusive
+  `invalidate_lock`, then `wb_sem` is taken exclusively around the core call
+  and `nxfs_drop_cached()` evicts the pages after it, also after an error: the
+  core can have done the first steps, and then the attributes are read again.
+- `nxfs_llseek()` handles `SEEK_DATA` and `SEEK_HOLE` under
+  `inode_lock_shared()`, flushing dirty or writeback pages from
+  `round_down(offset, PAGE_SIZE)` to `LLONG_MAX` before calling `nxfs_k_seek()`.
+- `nxfs_remap_file_range()` implements `FICLONE` and `FICLONERANGE` (and
+  `copy_file_range` sharing via `REMAP_FILE_CAN_SHORTEN`); `FIDEDUPERANGE`
+  returns `EOPNOTSUPP`. It locks both inodes with `lock_two_nondirectories()`,
+  validates with `generic_remap_file_range_prep()`, and processes pieces of at
+  most 16 MiB. Each piece reserves space, locks both mappings with
+  `filemap_invalidate_lock_two()`, unmaps and flushes full 64 KiB folios on
+  both mappings, holds the destination `wb_sem` exclusively, calls
+  `nxfs_k_clone_range()` (which temporarily disables `client_keeps_times` so
+  copied fallback writes update timestamps), grows `i_size` via
+  `nxfs_close_last_folio()` if needed, and evicts the destination pages with
+  `nxfs_drop_cached()`, also after an error. A folio that cannot be
+  invalidated is removed from the mapping as a whole.

@@ -176,4 +176,12 @@ if [ "${RUN_RW_PANIC:-1}" != 0 ]; then
   tail -n 1 rw-panic.log || true
   check $r "internal errors of the core (see $w/rw-panic.log)"
 fi
+
+# 17. fallocate, SEEK_DATA/SEEK_HOLE, and FICLONE/FICLONERANGE.
+if [ "${RUN_RW_RANGE:-1}" != 0 ]; then
+  NXFS_KO="$ko" NXFS_BIN="$nxfs" bash "$here/run-rw-range.sh" "$w/rw-range" > rw-range.log 2>&1 \
+    && r=ok || r=no
+  tail -n 1 rw-range.log || true
+  check $r "fallocate, seek, and clone (see $w/rw-range.log)"
+fi
 exit $fail

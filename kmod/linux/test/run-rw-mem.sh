@@ -43,12 +43,18 @@ crashes() {
 
 # While a killed hog still gives its memory back, the OOM killer can take the
 # test itself. That says nothing about nxfs: run the case again, twice at most.
+# But what nxfs reported until then counts.
+nxfs_errors='nxfs.*(changes could not be written|data lost|cannot be read|is damaged|internal error)'
 pressure() { # HOG-MIB DIRTY-RATIO OPTIONS CASEDIR
   local attempt
   for attempt in 1 2 3; do
     reasons=()
     pressure_once "$@"
     grep 'Killed process' "$4/vm.log" | grep -qv 'oom_score_adj:1000' || break
+    if grep -qE "$nxfs_errors" "$4/vm.log"; then
+      reasons+=("errors of nxfs before the OOM killer took the test")
+      break
+    fi
     cp "$4/vm.log" "$4/vm-attempt$attempt.log"
     echo "  attempt $attempt: the OOM killer took the test itself"
   done
@@ -97,6 +103,52 @@ um; rw; list; um" "$2/a.img"
   same_through_fuse "$2" "$2/a.img"
 }
 
+shrinker() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 32768 --force --lz4 > /dev/null
+  run_guest "$1" "rw commit=1
+mkdir -p \$N/many
+i=0
+while [ \$i -lt 2000 ]; do
+  echo \"payload-\$i\" > \$N/many/f\$i
+  i=\$((i + 1))
+done
+sync
+(
+  i=0
+  while [ \$i -lt 30 ]; do
+    echo 2 > /proc/sys/vm/drop_caches
+    usleep 20000
+    i=\$((i + 1))
+  done
+) &
+dropper=\$!
+(
+  j=0
+  while [ \$j -lt 10 ]; do
+    cat \$N/many/f* > /dev/null 2>&1 || fail reader
+    j=\$((j + 1))
+  done
+) &
+reader=\$!
+k=0
+while [ \$k -lt 200 ]; do
+  echo \"dirty-\$k\" > \$N/many/d\$k
+  k=\$((k + 1))
+done
+wait \$dropper \$reader
+sync
+um
+rw commit=1
+list
+um
+echo SHRINKER-OK" "$1/a.img"
+  want "$1" "SHRINKER-OK"
+  fsck_clean "$1" "$1/a.img"
+  same_through_fuse "$1" "$1/a.img"
+  detail="2000 files, 200 dirty writes, concurrent readers and drop_caches"
+}
+
+run_case "shrinker" shrinker
 for r in 1 2 3; do run_case "faults-$r" faults "$r"; done
 for r in $(seq 1 "${ROUNDS:-2}"); do
   run_case "pressure-$r" pressure $((mem * 3 / 4)) 20 commit=1

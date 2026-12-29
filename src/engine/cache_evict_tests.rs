@@ -307,3 +307,94 @@ fn writes_at_any_offset_match_a_copy() {
     }
     assert!(v.check().ok());
 }
+
+#[test]
+fn shrink_evicts_clean_nodes_and_keeps_dirty_ones() {
+    let (mut v, dir, _big, reads) = small_cache_volume();
+    for i in 0..FILES {
+        let _ = v.lookup(dir, name(i).as_bytes()).unwrap();
+    }
+    v.set_durability(Durability::Batched {
+        max_dirty_nodes: 10_000,
+    })
+    .unwrap();
+    let f = v.create(dir, b"uncommitted", 0o644).unwrap();
+    let payload = vec![0x3cu8; 2 * BLOCK_SIZE];
+    assert_eq!(v.write_at(f, 0, &payload).unwrap(), payload.len());
+    assert!(v.store.in_txn());
+
+    // Counted now: the write took the nodes it changed out of the cache.
+    let before = v.cache_nodes();
+    let bytes_before = v.store.cache_bytes();
+    let dirty = v.store.dirty_len();
+    assert!(before > 20, "cache should be populated: {before}");
+    assert!(dirty > 0);
+
+    let freed = v.shrink_cache(5);
+    assert_eq!(freed, 5);
+    assert_eq!(v.cache_nodes(), before - 5);
+    assert!(v.store.cache_bytes() < bytes_before);
+    assert!(v.store.cache_accounting_ok());
+
+    let rest = v.shrink_cache(usize::MAX);
+    assert_eq!(rest, before - 5);
+    assert_eq!(v.cache_nodes(), 0);
+    assert_eq!(v.store.cache_bytes(), 0);
+    assert!(v.store.cache_accounting_ok());
+    assert_eq!(v.shrink_cache(10), 0);
+    assert_eq!(v.store.dirty_len(), dirty);
+
+    // Uncommitted data and directory entry stay intact in the transaction.
+    assert!(v.store.in_txn());
+    let found = v.lookup(dir, b"uncommitted").unwrap();
+    assert_eq!(found, f);
+    let mut got = vec![0u8; payload.len()];
+    assert_eq!(v.read_at(f, 0, &mut got).unwrap(), payload.len());
+    assert_eq!(got, payload);
+
+    v.sync().unwrap();
+    assert!(v.check().ok());
+    let r0 = reads.get();
+    let _ = v.lookup(dir, name(0).as_bytes()).unwrap();
+    assert!(reads.get() > r0);
+    assert!(v.cache_nodes() > 0);
+}
+
+#[test]
+fn shrink_respects_second_chance_order() {
+    let (mut v, dir, _big, reads) = small_cache_volume();
+    v.shrink_cache(usize::MAX);
+    assert_eq!(v.cache_nodes(), 0);
+
+    let hot_name = name(FILES - 1);
+    let _ = v.lookup(dir, hot_name.as_bytes()).unwrap();
+    let _ = v.lookup(dir, hot_name.as_bytes()).unwrap();
+    let before_hot = v.cache_nodes();
+    assert!(before_hot > 0);
+
+    for i in 0..FILES {
+        if v.cache_nodes() >= before_hot + 8 {
+            break;
+        }
+        let _ = v.lookup(dir, name(i).as_bytes()).unwrap();
+    }
+    let filled = v.cache_nodes();
+    assert!(filled >= before_hot + 8, "filled {filled}, base {before_hot}");
+
+    // Cold leaves (used == false) are evicted before the hot leaf (used == true).
+    assert_eq!(v.shrink_cache(4), 4);
+    assert_eq!(v.cache_nodes(), filled - 4);
+    assert!(v.store.cache_accounting_ok());
+    let r0 = reads.get();
+    let _ = v.lookup(dir, hot_name.as_bytes()).unwrap();
+    assert_eq!(reads.get(), r0, "hot leaf should survive partial shrink");
+
+    let left = v.cache_nodes();
+    assert_eq!(v.shrink_cache(usize::MAX), left);
+    assert_eq!(v.cache_nodes(), 0);
+    assert_eq!(v.store.cache_bytes(), 0);
+    assert!(v.store.cache_accounting_ok());
+    let r1 = reads.get();
+    let _ = v.lookup(dir, hot_name.as_bytes()).unwrap();
+    assert!(reads.get() > r1, "full shrink must drop hot leaf too");
+}

@@ -81,7 +81,7 @@ else
     --manifest-path "$repo/Cargo.toml" --target-dir "$w/target"
   nxfs="$w/target/release/nxfs"
 fi
-for prog in vm-rw-meta vm-rw-data vm-rw-mmap vm-rw-faults; do
+for prog in vm-rw-meta vm-rw-data vm-rw-mmap vm-rw-faults vm-rw-range; do
   "${CC:-gcc}" -O2 -Wall -Wextra -Werror -Wno-error=format-truncation \
     -Wno-error=unused-result -static "$here/$prog.c" -o "$w/$prog"
 done
@@ -89,7 +89,11 @@ done
 # initrd OUT GUEST-SCRIPT [FILE...]: /test.sh, the helpers and the files.
 # The script starts with these functions.
 guest_head='set -u
-fail() { echo "GUEST-FAIL: $*"; exit 1; }
+# The console shows no error messages of the kernel: say here what it logged.
+fail() {
+  dmesg | grep -E "nxfs|I/O error|allocation failure|Killed process" | tail -n 40 | sed "s/^/KERNEL-LOG: /"
+  echo "GUEST-FAIL: $*"; exit 1
+}
 insmod /nxfs.ko || fail insmod
 mkdir -p /mnt/n
 N=/mnt/n
@@ -98,6 +102,7 @@ um() { umount $N || fail umount; }
 drop() { sync; echo 3 > /proc/sys/vm/drop_caches; }
 data() { /vm-rw-data "$@" || fail "vm-rw-data $*"; }
 mapped() { /vm-rw-mmap "$@" || fail "vm-rw-mmap $*"; }
+range() { /vm-rw-range "$@" || fail "vm-rw-range $*"; }
 list() { drop; echo "=== LISTING BEGIN"; /listing.sh $N || fail listing; echo "=== LISTING END"; }
 end() {
   rmmod nxfs || fail rmmod
@@ -113,7 +118,7 @@ initrd() {
   local out=$1 script=$2
   shift 2
   printf '%s\n%s\nend\n' "$guest_head" "$script" > "$out.sh"
-  EXTRA="$w/vm-rw-meta $w/vm-rw-data $w/vm-rw-mmap $w/vm-rw-faults $here/listing.sh $*" \
+  EXTRA="$w/vm-rw-meta $w/vm-rw-data $w/vm-rw-mmap $w/vm-rw-faults $w/vm-rw-range $here/listing.sh $*" \
     "$here/mkinitrd.sh" "$out" "$out.sh" "$ko" < /dev/null
 }
 
@@ -187,10 +192,10 @@ fsx() { # SEED ARGS [busy] CASEDIR; FSX_BLOCKS: size of the volume
 echo 1 > /proc/sys/vm/dirty_expire_centisecs
 while :; do echo 1 > /proc/sys/vm/drop_caches; usleep 1000; done &'
   "$nxfs" mkfs "$cdir/a.img" "${FSX_BLOCKS:-32768}" --force --lz4 > /dev/null
-  # Without fallocate and clone (they are not there yet).
+  # (Without the kinds of fallocate that the module refuses.)
   VM_TIMEOUT=${VM_TIMEOUT:-900} GUEST_FILES="$w/fsx" run_guest "$cdir" "rw commit=1; cd /tmp
 $busy
-/fsx -q -F -H -z -Y -C -I -J -B -0 -u -a -T -S $seed -N $fsx_ops $args \$N/x > /tmp/fsx.log 2>&1 \
+/fsx -q -Y -C -I -B -0 -u -a -T -S $seed -N $fsx_ops $args \$N/x > /tmp/fsx.log 2>&1 \
   || { tail -c 3000 /tmp/fsx.log; fail fsx; }
 ${busy:+kill \$!}
 echo FSX-OK \$(grep -E '^nr_written ' /proc/vmstat); cd /; list; um" "$cdir/a.img"

@@ -21,6 +21,11 @@ static unsigned int nxfs_fail_bio_after;
 NXFS_FAULT_PARAM(fail_bio_after, nxfs_fail_bio_after, uint,
 		 "Test hook: complete the Nth device write with -EIO (0 = off)");
 
+/* Test only: every Nth copy of a block finds no memory (0 = off). */
+static unsigned int nxfs_fail_copy_every;
+NXFS_FAULT_PARAM(fail_copy_every, nxfs_fail_copy_every, uint,
+		 "Test hook: no memory for every Nth copy of a block to write (0 = off)");
+
 struct nxfs_write {
 	struct list_head list;
 	struct nxfs_io *io;
@@ -439,6 +444,16 @@ static void nxfs_io_open(struct nxfs_io *io, u64 block, blk_opf_t opf)
 	io->open = bio;
 }
 
+static struct page *nxfs_io_copy_page(void)
+{
+	unsigned int every = READ_ONCE(nxfs_fail_copy_every);
+	static atomic_t copies;
+
+	if (unlikely(every) && !(atomic_inc_return(&copies) % every))
+		return NULL;
+	return alloc_page(GFP_NOFS | __GFP_NOWARN | __GFP_NORETRY);
+}
+
 int nxfs_io_write(struct nxfs_io *io, u64 start, size_t count,
 		  const void *buf, blk_opf_t opf)
 {
@@ -456,7 +471,7 @@ int nxfs_io_write(struct nxfs_io *io, u64 start, size_t count,
 		struct nxfs_write *w;
 		struct page *page;
 
-		page = alloc_page(GFP_NOFS | __GFP_NOWARN | __GFP_NORETRY);
+		page = nxfs_io_copy_page();
 		if (!page) {
 			/*
 			 * Memory is short: give back what is on its way, and

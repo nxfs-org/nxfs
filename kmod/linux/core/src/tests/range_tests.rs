@@ -1,0 +1,550 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Vishal Bagade
+
+//! Range operations through the C ABI: `fallocate` (default, `KEEP_SIZE`,
+//! `PUNCH_HOLE`, `ZERO_RANGE`), `seek` (`SEEK_DATA` / `SEEK_HOLE`), and
+//! `clone_range` (physical block sharing, COW isolation, fallback copy).
+
+use super::*;
+
+const PAGE: usize = nxfs::BLOCK_SIZE;
+const ENOENT: i32 = 2;
+const ENXIO: i32 = 6;
+const EISDIR: i32 = 21;
+const EFBIG: i32 = 27;
+
+struct Mount {
+    img: Box<TestImage>,
+    nblocks: u64,
+    fs: *mut NxfsK,
+    root: u64,
+    clock: i64,
+}
+
+impl Mount {
+    fn new(disk: MemoryDisk, flags: u32) -> Self {
+        let nblocks = disk.total_blocks();
+        let mut m = Self {
+            img: Box::new(TestImage {
+                disk: Mutex::new(disk),
+            }),
+            nblocks,
+            fs: ptr::null_mut(),
+            root: 0,
+            clock: 20_000,
+        };
+        m.mount(flags);
+        m
+    }
+
+    fn mount(&mut self, flags: u32) {
+        let ro = flags & NXFS_K_MNT_RDONLY != 0;
+        let opts = rw_opts(
+            if ro {
+                flags
+            } else {
+                NXFS_K_MNT_DEFER_RECLAIM | flags
+            },
+            self.clock,
+            0,
+        );
+        let dev = (&mut *self.img as *mut TestImage).cast();
+        let rc = unsafe { nxfs_k_mount_ex(dev, self.nblocks, &opts, &mut self.fs) };
+        assert_eq!(rc, 0);
+        let mut root = NxfsKAttr::default();
+        assert_eq!(unsafe { nxfs_k_root(self.fs, &mut root) }, 0);
+        self.root = root.ino;
+    }
+
+    fn tick(&mut self) -> i64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn umount_clean(&mut self) {
+        assert_eq!(self.umount(), 0);
+    }
+
+    /// The handle is gone after it, whatever it returns.
+    fn umount(&mut self) -> i32 {
+        let t = self.tick();
+        unsafe { nxfs_k_umount_clean(core::mem::replace(&mut self.fs, ptr::null_mut()), t, 0) }
+    }
+
+    fn disk(&self) -> MemoryDisk {
+        self.img.disk.lock().unwrap().clone()
+    }
+
+    fn create(&mut self, name: &[u8]) -> u64 {
+        let t = self.tick();
+        let mut a = NxfsKAttr::default();
+        let rc = unsafe {
+            nxfs_k_create(
+                self.fs,
+                self.root,
+                name.as_ptr(),
+                name.len(),
+                0o644,
+                0,
+                0,
+                t,
+                0,
+                &mut a,
+            )
+        };
+        assert_eq!(rc, 0);
+        a.ino
+    }
+
+    fn getattr(&self, ino: u64) -> NxfsKAttr {
+        let mut a = NxfsKAttr::default();
+        assert_eq!(unsafe { nxfs_k_getattr(self.fs, ino, &mut a) }, 0);
+        a
+    }
+
+    fn write(&mut self, ino: u64, off: u64, data: &[u8]) -> i32 {
+        let t = self.tick();
+        let times = NxfsKSetAttr {
+            valid: NXFS_K_ATTR_MTIME | NXFS_K_ATTR_CTIME,
+            mtime_sec: t,
+            ctime_sec: t,
+            ..NxfsKSetAttr::default()
+        };
+        unsafe {
+            nxfs_k_write(
+                self.fs,
+                ino,
+                off,
+                data.as_ptr(),
+                data.len(),
+                &times,
+                0,
+                t,
+                0,
+                ptr::null_mut(),
+            )
+        }
+    }
+
+    fn read_all(&self, ino: u64) -> Vec<u8> {
+        let a = self.getattr(ino);
+        let mut buf = alloc::vec![0u8; a.size as usize];
+        if !buf.is_empty() {
+            let n = unsafe { nxfs_k_read(self.fs, ino, 0, buf.as_mut_ptr(), buf.len()) };
+            assert_eq!(n, a.size as isize);
+        }
+        buf
+    }
+
+    fn fallocate(&mut self, ino: u64, mode: u32, off: u64, len: u64) -> (i32, NxfsKAttr) {
+        let t = self.tick();
+        let mut a = NxfsKAttr::default();
+        let rc = unsafe { nxfs_k_fallocate(self.fs, ino, mode, off, len, t, 0, &mut a) };
+        (rc, a)
+    }
+
+    fn seek(&self, ino: u64, off: u64, hole: bool) -> Result<u64, i32> {
+        let mut out = u64::MAX;
+        let rc = unsafe { nxfs_k_seek(self.fs, ino, off, u32::from(hole), &mut out) };
+        if rc == 0 { Ok(out) } else { Err(rc) }
+    }
+
+    fn clone_range(
+        &mut self,
+        src: u64,
+        src_off: u64,
+        dst: u64,
+        dst_off: u64,
+        len: u64,
+    ) -> (i32, u64, NxfsKAttr) {
+        let t = self.tick();
+        let mut cloned = u64::MAX;
+        let mut a = NxfsKAttr::default();
+        let rc = unsafe {
+            nxfs_k_clone_range(
+                self.fs,
+                src,
+                src_off,
+                dst,
+                dst_off,
+                len,
+                t,
+                0,
+                &mut cloned,
+                &mut a,
+            )
+        };
+        (rc, cloned, a)
+    }
+
+    fn map_first(&self, ino: u64, block: u64) -> Option<u64> {
+        let mut phys = 0u64;
+        let mut crc = 0u32;
+        let n = unsafe { nxfs_k_map(self.fs, ino, block, 1, &mut phys, &mut crc) };
+        assert!(n >= 0);
+        (n > 0).then_some(phys)
+    }
+
+    fn commit(&mut self) -> i32 {
+        let t = self.tick();
+        unsafe { nxfs_k_commit_batch(self.fs, t, 0) }
+    }
+}
+
+impl Drop for Mount {
+    fn drop(&mut self) {
+        if !self.fs.is_null() {
+            unsafe { nxfs_k_umount(self.fs) };
+        }
+    }
+}
+
+fn assert_fsck(disk: MemoryDisk) {
+    let mut v = Volume::mount(disk, false, (90_000, 0)).unwrap();
+    let rep = v.check();
+    assert!(rep.ok(), "{:?}", rep.problems);
+}
+
+#[test]
+fn fallocate_modes_and_errors() {
+    reset_write_hook();
+    let mut m = Mount::new(formatted_disk(8192), 0);
+    let f = m.create(b"f");
+    // Inline content moves to a block on preallocate.
+    assert_eq!(m.write(f, 0, b"inline payload"), 0);
+    let (rc, a) = m.fallocate(f, NXFS_K_FALLOC_KEEP_SIZE, 0, (4 * PAGE) as u64);
+    assert_eq!(rc, 0);
+    assert_eq!(a.size, 14);
+    assert!(a.blocks >= 32);
+
+    // Default preallocation extends size and reads zeros in new area.
+    let (rc, a) = m.fallocate(f, 0, (4 * PAGE) as u64, (4 * PAGE) as u64);
+    assert_eq!(rc, 0);
+    assert_eq!(a.size, (8 * PAGE) as u64);
+    let data = m.read_all(f);
+    assert_eq!(&data[..14], b"inline payload");
+    assert!(data[14..].iter().all(|&b| b == 0));
+
+    // Write pattern across blocks 0..6, then punch middle with partial edges.
+    let pat = alloc::vec![0xab; 6 * PAGE];
+    assert_eq!(m.write(f, 0, &pat), 0);
+    let punch_off = (PAGE + 100) as u64;
+    let punch_len = (3 * PAGE + 200) as u64;
+    let (rc, a) = m.fallocate(
+        f,
+        NXFS_K_FALLOC_PUNCH_HOLE | NXFS_K_FALLOC_KEEP_SIZE,
+        punch_off,
+        punch_len,
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(a.size, (8 * PAGE) as u64);
+    let data = m.read_all(f);
+    assert!(data[..punch_off as usize].iter().all(|&b| b == 0xab));
+    assert!(
+        data[punch_off as usize..(punch_off + punch_len) as usize]
+            .iter()
+            .all(|&b| b == 0)
+    );
+    assert!(
+        data[(punch_off + punch_len) as usize..6 * PAGE]
+            .iter()
+            .all(|&b| b == 0xab)
+    );
+
+    // ZERO_RANGE with and without KEEP_SIZE keeps range allocated and zeroed.
+    let (rc, a) = m.fallocate(
+        f,
+        NXFS_K_FALLOC_ZERO_RANGE | NXFS_K_FALLOC_KEEP_SIZE,
+        0,
+        (10 * PAGE) as u64,
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(a.size, (8 * PAGE) as u64);
+    assert!(a.blocks >= 80);
+    let data = m.read_all(f);
+    assert!(data.iter().all(|&b| b == 0));
+
+    let (rc, a) = m.fallocate(
+        f,
+        NXFS_K_FALLOC_ZERO_RANGE,
+        (8 * PAGE) as u64,
+        (2 * PAGE) as u64,
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(a.size, (10 * PAGE) as u64);
+
+    // Argument and mode validation.
+    assert_eq!(m.fallocate(f, 0, 0, 0).0, -EINVAL);
+    assert_eq!(m.fallocate(f, 0, 0, NXFS_K_RANGE_MAX + 1).0, -EINVAL);
+    assert_eq!(
+        m.fallocate(f, NXFS_K_FALLOC_PUNCH_HOLE, 0, PAGE as u64).0,
+        -EOPNOTSUPP
+    );
+    assert_eq!(
+        m.fallocate(
+            f,
+            NXFS_K_FALLOC_PUNCH_HOLE | NXFS_K_FALLOC_ZERO_RANGE | NXFS_K_FALLOC_KEEP_SIZE,
+            0,
+            PAGE as u64
+        )
+        .0,
+        -EOPNOTSUPP
+    );
+    assert_eq!(m.fallocate(f, 0x80, 0, PAGE as u64).0, -EOPNOTSUPP);
+    assert_eq!(m.fallocate(m.root, 0, 0, PAGE as u64).0, -EISDIR);
+    assert_eq!(m.fallocate(999_999, 0, 0, PAGE as u64).0, -ENOENT);
+
+    // Read-only mount refuses mutations.
+    m.umount_clean();
+    let disk = m.disk();
+    assert_fsck(disk.clone());
+    let mut ro = Mount::new(disk, NXFS_K_MNT_RDONLY);
+    assert_eq!(ro.fallocate(f, 0, 0, PAGE as u64).0, -EROFS);
+}
+
+#[test]
+fn seek_data_and_hole_all_extent_kinds() {
+    reset_write_hook();
+    let mut v = Volume::mount(formatted_disk(8192), false, (1000, 0)).unwrap();
+    let root = v.root().unwrap();
+    let comp = v.create(root, b"comp", 0o644).unwrap();
+    v.set_compression(comp, true).unwrap();
+    v.write_at(comp, 0, &alloc::vec![0x5a; 4 * PAGE]).unwrap();
+    let mut m = Mount::new(v.unmount().unwrap(), 0);
+
+    // Empty file: both return ENXIO.
+    let empty = m.create(b"empty");
+    assert_eq!(m.seek(empty, 0, false), Err(-ENXIO));
+    assert_eq!(m.seek(empty, 0, true), Err(-ENXIO));
+
+    // Inline file: data at offset, hole at EOF.
+    let inl = m.create(b"inl");
+    assert_eq!(m.write(inl, 0, b"hello"), 0);
+    assert_eq!(m.seek(inl, 0, false), Ok(0));
+    assert_eq!(m.seek(inl, 3, false), Ok(3));
+    assert_eq!(m.seek(inl, 0, true), Ok(5));
+    assert_eq!(m.seek(inl, 5, false), Err(-ENXIO));
+    assert_eq!(m.seek(inl, 5, true), Err(-ENXIO));
+
+    // Sparse file with hole, written data, preallocated range, and data.
+    let sp = m.create(b"sp");
+    assert_eq!(m.fallocate(sp, 0, 0, (10 * PAGE) as u64).0, 0);
+    assert_eq!(m.write(sp, (2 * PAGE) as u64, &alloc::vec![1u8; PAGE]), 0);
+    assert_eq!(m.write(sp, (6 * PAGE) as u64, &alloc::vec![2u8; PAGE]), 0);
+    assert_eq!(m.seek(sp, 0, true), Ok(0));
+    assert_eq!(m.seek(sp, 0, false), Ok((2 * PAGE) as u64));
+    assert_eq!(
+        m.seek(sp, (2 * PAGE + 123) as u64, false),
+        Ok((2 * PAGE + 123) as u64)
+    );
+    assert_eq!(m.seek(sp, (2 * PAGE) as u64, true), Ok((3 * PAGE) as u64));
+    assert_eq!(m.seek(sp, (3 * PAGE) as u64, false), Ok((6 * PAGE) as u64));
+    assert_eq!(m.seek(sp, (6 * PAGE) as u64, true), Ok((7 * PAGE) as u64));
+    assert_eq!(m.seek(sp, (7 * PAGE) as u64, false), Err(-ENXIO));
+    assert_eq!(m.seek(sp, (10 * PAGE) as u64, true), Err(-ENXIO));
+
+    // Compressed file reports data until EOF.
+    assert_eq!(m.seek(comp.ino, 0, false), Ok(0));
+    assert_eq!(m.seek(comp.ino, 0, true), Ok((4 * PAGE) as u64));
+
+    // Invalid hole selector.
+    let mut pos = 0u64;
+    assert_eq!(unsafe { nxfs_k_seek(m.fs, sp, 0, 2, &mut pos) }, -EINVAL);
+}
+
+#[test]
+fn clone_range_shares_blocks_and_handles_edge_cases() {
+    reset_write_hook();
+    let mut v = Volume::mount(formatted_disk(8192), false, (1000, 0)).unwrap();
+    let root = v.root().unwrap();
+    let comp = v.create(root, b"comp", 0o644).unwrap();
+    v.set_compression(comp, true).unwrap();
+    let comp_data = alloc::vec![0x33u8; 4 * PAGE];
+    v.write_at(comp, 0, &comp_data).unwrap();
+    let mut m = Mount::new(v.unmount().unwrap(), 0);
+
+    let src = m.create(b"src");
+    let dst = m.create(b"dst");
+    let pat: Vec<u8> = (0..4 * PAGE).map(|i| (i * 13 + 7) as u8).collect();
+    assert_eq!(m.write(src, 0, &pat), 0);
+
+    // Aligned clone shares physical blocks.
+    let (rc, cloned, a) = m.clone_range(src, 0, dst, 0, (4 * PAGE) as u64);
+    assert_eq!(rc, 0);
+    assert_eq!(cloned, (4 * PAGE) as u64);
+    assert_eq!(a.size, (4 * PAGE) as u64);
+    assert_eq!(m.map_first(src, 0), m.map_first(dst, 0));
+    assert!(m.map_first(src, 0).is_some());
+
+    // Overwriting destination isolates source (CoW).
+    assert_eq!(m.write(dst, 0, &alloc::vec![0xff; PAGE]), 0);
+    assert_ne!(m.map_first(src, 0), m.map_first(dst, 0));
+    assert_eq!(&m.read_all(src)[..PAGE], &pat[..PAGE]);
+    assert!(m.read_all(dst)[..PAGE].iter().all(|&b| b == 0xff));
+
+    // Compressed source falls back to copy and updates dst mtime/ctime.
+    let dst_c = m.create(b"dst_c");
+    let (rc, cloned, a) = m.clone_range(comp.ino, 0, dst_c, 0, comp_data.len() as u64);
+    assert_eq!(rc, 0);
+    assert_eq!(cloned, comp_data.len() as u64);
+    assert_eq!(m.read_all(dst_c), comp_data);
+    assert!(a.mtime_sec > a.btime_sec || a.mtime_nsec > a.btime_nsec);
+
+    // Inline source into inline destination copies and updates timestamps.
+    let inl_s = m.create(b"inl_s");
+    let inl_d = m.create(b"inl_d");
+    assert_eq!(m.write(inl_s, 0, b"short"), 0);
+    let (rc, cloned, a) = m.clone_range(inl_s, 0, inl_d, 0, 5);
+    assert_eq!(rc, 0);
+    assert_eq!(cloned, 5);
+    assert_eq!(m.read_all(inl_d), b"short");
+    assert!(a.mtime_sec > a.btime_sec || a.mtime_nsec > a.btime_nsec);
+
+    // Same-inode non-overlapping clone succeeds; overlapping fails with -EINVAL.
+    let (rc, cloned, _) = m.clone_range(src, 0, src, (4 * PAGE) as u64, (4 * PAGE) as u64);
+    assert_eq!(rc, 0);
+    assert_eq!(cloned, (4 * PAGE) as u64);
+    assert_eq!(m.map_first(src, 0), m.map_first(src, 4));
+    assert_eq!(
+        m.clone_range(src, 0, src, PAGE as u64, (2 * PAGE) as u64).0,
+        -EINVAL
+    );
+
+    // Argument validation.
+    assert_eq!(m.clone_range(src, 0, dst, 0, 0).0, -EINVAL);
+    assert_eq!(
+        m.clone_range(src, 0, dst, 0, NXFS_K_RANGE_MAX + 1).0,
+        -EINVAL
+    );
+    assert_eq!(
+        m.clone_range(src, 0, dst, i64::MAX as u64, PAGE as u64).0,
+        -EFBIG
+    );
+    assert_eq!(m.clone_range(m.root, 0, dst, 0, PAGE as u64).0, -EINVAL);
+    assert_eq!(m.clone_range(999_999, 0, dst, 0, PAGE as u64).0, -ENOENT);
+
+    // Aborted mount refuses mutations.
+    assert_eq!(m.write(src, 0, b"x"), 0);
+    WRITE_HOOK.with(|s| {
+        let mut st = s.borrow_mut();
+        st.fail_flush_after = Some(0);
+        st.fail_flush_err = -EIO;
+    });
+    assert_eq!(m.commit(), -EIO);
+    WRITE_HOOK.with(|s| s.borrow_mut().fail_flush_after = None);
+    assert_eq!(unsafe { nxfs_k_is_aborted(m.fs) }, 1);
+    assert_eq!(m.fallocate(src, 0, 0, PAGE as u64).0, -EIO);
+    assert_eq!(m.clone_range(src, 0, dst, 0, PAGE as u64).0, -EIO);
+    assert_eq!(m.umount(), -EIO);
+    assert_fsck(m.disk());
+}
+
+#[test]
+fn range_ops_survive_memory_pressure() {
+    reset_write_hook();
+    let mut m = Mount::new(formatted_disk(8192), 0);
+    let src = m.create(b"src");
+    let dst = m.create(b"dst");
+    let session = fault_alloc::FaultSession::begin();
+    session.arm_all();
+    assert_eq!(m.fallocate(src, 0, 0, (16 * PAGE) as u64).0, 0);
+    assert_eq!(
+        m.fallocate(
+            src,
+            NXFS_K_FALLOC_PUNCH_HOLE | NXFS_K_FALLOC_KEEP_SIZE,
+            (2 * PAGE) as u64,
+            (4 * PAGE) as u64
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        m.fallocate(
+            src,
+            NXFS_K_FALLOC_ZERO_RANGE | NXFS_K_FALLOC_KEEP_SIZE,
+            (6 * PAGE) as u64,
+            (4 * PAGE) as u64
+        )
+        .0,
+        0
+    );
+    assert_eq!(m.clone_range(src, 0, dst, 0, (16 * PAGE) as u64).0, 0);
+    assert_eq!(m.commit(), 0);
+    assert_eq!(session.disarm(), 0);
+    // Read-only seek returns -ENOMEM cleanly when allocation fails.
+    session.arm_all();
+    let rc = m.seek(src, 0, true);
+    assert!(rc.is_ok() || rc == Err(-ENOMEM));
+    let _ = session.finish();
+    m.umount_clean();
+    assert_fsck(m.disk());
+}
+
+#[test]
+fn range_ops_fit_kernel_stack_budgets() {
+    let stack_size = if cfg!(debug_assertions) {
+        2 * 1024 * 1024
+    } else {
+        512 * 1024
+    };
+    let rows = std::thread::Builder::new()
+        .name("nxfs-k-range-stack".into())
+        .stack_size(stack_size)
+        .spawn(|| {
+            reset_write_hook();
+            let mut m = Mount::new(formatted_disk(16_384), 0);
+            let src = m.create(b"src");
+            let dst = m.create(b"dst");
+            let pat = alloc::vec![0x77u8; 32 * PAGE];
+            assert_eq!(m.write(src, 0, &pat), 0);
+            let (base, _) = unsafe { stack_region() };
+            let mut peaks = std::collections::BTreeMap::new();
+            let mut measure = |name: &'static str, f: &mut dyn FnMut() -> i32| {
+                let (rc, peak) = measure_here(base, f);
+                assert_eq!(rc, 0, "{name}");
+                let at: &mut usize = peaks.entry(name).or_default();
+                *at = (*at).max(peak);
+            };
+            measure("falloc", &mut || {
+                m.fallocate(dst, 0, 0, (32 * PAGE) as u64).0
+            });
+            measure("punch", &mut || {
+                m.fallocate(
+                    dst,
+                    NXFS_K_FALLOC_PUNCH_HOLE | NXFS_K_FALLOC_KEEP_SIZE,
+                    (4 * PAGE) as u64,
+                    (8 * PAGE) as u64,
+                )
+                .0
+            });
+            measure("zero", &mut || {
+                m.fallocate(
+                    dst,
+                    NXFS_K_FALLOC_ZERO_RANGE | NXFS_K_FALLOC_KEEP_SIZE,
+                    (8 * PAGE) as u64,
+                    (8 * PAGE) as u64,
+                )
+                .0
+            });
+            measure("seek", &mut || match m.seek(dst, 0, true) {
+                Ok(_) => 0,
+                Err(e) => e,
+            });
+            measure("clone", &mut || {
+                m.clone_range(src, 0, dst, 0, (32 * PAGE) as u64).0
+            });
+            peaks
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    for (name, peak) in rows {
+        std::println!("NXFS_K_RANGE_STACK {name:<8} peak={peak:>5} B");
+        let limit = if cfg!(debug_assertions) {
+            128 * 1024
+        } else {
+            9 * 1024
+        };
+        assert!(peak <= limit, "{name}: {peak} B > {limit} B");
+    }
+}

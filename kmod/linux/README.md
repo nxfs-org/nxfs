@@ -90,6 +90,7 @@ skipped by setting its variable to 0.
 | `run-rw-mem.sh` | `RUN_RW_MEM` | Writing 400 MiB with 160 MiB of memory, up to activation of the OOM killer. |
 | `run-rw-mmap.sh` | `RUN_RW_MMAP` | Writable shared mappings: end of file, truncate, freeze, full volumes, pinned pages, `fsx`. |
 | `run-rw-panic.sh` | `RUN_RW_PANIC` | A panic of the Rust core at a random allocation, during writing, reading, mounting and unmounting: the call fails, the mount turns read-only, nothing hangs, and a new mount in the same kernel holds all data confirmed by `fsync`. |
+| `run-rw-range.sh` | `RUN_RW_RANGE` | `fallocate` (default, `KEEP_SIZE`, `PUNCH_HOLE`, `ZERO_RANGE`), `SEEK_DATA`/`SEEK_HOLE`, and `FICLONE`/`FICLONERANGE`, including dirty pages, shared mappings, `RLIMIT_FSIZE`, privilege stripping, two-inode locking, full volumes, abort/read-only behavior, and FUSE parity. |
 
 `fsx` requires `FSX_SRC=.../xfstests-dev/ltp/fsx.c`. To test with a lockdep
 kernel, run the suites individually, with its image as `KERNEL` and a module
@@ -106,14 +107,20 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
   all data read), directories, links, `statfs`, `statx` with the creation time
   and the "compressed" attribute.
 - Writing, with `-o rw`: `write` with `O_APPEND`, `O_SYNC` and `O_DSYNC`,
-  `splice`, `sendfile`, `truncate`, `fsync`, `fdatasync`, `mmap` including
-  writable shared mappings, `msync`. Space is reserved when a write succeeds:
-  "no space left" is returned by `write`, not later by `fsync`. A store into a
-  mapping for which no space is available receives `SIGBUS`.
+  `splice`, `sendfile`, `truncate`, `fallocate` (default, `KEEP_SIZE`,
+  `PUNCH_HOLE`, `ZERO_RANGE`), `SEEK_DATA`/`SEEK_HOLE`, `FICLONE`/
+  `FICLONERANGE`, `copy_file_range` (shares aligned plain blocks), `fsync`,
+  `fdatasync`, `mmap` including writable shared mappings, `msync`. Space is
+  reserved when a write succeeds: "no space left" is returned by `write`, not
+  later by `fsync`. A store into a mapping for which no space is available
+  receives `SIGBUS`.
 - `create`, `mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename`
   with `RENAME_NOREPLACE` and `RENAME_EXCHANGE`, `chmod`, `chown`, `utimensat`.
 - Extended attributes `user.*`, `trusted.*` and `security.*`, and POSIX ACLs,
-  readable and writable. New files inherit the default ACL of their directory.
+  readable and writable. New files inherit the default ACL of their directory,
+  and new files, directories, symlinks and special files receive initial
+  `security.*` labels (SELinux, Smack) via `security_inode_init_security()` in
+  the same transaction as creation.
 - Mount options: `ro`, `rw`, `sync`, `dirsync`, `commit=SECONDS`, `discard`,
   `nodiscard`, `noatime`, `relatime`, `strictatime`, `nodiratime`. Remount in
   both directions, `fsfreeze`.
@@ -132,9 +139,8 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 | The default subvolume is encrypted | mount: `ENOKEY` |
 | Other subvolumes, snapshots, send and receive | available only through FUSE and the `nxfs` program |
 | `rw` on a volume whose newest commit is unusable, or that is read-only | mount: `EROFS` |
-| `fallocate` | `EOPNOTSUPP` |
-| `SEEK_DATA`, `SEEK_HOLE` | the whole file is reported as data |
-| `FICLONE`, `FICLONERANGE` | `EOPNOTSUPP`; `copy_file_range` copies the bytes |
+| `fallocate` (`COLLAPSE_RANGE`, `INSERT_RANGE`, `UNSHARE_RANGE`, `NO_HIDE_STALE`, `PUNCH_HOLE` without `KEEP_SIZE`, `PUNCH_HOLE` with `ZERO_RANGE`) | `EOPNOTSUPP` |
+| `FIDEDUPERANGE` | `EOPNOTSUPP` |
 | `O_DIRECT` | `EINVAL` |
 | `RENAME_WHITEOUT` (overlayfs) | `EINVAL` |
 | `nex.*` attributes | readable; writing returns `EPERM` |

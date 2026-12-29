@@ -649,6 +649,46 @@ static void do_attributes(const char *mnt)
 	want_mode(q, 0600);
 	want_acl(q, ACL_A, NULL);
 	umask(mask);
+	{
+		const char *attr = NULL;
+
+		if (access("/sys/fs/selinux/enforce", F_OK) == 0)
+			attr = "security.selinux";
+		else if (access("/sys/fs/smackfs/access", F_OK) == 0)
+			attr = "security.SMACK64";
+		if (attr) {
+			static const char *const names[] = {
+				"sec_f", "sec_d", "sec_l", "sec_p",
+			};
+			char vbuf[256];
+			int round;
+
+			create_empty(mnt, "sec_f", 0644);
+			join_path(p, sizeof(p), mnt, "sec_d");
+			if (mkdir(p, 0755) != 0)
+				die("mkdir sec_d");
+			join_path(p, sizeof(p), mnt, "sec_l");
+			if (symlink("sec_f", p) != 0)
+				die("symlink sec_l");
+			join_path(p, sizeof(p), mnt, "sec_p");
+			if (mkfifo(p, 0644) != 0)
+				die("mkfifo sec_p");
+			for (round = 0; round < 2; round++) {
+				for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+					join_path(p, sizeof(p), mnt, names[i]);
+					if (lgetxattr(p, attr, vbuf, sizeof(vbuf)) <= 0)
+						die_msg("new inode missing security label");
+				}
+				drop_caches();
+			}
+			for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+				join_path(p, sizeof(p), mnt, names[i]);
+				if (i == 1 ? rmdir(p) : unlink(p))
+					die("cleanup sec_*");
+			}
+			printf("SECURITY-LABEL-OK attr=%s\n", attr);
+		}
+	}
 	printf("ATTRIBUTES-OK\n");
 }
 
@@ -687,8 +727,8 @@ static int do_priv(const char *mnt)
 		die("mmap(PROT_WRITE|MAP_SHARED)");
 	if (munmap(map, 4096) != 0)
 		die("munmap");
-	if (fallocate(fd, 0, 0, 4096) != -1 || errno != EOPNOTSUPP)
-		die_msg("fallocate did not return EOPNOTSUPP");
+	if (fallocate(fd, 0, 0, 4096) != 0)
+		die("fallocate");
 	close(fd);
 	do_attributes(mnt);
 

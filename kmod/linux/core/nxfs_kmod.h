@@ -95,6 +95,14 @@ struct nxfs_k_mount_opts {
 /* Flags for nxfs_k_write(): the space was promised when the page got dirty. */
 #define NXFS_K_WRITE_PROMISED		(1U << 0)
 
+/* Mode flags for nxfs_k_fallocate() (match Linux FALLOC_FL_* and engine). */
+#define NXFS_K_FALLOC_KEEP_SIZE		0x01U
+#define NXFS_K_FALLOC_PUNCH_HOLE	0x02U
+#define NXFS_K_FALLOC_ZERO_RANGE	0x10U
+
+/* Max bytes per nxfs_k_fallocate() or nxfs_k_clone_range() call. */
+#define NXFS_K_RANGE_MAX		(16U * 1024U * 1024U)
+
 struct nxfs_k_setattr {
 	nxfs_u32_t valid;
 	nxfs_u32_t mode;
@@ -141,6 +149,12 @@ int nxfs_k_lookup(struct nxfs_k *fs, nxfs_u64_t dir_ino,
 		  struct nxfs_k_attr *out);
 int nxfs_k_getattr(struct nxfs_k *fs, nxfs_u64_t ino,
 		   struct nxfs_k_attr *out);
+/*
+ * The same as a part of a change that was accepted: small allocations wait, as
+ * in the calls that change something.
+ */
+int nxfs_k_getattr_changing(struct nxfs_k *fs, nxfs_u64_t ino,
+			    struct nxfs_k_attr *out);
 nxfs_ssize_t nxfs_k_readdir(struct nxfs_k *fs, nxfs_u64_t dir_ino,
 			    nxfs_u64_t cookie, nxfs_k_dir_cb cb, void *ctx);
 nxfs_ssize_t nxfs_k_read(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t off,
@@ -223,6 +237,34 @@ int nxfs_k_write(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t off,
 		 const struct nxfs_k_setattr *times, nxfs_u32_t flags,
 		 nxfs_s64_t sec, nxfs_u32_t nsec, struct nxfs_k_attr *out);
 /*
+ * Preallocate, punch or zero at most NXFS_K_RANGE_MAX bytes; mode is made of
+ * NXFS_K_FALLOC_*. out may be NULL.
+ */
+int nxfs_k_fallocate(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u32_t mode,
+		     nxfs_u64_t off, nxfs_u64_t len, nxfs_s64_t sec,
+		     nxfs_u32_t nsec, struct nxfs_k_attr *out);
+/*
+ * The next data (hole 0) or hole (hole 1) at or behind off; -ENXIO if there is
+ * none before the end of the file.
+ */
+int nxfs_k_seek(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t off,
+		nxfs_u32_t hole, nxfs_u64_t *out);
+/*
+ * 1 if a write goes only to blocks that nxfs_k_fallocate() has reserved, 0 if
+ * not, or an error. It may use NXFS_K_WRITE_PROMISED then.
+ */
+int nxfs_k_write_is_reserved(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t off,
+			     nxfs_u64_t len);
+/*
+ * Clone at most NXFS_K_RANGE_MAX bytes; what cannot be shared is copied.
+ * *cloned: how many it were, also fewer than asked for. out may be NULL.
+ */
+int nxfs_k_clone_range(struct nxfs_k *fs, nxfs_u64_t src_ino,
+		       nxfs_u64_t src_off, nxfs_u64_t dst_ino,
+		       nxfs_u64_t dst_off, nxfs_u64_t len, nxfs_s64_t sec,
+		       nxfs_u32_t nsec, nxfs_u64_t *cloned,
+		       struct nxfs_k_attr *out);
+/*
  * ACLs (as xattrs) for the next nxfs_k_create, _mkdir, _mknod or _setattr (not
  * of the size), which stores them in the same transaction, or drops them if it
  * fails. NULL: as it is. Length 0: none any more.
@@ -230,6 +272,19 @@ int nxfs_k_write(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t off,
 int nxfs_k_next_acls(struct nxfs_k *fs,
 		     const unsigned char *access, nxfs_size_t access_len,
 		     const unsigned char *def, nxfs_size_t def_len);
+struct nxfs_k_xattr {
+	const unsigned char *name;
+	nxfs_size_t name_len;
+	const unsigned char *value;	/* may be NULL when value_len == 0 */
+	nxfs_size_t value_len;
+};
+/*
+ * Initial security.* attributes for the next nxfs_k_create, _mkdir, _mknod or
+ * _symlink, stored in the same transaction as the creation (and any ACLs from
+ * nxfs_k_next_acls), or dropped if it fails. Replaces any list staged earlier.
+ */
+int nxfs_k_next_xattrs(struct nxfs_k *fs, const struct nxfs_k_xattr *xattrs,
+		       nxfs_size_t count);
 /* Only user.*, trusted.* and security.*; flags as in setxattr(2). */
 int nxfs_k_setxattr(struct nxfs_k *fs, nxfs_u64_t ino,
 		    const unsigned char *name, nxfs_size_t name_len,
@@ -256,6 +311,15 @@ struct nxfs_k_fault {
  * there is none. Allocates nothing and reads nothing.
  */
 int nxfs_k_take_fault(struct nxfs_k *fs, struct nxfs_k_fault *out);
+/* Clean nodes currently held in the node cache. Allocates nothing. */
+nxfs_size_t nxfs_k_cache_nodes(struct nxfs_k *fs);
+/*
+ * Evict up to `nr` clean nodes from the node cache without allocating or
+ * doing I/O; never drops uncommitted nodes. Returns how many were evicted,
+ * and writes the remaining count to `*left` if non-null.
+ */
+nxfs_size_t nxfs_k_shrink_cache(struct nxfs_k *fs, nxfs_size_t nr,
+				nxfs_size_t *left);
 
 /* Flags for nxfs_c_write_block / nxfs_c_write_blocks. */
 #define NXFS_C_WRITE_META	(1U << 0)
@@ -296,6 +360,8 @@ void nxfs_c_free(unsigned char *ptr, nxfs_size_t size, nxfs_size_t align);
  * f runs on a worker.
  */
 _Bool nxfs_c_try(void (*f)(void *data), void *data);
+/* Like nxfs_c_try(), but always runs on the caller's stack (no workqueue). */
+_Bool nxfs_c_try_direct(void (*f)(void *data), void *data);
 /* A panic of the core, at this place of its source. Does not come back. */
 void nxfs_c_panic(const unsigned char *file, nxfs_size_t len, nxfs_u32_t line);
 

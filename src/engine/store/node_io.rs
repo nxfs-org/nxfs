@@ -278,6 +278,24 @@ impl<D: BlockDevice> Store<D> {
         self.nc.with(|c| c.bytes)
     }
 
+    /// Clean nodes currently held in the node cache.
+    pub fn cache_nodes(&self) -> usize {
+        self.nc.with(|c| c.len())
+    }
+
+    /// Clean nodes currently held in the node cache, without copying the cache
+    /// cell when the caller has exclusive access.
+    pub fn cache_nodes_mut(&mut self) -> usize {
+        self.nc.get_mut().len()
+    }
+
+    /// Evict up to `nr` clean cached nodes without allocating or doing I/O.
+    /// Dirty nodes in a running transaction are never touched. Returns how many
+    /// nodes were evicted.
+    pub fn shrink_cache(&mut self, nr: usize) -> usize {
+        self.nc.get_mut().shrink(nr)
+    }
+
     /// Tests: the number of cached nodes.
     #[cfg(test)]
     pub(crate) fn cache_len(&self) -> usize {

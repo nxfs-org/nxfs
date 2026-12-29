@@ -39,11 +39,13 @@ RUSTFLAGS="--cfg aes_force_soft --cfg polyval_force_soft \
   -Csymbol-mangling-version=v0" \
 cargo build --manifest-path "$here/Cargo.toml" --release --target x86_64-unknown-none \
   -Zbuild-std=core,alloc,compiler_builtins
-syms=(mount mount_ex remount umount umount_clean root statfs lookup getattr \
+syms=(mount mount_ex remount umount umount_clean root statfs lookup getattr getattr_changing \
       readdir read map readlink getxattr listxattr write \
+      fallocate seek write_is_reserved clone_range \
       create mkdir mknod symlink link unlink rmdir rename setattr \
       fsync open_pin release_pin commit_batch reclaim_step is_aborted is_dead avail_blocks \
-      removexattr setxattr next_acls room take_fault public_uuid)
+      removexattr setxattr next_acls next_xattrs room take_fault public_uuid \
+      cache_nodes shrink_cache)
 args=(); for s in "${syms[@]}"; do args+=(-u "nxfs_k_$s"); done
 # compiler_builtins brings its own memcpy and friends, several times slower than
 # the kernel's, and the C part of the module would be linked to them, too.

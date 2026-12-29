@@ -359,8 +359,8 @@ static void semantics(const char *dir)
 	CHECK(fd < 0 && errno == EINVAL, "O_DIRECT gave %d", fd);
 	fd = open_ok(p, O_RDWR);
 	write_all(fd, buf, 3 * PAGE, 0, "mmap");
-	CHECK(fallocate(fd, 0, 0, PAGE) < 0 && errno == EOPNOTSUPP,
-	      "fallocate");
+	CHECK(fallocate(fd, FALLOC_FL_COLLAPSE_RANGE, 0, PAGE) < 0 &&
+	      errno == EOPNOTSUPP, "fallocate");
 	CHECK(swapon(p, 0) < 0 && errno == EINVAL, "swapon");
 	close(fd);
 	fd2 = open_ok(p, O_RDONLY);
@@ -1255,11 +1255,16 @@ static void abort_dirty(const char *dir)
 /* Nothing succeeds that would have to reach the disk, and nothing hangs. */
 static void given_up(const char *dir)
 {
-	int dfd = open_ok(dir, O_RDONLY | O_DIRECTORY);
+	int dfd = open(dir, O_RDONLY | O_DIRECTORY);
 	struct statfs sfs;
 	char p[PATH_MAX];
 	int i;
 
+	/*
+	 * If the error came when the ACL of the directory was read, nobody can
+	 * tell any more who may open it.
+	 */
+	CHECK(dfd >= 0 || errno == EIO, "open %s", dir);
 	path_to(p, dir, "new");
 	for (i = 0; i < 2; i++) {
 		CHECK(mkdir(p, 0755) && (errno == EIO || errno == EROFS),
@@ -1267,13 +1272,17 @@ static void given_up(const char *dir)
 		CHECK(open(p, O_CREAT | O_RDWR, 0644) < 0 &&
 		      (errno == EIO || errno == EROFS),
 		      "a new file after the error");
-		CHECK(fsync(dfd) && errno == EIO, "fsync after the error");
+		if (dfd >= 0)
+			CHECK(fsync(dfd) && errno == EIO,
+			      "fsync after the error");
 	}
-	CHECK(syncfs(dfd) && errno == EIO, "syncfs after the error");
+	if (dfd >= 0) {
+		CHECK(syncfs(dfd) && errno == EIO, "syncfs after the error");
+		close(dfd);
+	}
 	sync();
 	drop_caches();
 	statfs(dir, &sfs);
-	close(dfd);
 	printf("GIVEN-UP-OK\n");
 }
 

@@ -111,6 +111,53 @@ impl Mount {
         unsafe { nxfs_k_next_acls(self.fs, a, alen, d, dlen) }
     }
 
+    fn next_xattrs(&mut self, items: &[(&[u8], &[u8])]) -> i32 {
+        let raw: Vec<NxfsKXattr> = items
+            .iter()
+            .map(|(n, v)| NxfsKXattr {
+                name: n.as_ptr(),
+                name_len: n.len(),
+                value: if v.is_empty() {
+                    ptr::null()
+                } else {
+                    v.as_ptr()
+                },
+                value_len: v.len(),
+            })
+            .collect();
+        let ptr = if raw.is_empty() {
+            ptr::null()
+        } else {
+            raw.as_ptr()
+        };
+        unsafe { nxfs_k_next_xattrs(self.fs, ptr, raw.len()) }
+    }
+
+    fn mknod(&mut self, name: &[u8], mode: u32, rdev: u64) -> Result<u64, i32> {
+        let (t, root, mut a) = (self.tick(), self.root(), NxfsKAttr::default());
+        let (n, len) = (name.as_ptr(), name.len());
+        match unsafe { nxfs_k_mknod(self.fs, root, n, len, mode, rdev, 0, 0, t, 0, &mut a) } {
+            0 => Ok(a.ino),
+            rc => Err(rc),
+        }
+    }
+
+    fn symlink(&mut self, name: &[u8], target: &[u8]) -> Result<u64, i32> {
+        let (t, root, mut a) = (self.tick(), self.root(), NxfsKAttr::default());
+        let (n, nlen, tg, tlen) = (name.as_ptr(), name.len(), target.as_ptr(), target.len());
+        match unsafe { nxfs_k_symlink(self.fs, root, n, nlen, tg, tlen, 0, 0, t, 0, &mut a) } {
+            0 => Ok(a.ino),
+            rc => Err(rc),
+        }
+    }
+
+    fn readlink(&self, ino: u64, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        let got = unsafe { nxfs_k_readlink(self.fs, ino, buf.as_mut_ptr(), buf.len()) };
+        buf.truncate(usize::try_from(got).unwrap());
+        buf
+    }
+
     fn set(&mut self, ino: u64, name: &[u8], value: &[u8], flags: u32) -> i32 {
         let t = self.tick();
         let (n, nlen, v, len) = (name.as_ptr(), name.len(), value.as_ptr(), value.len());
@@ -269,4 +316,305 @@ fn xattr_of_no_known_kind_stays() {
     assert_eq!((remove(b"other.x"), remove(b"user.x")), (-95, 0));
     let v = unsafe { &mut (*m.fs).volume };
     assert_eq!(v.list_xattr(f).unwrap(), [b"other.x"]);
+}
+
+const SELINUX: &[u8] = b"security.selinux";
+const SMACK64: &[u8] = b"security.SMACK64";
+const SMACK_TX: &[u8] = b"security.SMACK64TRANSMUTE";
+
+#[test]
+fn xattr_security_labels_come_with_creation_of_all_types() {
+    use nxfs::engine::fs::{S_IFBLK, S_IFCHR, S_IFIFO, S_IFSOCK};
+
+    let mut m = Mount::new(8192);
+    let sel_val = b"system_u:object_r:user_home_t:s0\0";
+    let smack_val = b"System";
+    let long_target = vec![b'T'; 4095];
+
+    // Regular file with ACL and SELinux label.
+    assert_eq!(m.acls(Some(b"f-acl"), None), 0);
+    assert_eq!(m.next_xattrs(&[(SELINUX, sel_val)]), 0);
+    let f = m.create(b"reg").unwrap();
+    assert_eq!(m.get(f, ACL_ACCESS).unwrap(), b"f-acl");
+    assert_eq!(m.get(f, SELINUX).unwrap(), sel_val);
+
+    // Single-use staging: next creation gets neither ACL nor security label.
+    let plain = m.create(b"plain").unwrap();
+    assert_eq!(m.get(plain, ACL_ACCESS), None);
+    assert_eq!(m.get(plain, SELINUX), None);
+
+    // Failed creation drops staged ACL and security xattrs.
+    assert_eq!(m.acls(Some(b"drop"), None), 0);
+    assert_eq!(m.next_xattrs(&[(SELINUX, b"drop")]), 0);
+    assert_eq!(m.create(b"plain"), Err(-EEXIST));
+    let after_fail = m.create(b"after_fail").unwrap();
+    assert_eq!(m.get(after_fail, ACL_ACCESS), None);
+    assert_eq!(m.get(after_fail, SELINUX), None);
+
+    // Directory with access + default ACLs and multiple Smack labels.
+    assert_eq!(m.acls(Some(b"d-acc"), Some(b"d-def")), 0);
+    assert_eq!(
+        m.next_xattrs(&[(SMACK64, smack_val), (SMACK_TX, b"TRUE")]),
+        0
+    );
+    let d = m.mkdir(b"dir");
+    assert_eq!(m.get(d, ACL_ACCESS).unwrap(), b"d-acc");
+    assert_eq!(m.get(d, ACL_DEFAULT).unwrap(), b"d-def");
+    assert_eq!(m.get(d, SMACK64).unwrap(), smack_val);
+    assert_eq!(m.get(d, SMACK_TX).unwrap(), b"TRUE");
+
+    // Special files: char device, block device, FIFO, socket.
+    let specials = [
+        (&b"chr"[..], S_IFCHR | 0o660, 0x0501u64),
+        (b"blk", S_IFBLK | 0o600, 0x0801),
+        (b"fifo", S_IFIFO | 0o640, 0),
+        (b"sock", S_IFSOCK | 0o660, 0),
+    ];
+    for (name, mode, rdev) in specials {
+        assert_eq!(m.acls(Some(b"s-acl"), None), 0);
+        assert_eq!(m.next_xattrs(&[(SELINUX, sel_val)]), 0);
+        let ino = m.mknod(name, mode, rdev).unwrap();
+        assert_eq!(m.get(ino, ACL_ACCESS).unwrap(), b"s-acl");
+        assert_eq!(m.get(ino, SELINUX).unwrap(), sel_val);
+    }
+
+    // Short (inline) and 4095-byte (extent-backed) symlinks with labels.
+    assert_eq!(
+        m.next_xattrs(&[(SELINUX, sel_val), (SMACK64, smack_val)]),
+        0
+    );
+    let s_short = m.symlink(b"sym_short", b"reg").unwrap();
+    assert_eq!(m.readlink(s_short, 16), b"reg");
+    assert_eq!(m.get(s_short, SELINUX).unwrap(), sel_val);
+    assert_eq!(m.get(s_short, SMACK64).unwrap(), smack_val);
+
+    assert_eq!(
+        m.next_xattrs(&[(SELINUX, sel_val), (SMACK64, smack_val)]),
+        0
+    );
+    let s_long = m.symlink(b"sym_long", &long_target).unwrap();
+    assert_eq!(m.readlink(s_long, 4096), long_target);
+    assert_eq!(m.get(s_long, SELINUX).unwrap(), sel_val);
+    assert_eq!(m.get(s_long, SMACK64).unwrap(), smack_val);
+
+    // Empty value is accepted.
+    assert_eq!(m.next_xattrs(&[(SELINUX, b"")]), 0);
+    let emp = m.create(b"empty_lbl").unwrap();
+    assert_eq!(m.get(emp, SELINUX).unwrap(), b"");
+
+    // Non-security and malformed names/counts are rejected.
+    for bad in [
+        &b"user.a"[..],
+        b"trusted.a",
+        b"nex.a",
+        b"system.a",
+        b"security.",
+    ] {
+        assert_eq!(m.next_xattrs(&[(bad, b"v")]), -95, "{bad:?}");
+    }
+    assert_eq!(m.next_xattrs(&[(b"security.a\0b", b"v")]), -EINVAL);
+    let too_long_name = [b'x'; MAX_NAME + 1];
+    assert_eq!(m.next_xattrs(&[(&too_long_name, b"v")]), -E2BIG);
+    let too_many: Vec<(&[u8], &[u8])> = vec![(SELINUX, b"v"); MAX_NEXT_XATTRS + 1];
+    assert_eq!(m.next_xattrs(&too_many), -EINVAL);
+
+    // Verify zero-count clears any previously staged list.
+    assert_eq!(m.next_xattrs(&[(SELINUX, sel_val)]), 0);
+    assert_eq!(m.next_xattrs(&[]), 0);
+    let cleared = m.create(b"cleared").unwrap();
+    assert_eq!(m.get(cleared, SELINUX), None);
+
+    m.remount();
+    let root = m.root();
+    assert_eq!(
+        m.get(lookup(m.fs, root, b"reg").ino, SELINUX).unwrap(),
+        sel_val
+    );
+    assert_eq!(
+        m.get(lookup(m.fs, root, b"dir").ino, SMACK_TX).unwrap(),
+        b"TRUE"
+    );
+    assert_eq!(
+        m.get(lookup(m.fs, root, b"sym_long").ino, SELINUX).unwrap(),
+        sel_val
+    );
+    assert_eq!(
+        m.get(lookup(m.fs, root, b"fifo").ino, SELINUX).unwrap(),
+        sel_val
+    );
+    assert_eq!(
+        m.get(lookup(m.fs, root, b"empty_lbl").ino, SELINUX)
+            .unwrap(),
+        b""
+    );
+}
+
+#[test]
+fn xattr_security_label_needs_space_and_leaves_no_unlabeled_file() {
+    use nxfs::engine::fs::S_IFIFO;
+
+    let big_lbl = [0x42u8; 60_000];
+    let long_target = vec![b'P'; 4095];
+    let mut m = Mount::new(8192);
+    let full = (0..10_000).find(|i| {
+        let name = format!("n{i}");
+        let nb = name.as_bytes();
+        assert_eq!(m.next_xattrs(&[(SELINUX, &big_lbl)]), 0);
+        let made = match i % 3 {
+            0 => m.create(nb),
+            1 => m.mknod(nb, S_IFIFO | 0o640, 0),
+            _ => m.symlink(nb, &long_target),
+        };
+        let Err(rc) = made else { return false };
+        assert_eq!(rc, -ENOSPC);
+        assert!(!m.exists(nb));
+        true
+    });
+    assert!(full.is_some_and(|n| n > 50), "{full:?}");
+    m.remount();
+}
+
+#[test]
+fn xattr_security_label_crash_at_every_device_write() {
+    use nxfs::engine::fs::S_IFIFO;
+
+    let sel_val = b"system_u:object_r:tmp_t:s0\0";
+    let smack_val = b"App";
+    let long_target = vec![b'C'; 4095];
+
+    for sync_mode in [false, true] {
+        reset_write_hook();
+        let base = formatted_disk(4096);
+        let nblocks = base.total_blocks();
+        let mut img = Box::new(TestImage {
+            disk: Mutex::new(base.clone()),
+        });
+        let flags = NXFS_K_MNT_DEFER_RECLAIM | if sync_mode { NXFS_K_MNT_SYNC } else { 0 };
+        let opts = rw_opts(flags, 20_000, 0);
+        let mut fs = ptr::null_mut();
+        let dev = (&mut *img as *mut TestImage).cast();
+        assert_eq!(unsafe { nxfs_k_mount_ex(dev, nblocks, &opts, &mut fs) }, 0);
+        WRITE_HOOK.with(|s| s.borrow_mut().record_writes = true);
+
+        let mut m = Mount {
+            img,
+            nblocks,
+            fs,
+            clock: 20_000,
+        };
+        assert_eq!(m.acls(Some(b"r-acl"), None), 0);
+        assert_eq!(m.next_xattrs(&[(SELINUX, sel_val)]), 0);
+        let _ = m.create(b"reg").unwrap();
+
+        assert_eq!(m.acls(Some(b"d-acl"), Some(b"d-def")), 0);
+        assert_eq!(
+            m.next_xattrs(&[(SMACK64, smack_val), (SMACK_TX, b"TRUE")]),
+            0
+        );
+        let _ = m.mkdir(b"dir");
+
+        assert_eq!(m.next_xattrs(&[(SELINUX, sel_val)]), 0);
+        let _ = m.mknod(b"fifo", S_IFIFO | 0o640, 0).unwrap();
+
+        assert_eq!(m.next_xattrs(&[(SELINUX, sel_val)]), 0);
+        let _ = m.symlink(b"s_short", b"reg").unwrap();
+
+        assert_eq!(
+            m.next_xattrs(&[(SELINUX, sel_val), (SMACK64, smack_val)]),
+            0
+        );
+        let _ = m.symlink(b"s_long", &long_target).unwrap();
+
+        let t = m.tick();
+        assert_eq!(unsafe { nxfs_k_umount_clean(m.fs, t, 0) }, 0);
+        m.fs = ptr::null_mut();
+
+        let log = WRITE_HOOK.with(|s| {
+            let mut st = s.borrow_mut();
+            st.record_writes = false;
+            core::mem::take(&mut st.write_log)
+        });
+        assert!(log.len() >= 10, "expected >=10 writes, got {}", log.len());
+
+        let mut replay = base;
+        for (step, rec) in log.iter().enumerate() {
+            match rec {
+                WriteRecord::Block(b, data) => replay.write_block(*b, data).unwrap(),
+                WriteRecord::Blocks(b, data) => replay.write_blocks(*b, data).unwrap(),
+                WriteRecord::Flush => replay.flush().unwrap(),
+            }
+            let mut cimg = Box::new(TestImage {
+                disk: Mutex::new(replay.clone()),
+            });
+            let cfs = unsafe { mount(&mut cimg, nblocks) };
+            let cm = Mount {
+                img: cimg,
+                nblocks,
+                fs: cfs,
+                clock: 30_000,
+            };
+            let croot = cm.root();
+            let check_opt = |name: &[u8]| -> Option<u64> {
+                let mut a = NxfsKAttr::default();
+                match unsafe { nxfs_k_lookup(cm.fs, croot, name.as_ptr(), name.len(), &mut a) } {
+                    0 => Some(a.ino),
+                    rc => {
+                        assert_eq!(rc, -ENOENT, "sync={sync_mode} step={step} {name:?}");
+                        None
+                    }
+                }
+            };
+            if let Some(ino) = check_opt(b"reg") {
+                assert_eq!(cm.get(ino, ACL_ACCESS).as_deref(), Some(&b"r-acl"[..]));
+                assert_eq!(cm.get(ino, SELINUX).as_deref(), Some(&sel_val[..]));
+            }
+            if let Some(ino) = check_opt(b"dir") {
+                assert_eq!(cm.get(ino, ACL_ACCESS).as_deref(), Some(&b"d-acl"[..]));
+                assert_eq!(cm.get(ino, ACL_DEFAULT).as_deref(), Some(&b"d-def"[..]));
+                assert_eq!(cm.get(ino, SMACK64).as_deref(), Some(&smack_val[..]));
+                assert_eq!(cm.get(ino, SMACK_TX).as_deref(), Some(&b"TRUE"[..]));
+            }
+            if let Some(ino) = check_opt(b"fifo") {
+                assert_eq!(cm.get(ino, SELINUX).as_deref(), Some(&sel_val[..]));
+            }
+            if let Some(ino) = check_opt(b"s_short") {
+                assert_eq!(cm.readlink(ino, 16), b"reg");
+                assert_eq!(cm.get(ino, SELINUX).as_deref(), Some(&sel_val[..]));
+            }
+            if let Some(ino) = check_opt(b"s_long") {
+                assert_eq!(cm.readlink(ino, 4096), long_target);
+                assert_eq!(cm.get(ino, SELINUX).as_deref(), Some(&sel_val[..]));
+                assert_eq!(cm.get(ino, SMACK64).as_deref(), Some(&smack_val[..]));
+            }
+            drop(cm);
+            let mut v = Volume::mount(replay.clone(), false, (90_000, 0)).unwrap();
+            let rep = v.check();
+            assert!(rep.ok(), "sync={sync_mode} step={step}: {:?}", rep.problems);
+        }
+    }
+}
+
+#[test]
+fn xattr_security_labels_keep_within_call_charge() {
+    let mut m = Mount::new(32768);
+    for i in 0..3000 {
+        m.create(format!("f{i}").as_bytes()).unwrap();
+    }
+    m.remount();
+    let most = [0x77; 65536];
+    let sel_val = b"system_u:object_r:user_home_t:s0\0";
+    let long_target = vec![b'Z'; 4095];
+    let mut before = unsafe { nxfs_k_room(m.fs) };
+    let mut used = |m: &Mount, what: &str| {
+        let now = unsafe { nxfs_k_room(m.fs) };
+        assert!(now + 80 >= before, "{what}: {}", before - now);
+        before = now;
+    };
+    assert_eq!(m.acls(Some(&most), Some(&most)), 0);
+    assert_eq!(m.next_xattrs(&[(SELINUX, sel_val), (SMACK64, b"App")]), 0);
+    let _ = m.mkdir(b"d_lbl");
+    used(&m, "dir with ACLs and security labels");
+    assert_eq!(m.next_xattrs(&[(SELINUX, sel_val)]), 0);
+    let _ = m.symlink(b"s_lbl", &long_target).unwrap();
+    used(&m, "long symlink with security label");
 }

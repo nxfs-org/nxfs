@@ -472,8 +472,8 @@ impl NodeCache {
     fn take_entry(&mut self, block: u64) -> Option<CacheEntry> {
         let idx = self.find(block)?;
         let removed = self.slots[idx].take()?;
-        self.bytes -= removed.size;
-        self.count -= 1;
+        self.bytes = self.bytes.saturating_sub(removed.size);
+        self.count = self.count.saturating_sub(1);
         let mask = self.slots.len() - 1;
         let mut hole = idx;
         let mut cur = (hole + 1) & mask;
@@ -566,7 +566,7 @@ impl NodeCache {
         let mask = self.slots.len() - 1;
         let mut idx = self.evict_hand & mask;
         // Two rounds at most: the first may only clear `used` flags.
-        for _ in 0..2 * self.slots.len() {
+        for _ in 0..self.slots.len().saturating_mul(2) {
             if let Some(e) = &mut self.slots[idx] {
                 if e.used {
                     e.used = false;
@@ -582,6 +582,20 @@ impl NodeCache {
             idx = (idx + 1) & mask;
         }
         false
+    }
+
+    /// Evict up to `nr` clean nodes without allocating; returns how many were
+    /// evicted. Frees the slot table when the cache becomes empty.
+    pub(crate) fn shrink(&mut self, nr: usize) -> usize {
+        let mut freed = 0;
+        while freed < nr && self.evict_one() {
+            freed += 1;
+        }
+        if self.count == 0 && !self.slots.is_empty() {
+            self.slots = Vec::new();
+            self.evict_hand = 0;
+        }
+        freed
     }
 
     pub(crate) fn set_limit(&mut self, n: usize) {

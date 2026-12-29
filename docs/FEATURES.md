@@ -70,7 +70,7 @@ No release dates are given. "Existing volumes" states whether a volume created t
 | Online `fsck`, followed by online `scrub` | yes |
 | Rebalancing pool data across added members | yes |
 | Snapshots and `send` for encrypted subvolumes, after an independent review | yes |
-| Kernel module: pools, `fallocate`, clones, long-term tests, packages | yes |
+| Kernel module: pools, long-term tests, packages | yes |
 
 | Later | Existing volumes |
 |---|---|

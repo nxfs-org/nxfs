@@ -340,6 +340,18 @@ impl<D: BlockDevice> Volume<D> {
         self.store.cache_bytes()
     }
 
+    /// Clean nodes currently held in the node cache.
+    pub fn cache_nodes(&self) -> usize {
+        self.store.cache_nodes()
+    }
+
+    /// Evict up to `nr` clean cached nodes without allocating or doing I/O.
+    /// Dirty nodes in an open transaction are not affected. Returns how many
+    /// nodes were evicted.
+    pub fn shrink_cache(&mut self, nr: usize) -> usize {
+        self.store.shrink_cache(nr)
+    }
+
     /// Configured item budget per internal reclamation transaction.
     pub fn reclaim_items_per_txn(&self) -> usize {
         self.reclaim_items_per_txn

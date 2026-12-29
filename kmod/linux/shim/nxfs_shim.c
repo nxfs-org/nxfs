@@ -11,6 +11,7 @@
 #include <linux/delayed_call.h>
 #include <linux/err.h>
 #include <linux/errseq.h>
+#include <linux/falloc.h>
 #include <linux/kprobes.h>
 #include <linux/fs.h>
 #include <linux/fs_context.h>
@@ -36,7 +37,9 @@
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task_stack.h>
+#include <linux/security.h>
 #include <linux/seq_file.h>
+#include <linux/shrinker.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/statfs.h>
@@ -52,10 +55,15 @@
 static_assert(sizeof(struct nxfs_k_attr) == 120);
 static_assert(sizeof(struct nxfs_k_mount_opts) == 24);
 static_assert(sizeof(struct nxfs_k_setattr) == 72);
+static_assert(sizeof(struct nxfs_k_xattr) == 4 * sizeof(size_t));
+static_assert(NXFS_K_FALLOC_KEEP_SIZE == FALLOC_FL_KEEP_SIZE);
+static_assert(NXFS_K_FALLOC_PUNCH_HOLE == FALLOC_FL_PUNCH_HOLE);
+static_assert(NXFS_K_FALLOC_ZERO_RANGE == FALLOC_FL_ZERO_RANGE);
 
 #define NXFS_DEFAULT_COMMIT_SECS	5U
 #define NXFS_MAX_COMMIT_SECS		3600U
 #define NXFS_DEFAULT_MAX_DIRTY_NODES	2048U
+#define NXFS_MAX_INIT_XATTRS		16U
 #define NXFS_RECLAIM_BUDGET		16ULL
 /* Of these, the larger ones that come one after the other. */
 #define NXFS_RECLAIM_ROOMY_STEPS	2ULL
@@ -82,6 +90,9 @@ static_assert(sizeof(struct nxfs_k_setattr) == 72);
  */
 #define NXFS_FOLIO_ORDER		4U
 #define NXFS_FOLIO_PAGES		(1U << NXFS_FOLIO_ORDER)
+#define NXFS_FOLIO_SIZE			((size_t)NXFS_FOLIO_PAGES * PAGE_SIZE)
+#define NXFS_FALLOC_SUPPORTED \
+	(FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE | FALLOC_FL_ZERO_RANGE)
 
 /* The most pages that one read-ahead request takes. */
 #define NXFS_RA_PAGES			256U
@@ -154,8 +165,11 @@ struct nxfs_inode_info {
 	bool pinned_open;
 	bool blocks_shrinking;	/* the core still frees blocks past the end */
 	bool flush_on_close;	/* emptied by a truncate: see nxfs_release */
+	bool write_reserved;	/* under i_rwsem: see nxfs_write_reserved */
 	u64 dirty_pages;	/* admitted pages the core has not written yet */
 	loff_t core_size;	/* the size the core has */
+	atomic_t lost_runs;	/* writeback runs that failed; see nxfs_flush_since */
+	int lost_error;		/* of the last one */
 	/*
 	 * writepages holds it shared from the first page it takes to the end
 	 * of the last core call; a size change holds it exclusively, so no
@@ -225,6 +239,10 @@ struct nxfs_sb_info {
 	/* Single-threaded worker for changing calls & periodic commit/reclaim. */
 	struct workqueue_struct *wq;
 	struct delayed_work commit_work;
+
+	/* Shrinker for clean tree nodes in the core cache. */
+	struct shrinker *shrinker;
+	unsigned long cache_nodes;	/* updated under @lock */
 
 	/* Failure / freeze state. */
 	atomic_t aborted;
@@ -371,7 +389,13 @@ static inline void nxfs_unlock(struct nxfs_sb_info *sbi)
 		if (unlikely(nxfs_k_is_dead(sbi->core))) {
 			nxfs_io_drop(&sbi->io);
 			nxfs_abort_sb(sbi, -EIO, "a call that has panicked");
+			WRITE_ONCE(sbi->cache_nodes, 0);
+		} else {
+			WRITE_ONCE(sbi->cache_nodes,
+				   nxfs_k_cache_nodes(sbi->core));
 		}
+	} else {
+		WRITE_ONCE(sbi->cache_nodes, 0);
 	}
 	nxfs_stack_look(sbi, _THIS_IP_);
 	memalloc_nofs_restore(nofs_flags);
@@ -384,7 +408,8 @@ static void nxfs_abort_sb(struct nxfs_sb_info *sbi, int err, const char *where)
 		pr_crit("nxfs (%s): changes could not be written (error %d in %s): read-only until it is mounted again. 'nxfs fsck' tells whether the volume is damaged\n",
 			sbi->sb->s_id, err, where);
 		WRITE_ONCE(sbi->writable, false);
-		errseq_set(&sbi->sb->s_wb_err, err);
+		/* The log has the reason; for programs, their data is lost. */
+		errseq_set(&sbi->sb->s_wb_err, -EIO);
 		/*
 		 * For user space. Without s_umount a remount can undo it: what
 		 * counts is @aborted.
@@ -467,7 +492,7 @@ static int nxfs_run_here(struct nxfs_sb_info *sbi, nxfs_worker_fn fn,
 	nxfs_lock(sbi);
 	ret = fn(sbi, arg);
 	if (ret && sbi->core && nxfs_k_is_aborted(sbi->core) == 1)
-		nxfs_abort_sb(sbi, -EIO, "core");
+		nxfs_abort_sb(sbi, ret, "core");
 	nxfs_note_change(sbi, pages, calls);
 	nxfs_unlock(sbi);
 	return ret;
@@ -681,11 +706,11 @@ static bool nxfs_make_room(struct nxfs_sb_info *sbi, struct inode *inode,
  * If some stay all the time, a call that @frees goes on: a full volume must let
  * files go, and the core has a reserve for it. Any other gets -ENOSPC.
  */
-static int nxfs_reserve_call(struct nxfs_sb_info *sbi, bool frees)
+static int nxfs_reserve_calls(struct nxfs_sb_info *sbi, u64 calls, bool frees)
 {
 	int round, ret;
 
-	nxfs_space_add_calls(&sbi->space, 1);
+	nxfs_space_add_calls(&sbi->space, calls);
 	for (round = 0;; round++) {
 		ret = nxfs_check_writable(sbi->sb);
 		if (ret || nxfs_space_call_fits(&sbi->space))
@@ -701,8 +726,13 @@ static int nxfs_reserve_call(struct nxfs_sb_info *sbi, bool frees)
 		nxfs_make_room(sbi, NULL, true, 0);
 	}
 	if (ret)
-		nxfs_space_drop_calls(&sbi->space, 1);
+		nxfs_space_drop_calls(&sbi->space, calls);
 	return ret;
+}
+
+static int nxfs_reserve_call(struct nxfs_sb_info *sbi, bool frees)
+{
+	return nxfs_reserve_calls(sbi, 1, frees);
 }
 
 static int nxfs_run_reserved(struct nxfs_sb_info *sbi, nxfs_worker_fn fn,
@@ -785,6 +815,21 @@ static int nxfs_charge_pages(struct inode *inode, unsigned int n)
 	}
 }
 
+/* Count @n more dirty pages of @inode, whether there is space or not. */
+static int nxfs_force_charge_pages(struct inode *inode, unsigned int n)
+{
+	struct nxfs_inode_info *ni = nxfs_i(inode);
+	int ret = nxfs_check_writable(inode->i_sb);
+
+	if (ret)
+		return ret;
+	nxfs_space_force_pages(&nxfs_sbi(inode->i_sb)->space, n);
+	spin_lock(&ni->lock);
+	ni->dirty_pages += n;
+	spin_unlock(&ni->lock);
+	return 0;
+}
+
 /*
  * A call of the core that is running. current->journal_info points to it, so
  * each task has its own, and what another file system has there is put back.
@@ -863,6 +908,15 @@ bool nxfs_c_try(void (*f)(void *data), void *data)
 	wait_for_completion(&w.done);
 	destroy_work_on_stack(&w.work);
 	return w.panicked;
+}
+
+/*
+ * Runs f(data) on the caller's stack without queuing to nxfs_call_wq: used
+ * by shrinker and cache-count calls, which allocate nothing and do no I/O.
+ */
+bool nxfs_c_try_direct(void (*f)(void *data), void *data)
+{
+	return nxfs_try_here(f, data);
 }
 
 static blk_opf_t nxfs_write_opf(unsigned int flags)
@@ -1094,14 +1148,14 @@ static void nxfs_commit_work_fn(struct work_struct *work)
 	    !atomic_read(&sbi->frozen) && sbi->core) {
 		ret = nxfs_k_commit_batch(sbi->core, ts.tv_sec, ts.tv_nsec);
 		if (ret && nxfs_k_is_aborted(sbi->core) == 1)
-			nxfs_abort_sb(sbi, -EIO, "commit_work");
+			nxfs_abort_sb(sbi, ret, "commit_work");
 		if (ret) {
 			nxfs_note_change(sbi, 0, 0);
 		} else {
 			ret = nxfs_reclaim_step(sbi, NXFS_RECLAIM_BUDGET, &ts,
 						&more);
 			if (ret && nxfs_k_is_aborted(sbi->core) == 1)
-				nxfs_abort_sb(sbi, -EIO, "reclaim");
+				nxfs_abort_sb(sbi, ret, "reclaim");
 		}
 	}
 	nxfs_unlock(sbi);
@@ -1130,8 +1184,11 @@ static struct inode *nxfs_alloc_inode(struct super_block *sb)
 	ni->pinned_open = false;
 	ni->blocks_shrinking = false;
 	ni->flush_on_close = false;
+	ni->write_reserved = false;
 	ni->dirty_pages = 0;
 	ni->core_size = 0;
+	atomic_set(&ni->lost_runs, 0);
+	ni->lost_error = 0;
 	ni->flags = 0;
 	return &ni->vfs_inode;
 }
@@ -1282,7 +1339,7 @@ static void nxfs_refresh_dir(struct nxfs_sb_info *sbi, struct inode *dir,
 {
 	struct nxfs_k_attr attr;
 
-	if (!nxfs_k_getattr(sbi->core, dir->i_ino, &attr)) {
+	if (!nxfs_k_getattr_changing(sbi->core, dir->i_ino, &attr)) {
 		if (dir->i_nlink != attr.nlink)
 			set_nlink(dir, attr.nlink);
 		i_size_write(dir, attr.size);
@@ -1904,6 +1961,74 @@ static int nxfs_pass_acls(struct nxfs_sb_info *sbi,
 				b->def_len);
 }
 
+/* Initial security.* xattrs collected by security_inode_init_security(). */
+struct nxfs_init_xattrs {
+	struct nxfs_k_xattr items[NXFS_MAX_INIT_XATTRS];
+	unsigned int count;
+};
+
+static void nxfs_free_init_xattrs(struct nxfs_init_xattrs *x)
+{
+	unsigned int i;
+
+	for (i = 0; i < x->count; i++) {
+		kfree(x->items[i].name);
+		kvfree(x->items[i].value);
+	}
+	x->count = 0;
+}
+
+static int nxfs_initxattrs(struct inode *inode,
+			   const struct xattr *xattr_array,
+			   void *fs_info)
+{
+	struct nxfs_init_xattrs *dst = fs_info;
+	const struct xattr *xattr;
+
+	(void)inode;
+	for (xattr = xattr_array; xattr->name != NULL; xattr++) {
+		size_t suffix_len = strlen(xattr->name);
+		size_t name_len = XATTR_SECURITY_PREFIX_LEN + suffix_len;
+		struct nxfs_k_xattr *item;
+		char *name;
+		void *value = NULL;
+
+		if (!suffix_len || name_len > NAME_MAX)
+			return -EINVAL;
+		if (dst->count >= NXFS_MAX_INIT_XATTRS)
+			return -E2BIG;
+		name = kmalloc(name_len + 1, GFP_KERNEL | __GFP_NOWARN);
+		if (!name)
+			return -ENOMEM;
+		memcpy(name, XATTR_SECURITY_PREFIX, XATTR_SECURITY_PREFIX_LEN);
+		memcpy(name + XATTR_SECURITY_PREFIX_LEN, xattr->name,
+		       suffix_len + 1);
+		if (xattr->value_len) {
+			value = kvmalloc(xattr->value_len,
+					 GFP_KERNEL | __GFP_NOWARN);
+			if (!value) {
+				kfree(name);
+				return -ENOMEM;
+			}
+			memcpy(value, xattr->value, xattr->value_len);
+		}
+		item = &dst->items[dst->count++];
+		item->name = (const unsigned char *)name;
+		item->name_len = name_len;
+		item->value = value;
+		item->value_len = xattr->value_len;
+	}
+	return 0;
+}
+
+static int nxfs_pass_xattrs(struct nxfs_sb_info *sbi,
+			    const struct nxfs_init_xattrs *x)
+{
+	if (!x->count)
+		return 0;
+	return nxfs_k_next_xattrs(sbi->core, x->items, x->count);
+}
+
 static struct posix_acl *nxfs_get_inode_acl(struct inode *inode, int type,
 					    bool rcu)
 {
@@ -2187,7 +2312,10 @@ static int nxfs_write_begin(const struct kiocb *iocb,
 
 	(void)iocb;
 	/* First, because making room must wait for the locks taken here. */
-	ret = nxfs_charge_pages(inode, charged);
+	if (nxfs_i(inode)->write_reserved)
+		ret = nxfs_force_charge_pages(inode, charged);
+	else
+		ret = nxfs_charge_pages(inode, charged);
 	if (ret)
 		return ret;
 	/* Holding i_rwsem: nobody else changes the size. */
@@ -2203,6 +2331,20 @@ static int nxfs_write_begin(const struct kiocb *iocb,
 	if (IS_ERR(folio)) {
 		nxfs_uncharge_pages(inode, charged);
 		ret = PTR_ERR(folio);
+		goto out_unlock;
+	}
+	/*
+	 * A folio that is dirty as a whole, or that a driver stores into, would be
+	 * written as a whole. (Clean, it has no writable mapping, so until it is
+	 * unlocked no such pin can come.)
+	 */
+	if (nxfs_i(inode)->write_reserved && folio_test_large(folio) &&
+	    (folio_test_checked(folio) || nxfs_all_dirty(folio) ||
+	     folio_maybe_dma_pinned(folio))) {
+		nxfs_uncharge_pages(inode, charged);
+		folio_unlock(folio);
+		folio_put(folio);
+		ret = -ENOSPC;
 		goto out_unlock;
 	}
 	/* The caller, too, writes no more than fits into the folio. */
@@ -2268,7 +2410,9 @@ static int nxfs_write_end(const struct kiocb *iocb,
 	if (copied) {
 		flush_dcache_folio(folio);
 		folio_mark_uptodate(folio);
-		nxfs_note_pinned(folio);
+		/* (Only a reader's pin can have come: see nxfs_write_begin().) */
+		if (!nxfs_i(inode)->write_reserved)
+			nxfs_note_pinned(folio);
 		/* Not folio_mark_dirty(), which means all of its pages. */
 		filemap_dirty_folio(mapping, folio);
 		/* Under the folio lock: writepages takes the size after it. */
@@ -2416,6 +2560,8 @@ static int nxfs_submit_run(struct inode *inode, struct nxfs_write_args *args,
 	 */
 	if (ret) {
 		mapping_set_error(inode->i_mapping, ret);
+		WRITE_ONCE(nxfs_i(inode)->lost_error, ret);
+		atomic_inc_return(&nxfs_i(inode)->lost_runs);
 		/* The program may be gone: then the log is all that tells of it. */
 		if (!atomic_read(&sbi->aborted))
 			pr_err_ratelimited("nxfs (%s): inode %lu: error %d writing %zu bytes at %lld, data lost\n",
@@ -2568,6 +2714,81 @@ static const struct address_space_operations nxfs_aops = {
 };
 
 /*
+ * Write [start, end] and wait. An error counts if it came after lost_runs was
+ * @since, whoever wrote the pages. What the mapping keeps for fsync() cannot tell:
+ * an fsync() of somebody else clears the flags, and an old error that nobody has
+ * asked for hides the next one, and would fail calls that lose nothing.
+ */
+static int nxfs_flush_since(struct address_space *mapping, loff_t start,
+			    loff_t end, int since)
+{
+	struct nxfs_inode_info *ni = nxfs_i(mapping->host);
+	int ret = filemap_fdatawrite_range(mapping, start, end);
+
+	filemap_fdatawait_range_keep_errors(mapping, start, end);
+	if (!ret && atomic_read_acquire(&ni->lost_runs) != since)
+		ret = READ_ONCE(ni->lost_error);
+	return ret;
+}
+
+static int nxfs_flush_range(struct address_space *mapping, loff_t start,
+			    loff_t end)
+{
+	return nxfs_flush_since(mapping, start, end,
+				atomic_read(&nxfs_i(mapping->host)->lost_runs));
+}
+
+/*
+ * A write inside one page for which there is no space, with nxfs_make_room()
+ * tried. If fallocate() has reserved the blocks, the write must not fail: only
+ * tree nodes are new, and for them the core has a reserve. But that is small, so
+ * nothing is promised: the page is written at once, and the writer waits for it.
+ * Nor may the rest of its folio be written with it, for which nothing is
+ * reserved: see nxfs_write_begin(). Under the inode lock.
+ */
+static ssize_t nxfs_write_reserved(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct inode *inode = file_inode(iocb->ki_filp);
+	struct nxfs_sb_info *sbi = nxfs_sbi(inode->i_sb);
+	struct nxfs_inode_info *ni = nxfs_i(inode);
+	struct address_space *mapping = inode->i_mapping;
+	loff_t pos = iocb->ki_pos, size = i_size_read(inode);
+	ssize_t wrote;
+	int ret, since;
+
+	nxfs_lock(sbi);
+	ret = nxfs_k_write_is_reserved(sbi->core, inode->i_ino, (u64)pos,
+				       iov_iter_count(from));
+	nxfs_unlock(sbi);
+	if (ret <= 0)
+		return ret ? ret : -ENOSPC;
+	/*
+	 * What a mapping has stored in the folio had its space, and goes first.
+	 * (If that fails, fsync() reports it. It is no error of this write.)
+	 */
+	nxfs_flush_range(mapping, pos, pos + iov_iter_count(from) - 1);
+	since = atomic_read(&ni->lost_runs);
+	ni->write_reserved = true;
+	wrote = __generic_file_write_iter(iocb, from);
+	ni->write_reserved = false;
+	if (wrote <= 0)
+		return wrote;
+	ret = nxfs_flush_since(mapping, pos, pos + wrote - 1, since);
+	if (!ret)
+		return wrote;
+	/* Refused, so neither its data nor its size may stay. */
+	filemap_invalidate_lock(mapping);
+	if (i_size_read(inode) > size && READ_ONCE(ni->core_size) <= size)
+		i_size_write(inode, size);
+	invalidate_inode_pages2_range(mapping, pos >> PAGE_SHIFT,
+				      pos >> PAGE_SHIFT);
+	filemap_invalidate_unlock(mapping);
+	iocb->ki_pos = pos;
+	iov_iter_revert(from, wrote);
+	return ret;
+}
+
+/*
  * __generic_file_write_iter(), under the inode lock. Space is promised for a
  * folio at a time. If that is too much, take what there is page by page: a
  * file can fill the volume.
@@ -2575,16 +2796,23 @@ static const struct address_space_operations nxfs_aops = {
 static ssize_t nxfs_write_pieces(struct kiocb *iocb, struct iov_iter *from)
 {
 	ssize_t done = __generic_file_write_iter(iocb, from), wrote;
+	bool tried;
 
-	if (done != -ENOSPC || iov_iter_count(from) <= PAGE_SIZE)
+	if (done != -ENOSPC)
 		return done;
+	/* (A write inside one page was refused just now.) */
+	tried = offset_in_page(iocb->ki_pos) + iov_iter_count(from) <=
+		PAGE_SIZE;
 	for (done = 0; iov_iter_count(from);) {
 		size_t left = iov_iter_count(from);
 		size_t piece = min_t(size_t, left, PAGE_SIZE -
 				     offset_in_page(iocb->ki_pos));
 
 		iov_iter_truncate(from, piece);
-		wrote = __generic_file_write_iter(iocb, from);
+		wrote = tried ? -ENOSPC :
+				__generic_file_write_iter(iocb, from);
+		if (wrote == -ENOSPC)
+			wrote = nxfs_write_reserved(iocb, from);
 		iov_iter_reexpand(from, left - max_t(ssize_t, wrote, 0));
 		if (wrote <= 0)
 			return done ? done : wrote;
@@ -2640,15 +2868,461 @@ static int nxfs_file_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
-static long nxfs_fallocate_unsup(struct file *file, int mode, loff_t off,
-				 loff_t len)
+/* Round [start, end) out to whole NXFS_FOLIO_SIZE boundaries (inclusive hi). */
+static void nxfs_folio_bounds(loff_t start, loff_t end, loff_t *lo, loff_t *hi)
 {
-	int ret = nxfs_check_writable(file_inode(file)->i_sb);
+	*lo = (loff_t)round_down((u64)start, NXFS_FOLIO_SIZE);
+	if ((u64)end >= (u64)LLONG_MAX - NXFS_FOLIO_SIZE)
+		*hi = LLONG_MAX;
+	else
+		*hi = (loff_t)round_up((u64)end, NXFS_FOLIO_SIZE) - 1;
+}
 
-	(void)mode;
-	(void)off;
-	(void)len;
-	return ret ? ret : -EOPNOTSUPP;
+/*
+ * Unmap shared PTEs covering whole folios around [start, end) and flush them.
+ * Caller holds invalidate_lock exclusively so page_mkwrite cannot re-fault
+ * and re-dirty pages before the core operation finishes.
+ */
+static int nxfs_unmap_and_flush(struct address_space *mapping, loff_t start,
+				loff_t end)
+{
+	loff_t lo, hi;
+
+	nxfs_folio_bounds(start, end, &lo, &hi);
+	unmap_mapping_range(mapping, lo, hi == LLONG_MAX ? 0 : (hi - lo + 1),
+			    0);
+	return nxfs_flush_range(mapping, lo, hi);
+}
+
+/*
+ * The core has changed [start, end), which nxfs_unmap_and_flush() has written:
+ * reads take it from there again. A folio that a driver has made dirty since then
+ * cannot be invalidated, and leaves the file as a truncated one does; only whole
+ * ones, for a part would become zeros. Under the locks of a range operation.
+ */
+static void nxfs_drop_cached(struct inode *inode, loff_t start, loff_t end)
+{
+	loff_t lo, hi;
+
+	if (!invalidate_inode_pages2_range(inode->i_mapping,
+					   start >> PAGE_SHIFT,
+					   (end - 1) >> PAGE_SHIFT))
+		return;
+	nxfs_folio_bounds(start, end, &lo, &hi);
+	if (hi == LLONG_MAX)
+		truncate_pagecache(inode, lo);
+	else
+		truncate_pagecache_range(inode, lo, hi);
+}
+
+/*
+ * The core learns of a file that has grown only when the pages at its new end
+ * are written. Until then it ends the file too early, also for a range before
+ * those pages that has no dirty page itself (a hole). Write them, so that the
+ * core knows the file up to @end. The caller holds the inode lock.
+ */
+static int nxfs_settle_size(struct inode *inode, loff_t end)
+{
+	end = min(end, i_size_read(inode));
+	if (READ_ONCE(nxfs_i(inode)->core_size) >= end)
+		return 0;
+	return nxfs_flush_range(inode->i_mapping,
+				(loff_t)round_down((u64)end - 1, PAGE_SIZE),
+				LLONG_MAX);
+}
+
+static loff_t nxfs_llseek(struct file *file, loff_t offset, int whence)
+{
+	struct inode *inode = file_inode(file);
+	struct nxfs_sb_info *sbi = nxfs_sbi(inode->i_sb);
+	u64 found = 0;
+	int ret;
+
+	if (whence != SEEK_DATA && whence != SEEK_HOLE)
+		return generic_file_llseek(file, offset, whence);
+	if (offset < 0)
+		return -ENXIO;
+
+	inode_lock_shared(inode);
+	if (offset >= i_size_read(inode)) {
+		ret = -ENXIO;
+		goto out_unlock;
+	}
+	if (mapping_tagged(inode->i_mapping, PAGECACHE_TAG_DIRTY) ||
+	    mapping_tagged(inode->i_mapping, PAGECACHE_TAG_WRITEBACK)) {
+		if (atomic_read(&sbi->aborted)) {
+			ret = -EIO;
+			goto out_unlock;
+		}
+		ret = nxfs_flush_range(inode->i_mapping,
+				       (loff_t)round_down((u64)offset,
+							  PAGE_SIZE),
+				       LLONG_MAX);
+		if (ret)
+			goto out_unlock;
+	}
+	nxfs_lock(sbi);
+	ret = nxfs_k_seek(sbi->core, inode->i_ino, (u64)offset,
+			  whence == SEEK_HOLE, &found);
+	nxfs_unlock(sbi);
+	if (ret)
+		goto out_unlock;
+	if (found > (u64)inode->i_sb->s_maxbytes) {
+		ret = -EOVERFLOW;
+		goto out_unlock;
+	}
+	inode_unlock_shared(inode);
+	return vfs_setpos(file, (loff_t)found, inode->i_sb->s_maxbytes);
+
+out_unlock:
+	inode_unlock_shared(inode);
+	return ret;
+}
+
+struct nxfs_fallocate_args {
+	struct inode *inode;
+	u32 mode;
+	u64 off;
+	u64 len;
+	struct timespec64 ts;
+	struct nxfs_k_attr out;
+};
+
+static int nxfs_do_fallocate(struct nxfs_sb_info *sbi, void *opaque)
+{
+	struct nxfs_fallocate_args *a = opaque;
+	struct inode *inode = a->inode;
+	struct nxfs_inode_info *ni = nxfs_i(inode);
+	int ret;
+
+	ret = nxfs_k_fallocate(sbi->core, inode->i_ino, a->mode, a->off,
+			       a->len, a->ts.tv_sec, a->ts.tv_nsec, &a->out);
+	/* The first steps of a call that failed are done all the same. */
+	if (ret && nxfs_k_getattr_changing(sbi->core, inode->i_ino, &a->out))
+		return ret;
+	ni->core_size = a->out.size;
+	nxfs_apply_blocks(inode, &a->out);
+	if (ret) {
+		struct timespec64 at = {
+			.tv_sec = a->out.ctime_sec,
+			.tv_nsec = a->out.ctime_nsec,
+		}, now = inode_get_ctime(inode);
+
+		if (timespec64_compare(&at, &now) <= 0)
+			return ret;
+	}
+	inode_set_ctime(inode, a->out.ctime_sec, a->out.ctime_nsec);
+	if (a->mode & (NXFS_K_FALLOC_PUNCH_HOLE | NXFS_K_FALLOC_ZERO_RANGE))
+		inode_set_mtime(inode, a->out.mtime_sec, a->out.mtime_nsec);
+	nxfs_bump_iversion(inode);
+	return ret;
+}
+
+static long nxfs_fallocate(struct file *file, int mode, loff_t offset,
+			   loff_t len)
+{
+	struct inode *inode = file_inode(file);
+	struct super_block *sb = inode->i_sb;
+	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
+	struct nxfs_inode_info *ni = nxfs_i(inode);
+	struct address_space *mapping = inode->i_mapping;
+	bool punch = (mode & FALLOC_FL_PUNCH_HOLE) != 0;
+	bool zero = (mode & FALLOC_FL_ZERO_RANGE) != 0;
+	bool keep = (mode & FALLOC_FL_KEEP_SIZE) != 0;
+	bool changed = false;
+	loff_t end, cur, size;
+	int ret;
+
+	if ((mode & ~NXFS_FALLOC_SUPPORTED) || (punch && (zero || !keep)))
+		return -EOPNOTSUPP;
+	if (offset < 0 || len <= 0)
+		return -EINVAL;
+	if (offset > sb->s_maxbytes || len > sb->s_maxbytes - offset)
+		return -EFBIG;
+	ret = nxfs_check_writable(sb);
+	if (ret)
+		return ret;
+	end = offset + len;
+
+	inode_lock(inode);
+	ret = nxfs_check_writable(sb);
+	if (ret)
+		goto out_unlock;
+	if (!S_ISREG(inode->i_mode)) {
+		ret = -EINVAL;
+		goto out_unlock;
+	}
+	size = i_size_read(inode);
+	if (!keep && end > size) {
+		ret = inode_newsize_ok(inode, end);
+		if (ret)
+			goto out_unlock;
+	}
+	ret = file_remove_privs(file);
+	if (ret)
+		goto out_unlock;
+	inode_dio_wait(inode);
+
+	if (punch || zero) {
+		loff_t lo, hi;
+
+		nxfs_folio_bounds(offset, end, &lo, &hi);
+		ret = nxfs_flush_range(mapping, lo, hi);
+	} else if (offset < size) {
+		ret = nxfs_flush_range(mapping, offset, min(end, size) - 1);
+	}
+	if (ret)
+		goto out_unlock;
+
+	for (cur = offset; cur < end;) {
+		u64 left = (u64)(end - cur);
+		u64 step = left <= NXFS_K_RANGE_MAX ?
+			   left :
+			   NXFS_K_RANGE_MAX - ((u64)cur & (PAGE_SIZE - 1));
+		loff_t piece_end = cur + step;
+		u32 kmode = 0;
+		u64 piece_blocks, calls;
+		struct nxfs_fallocate_args args = {
+			.inode = inode,
+			.off = (u64)cur,
+			.len = step,
+		};
+		bool retried = false;
+
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			break;
+		}
+		cond_resched();
+		if (punch)
+			kmode = NXFS_K_FALLOC_PUNCH_HOLE |
+				NXFS_K_FALLOC_KEEP_SIZE;
+		else if (zero)
+			kmode = NXFS_K_FALLOC_ZERO_RANGE;
+		if (keep || piece_end < end)
+			kmode |= NXFS_K_FALLOC_KEEP_SIZE;
+		args.mode = kmode;
+
+		piece_blocks = DIV_ROUND_UP_ULL((u64)piece_end, PAGE_SIZE) -
+			       ((u64)cur >> PAGE_SHIFT);
+		if (punch)
+			calls = DIV_ROUND_UP_ULL(piece_blocks,
+						 16 * NXFS_CALL_CHARGE) +
+				NXFS_RECLAIM_CALLS;
+		else
+			calls = DIV_ROUND_UP_ULL(piece_blocks * 2,
+						 NXFS_CALL_CHARGE) +
+				NXFS_RECLAIM_CALLS;
+
+		for (;;) {
+			ret = nxfs_reserve_calls(sbi, calls, punch);
+			if (ret)
+				break;
+			filemap_invalidate_lock(mapping);
+			if (punch || zero) {
+				ret = nxfs_unmap_and_flush(mapping, cur,
+							   piece_end);
+				if (ret) {
+					nxfs_space_drop_calls(&sbi->space,
+							      calls);
+					filemap_invalidate_unlock(mapping);
+					break;
+				}
+			}
+			down_write(&ni->wb_sem);
+			ktime_get_coarse_real_ts64(&args.ts);
+			ret = nxfs_run_work(sbi, nxfs_do_fallocate, &args, 0,
+					    calls);
+			changed = true;
+			if (!ret) {
+				loff_t old = i_size_read(inode);
+
+				if (!punch &&
+				    !(kmode & NXFS_K_FALLOC_KEEP_SIZE) &&
+				    (loff_t)args.out.size > old) {
+					nxfs_close_last_folio(inode, old);
+					i_size_write(inode, args.out.size);
+				}
+			}
+			if (punch || zero)
+				nxfs_drop_cached(inode, cur, piece_end);
+			up_write(&ni->wb_sem);
+			filemap_invalidate_unlock(mapping);
+			if (ret == -ENOSPC && !retried) {
+				retried = true;
+				nxfs_make_room(sbi, inode, true,
+					       calls * NXFS_CALL_CHARGE);
+				continue;
+			}
+			break;
+		}
+		if (ret)
+			break;
+		cur = piece_end;
+	}
+	if (changed)
+		nxfs_arm_after_mutation(sbi);
+out_unlock:
+	inode_unlock(inode);
+	if (!ret && ((file->f_flags & O_DSYNC) || IS_SYNC(inode)))
+		ret = vfs_fsync_range(file, offset, end - 1, 1);
+	return ret;
+}
+
+struct nxfs_clone_args {
+	struct inode *src;
+	struct inode *dst;
+	u64 src_off;
+	u64 dst_off;
+	u64 len;
+	u64 cloned;
+	struct timespec64 ts;
+	struct nxfs_k_attr out;
+};
+
+static int nxfs_do_clone(struct nxfs_sb_info *sbi, void *opaque)
+{
+	struct nxfs_clone_args *a = opaque;
+	struct inode *dst = a->dst;
+	struct nxfs_inode_info *ni = nxfs_i(dst);
+	int ret;
+
+	a->cloned = 0;
+	ret = nxfs_k_clone_range(sbi->core, a->src->i_ino, a->src_off,
+				 dst->i_ino, a->dst_off, a->len,
+				 a->ts.tv_sec, a->ts.tv_nsec,
+				 &a->cloned, &a->out);
+	if (ret || !a->cloned)
+		return ret;
+	ni->core_size = a->out.size;
+	nxfs_apply_blocks(dst, &a->out);
+	nxfs_apply_mctime(dst, &a->out);
+	nxfs_bump_iversion(dst);
+	return 0;
+}
+
+static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
+				    struct file *file_out, loff_t pos_out,
+				    loff_t len, unsigned int remap_flags)
+{
+	struct inode *inode_in = file_inode(file_in);
+	struct inode *inode_out = file_inode(file_out);
+	struct super_block *sb = inode_out->i_sb;
+	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
+	struct nxfs_inode_info *ni_out = nxfs_i(inode_out);
+	loff_t done = 0;
+	int ret;
+
+	if (remap_flags & REMAP_FILE_DEDUP)
+		return -EOPNOTSUPP;
+	if (remap_flags & ~REMAP_FILE_ADVISORY)
+		return -EINVAL;
+	ret = nxfs_check_writable(sb);
+	if (ret)
+		return ret;
+
+	lock_two_nondirectories(inode_in, inode_out);
+	ret = nxfs_check_writable(sb);
+	if (ret)
+		goto out_unlock;
+	ret = generic_remap_file_range_prep(file_in, pos_in, file_out, pos_out,
+					    &len, remap_flags);
+	if (ret < 0 || !len)
+		goto out_unlock;
+	ret = nxfs_settle_size(inode_in, pos_in + len);
+	if (ret)
+		goto out_unlock;
+
+	while (done < len) {
+		u64 step = min_t(u64, (u64)(len - done), NXFS_K_RANGE_MAX);
+		loff_t cur_in = pos_in + done;
+		loff_t cur_out = pos_out + done;
+		u64 piece_blocks = DIV_ROUND_UP_ULL((u64)cur_out + step,
+						    PAGE_SIZE) -
+				   ((u64)cur_out >> PAGE_SHIFT);
+		u64 calls = DIV_ROUND_UP_ULL(piece_blocks * 2,
+					     NXFS_CALL_CHARGE) +
+			    NXFS_RECLAIM_CALLS;
+		struct nxfs_clone_args args = {
+			.src = inode_in,
+			.dst = inode_out,
+			.src_off = (u64)cur_in,
+			.dst_off = (u64)cur_out,
+			.len = step,
+		};
+		bool retried = false;
+
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			break;
+		}
+		cond_resched();
+		for (;;) {
+			ret = nxfs_reserve_calls(sbi, calls, false);
+			if (ret)
+				break;
+			filemap_invalidate_lock_two(inode_in->i_mapping,
+						    inode_out->i_mapping);
+			ret = nxfs_unmap_and_flush(inode_in->i_mapping,
+						   cur_in, cur_in + step);
+			if (!ret)
+				ret = nxfs_unmap_and_flush(inode_out->i_mapping,
+							   cur_out,
+							   cur_out + step);
+			if (ret) {
+				nxfs_space_drop_calls(&sbi->space, calls);
+				filemap_invalidate_unlock_two(inode_in->i_mapping,
+							      inode_out->i_mapping);
+				break;
+			}
+			down_write(&ni_out->wb_sem);
+			ktime_get_coarse_real_ts64(&args.ts);
+			ret = nxfs_run_work(sbi, nxfs_do_clone, &args, 0,
+					    calls);
+			if (!ret && args.cloned) {
+				loff_t old = i_size_read(inode_out);
+
+				if ((loff_t)args.out.size > old) {
+					nxfs_close_last_folio(inode_out, old);
+					i_size_write(inode_out, args.out.size);
+				}
+				done += args.cloned;
+			}
+			/* (After an error, too: a part can be done.) */
+			nxfs_drop_cached(inode_out, cur_out, cur_out + step);
+			up_write(&ni_out->wb_sem);
+			filemap_invalidate_unlock_two(inode_in->i_mapping,
+						      inode_out->i_mapping);
+			if (ret == -ENOSPC && !retried) {
+				retried = true;
+				nxfs_make_room(sbi, inode_out, true,
+					       calls * NXFS_CALL_CHARGE);
+				continue;
+			}
+			break;
+		}
+		/* Not 0: copy_file_range() would take it for the end of file. */
+		if (!ret && !args.cloned)
+			ret = -EIO;
+		if (ret)
+			break;
+	}
+	if (done > 0)
+		nxfs_arm_after_mutation(sbi);
+
+out_unlock:
+	unlock_two_nondirectories(inode_in, inode_out);
+	if (done > 0 && (!ret || (remap_flags & REMAP_FILE_CAN_SHORTEN))) {
+		if ((file_out->f_flags & O_DSYNC) || IS_SYNC(inode_out)) {
+			int sync_ret = vfs_fsync_range(file_out, pos_out,
+						       pos_out + done - 1, 1);
+
+			if (sync_ret)
+				return sync_ret;
+		}
+		return done;
+	}
+	return ret ? ret : done;
 }
 
 /*
@@ -2862,7 +3536,7 @@ static int nxfs_do_write_inode(struct nxfs_sb_info *sbi, void *opaque)
 	u64 ino = a->inode->i_ino;
 	int ret;
 
-	ret = nxfs_k_getattr(sbi->core, ino, &a->attr);
+	ret = nxfs_k_getattr_changing(sbi->core, ino, &a->attr);
 	if (ret)
 		return ret;
 	nxfs_set_times(r, a->inode);
@@ -2986,6 +3660,7 @@ struct nxfs_make_args {
 	u32 gid;
 	struct timespec64 ts;
 	struct nxfs_acl_bytes acls;
+	struct nxfs_init_xattrs xattrs;
 	struct nxfs_k_attr child_attr;
 };
 
@@ -2997,6 +3672,11 @@ static int nxfs_do_make(struct nxfs_sb_info *sbi, void *opaque)
 	ret = nxfs_pass_acls(sbi, &a->acls);
 	if (ret)
 		return ret;
+	ret = nxfs_pass_xattrs(sbi, &a->xattrs);
+	if (ret) {
+		nxfs_k_next_acls(sbi->core, NULL, 0, NULL, 0);
+		return ret;
+	}
 	switch (a->kind) {
 	case NXFS_MK_REG:
 		ret = nxfs_k_create(sbi->core, a->dir->i_ino, a->name, a->name_len,
@@ -3102,6 +3782,23 @@ static int nxfs_make_node(struct mnt_idmap *idmap, struct inode *dir,
 		ret = -ENOMEM;
 		goto out;
 	}
+	inode->i_mode = mode;
+	inode->i_uid = kuid;
+	if (dir->i_mode & S_ISGID) {
+		inode->i_gid = dir->i_gid;
+		if (S_ISDIR(mode))
+			inode->i_mode |= S_ISGID;
+	} else {
+		inode->i_gid = kgid;
+	}
+	ret = security_inode_init_security(inode, dir, &dentry->d_name,
+					   nxfs_initxattrs, &args->xattrs);
+	if (ret == -EOPNOTSUPP)
+		ret = 0;
+	if (ret) {
+		iput(inode);
+		goto out;
+	}
 	ret = nxfs_run_using_space(sbi, nxfs_do_make, args, false);
 	if (ret) {
 		iput(inode);
@@ -3125,6 +3822,7 @@ out:
 	posix_acl_release(acl);
 	posix_acl_release(dacl);
 	nxfs_free_acl_bytes(&args->acls);
+	nxfs_free_init_xattrs(&args->xattrs);
 	kfree(args);
 	return ret;
 }
@@ -3133,7 +3831,8 @@ static int nxfs_create(struct mnt_idmap *idmap, struct inode *dir,
 		       struct dentry *dentry, umode_t mode, bool excl)
 {
 	(void)excl;
-	return nxfs_make_node(idmap, dir, dentry, NXFS_MK_REG, mode, 0, NULL);
+	return nxfs_make_node(idmap, dir, dentry, NXFS_MK_REG,
+			      S_IFREG | (mode & 07777), 0, NULL);
 }
 
 static struct dentry *nxfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
@@ -3808,7 +4507,7 @@ static const struct inode_operations nxfs_special_iops = {
 
 static const struct file_operations nxfs_file_fops = {
 	.owner = THIS_MODULE,
-	.llseek = generic_file_llseek,
+	.llseek = nxfs_llseek,
 	.read_iter = generic_file_read_iter,
 	.write_iter = nxfs_write_iter,
 	.splice_read = filemap_splice_read,
@@ -3816,7 +4515,8 @@ static const struct file_operations nxfs_file_fops = {
 	.mmap_prepare = nxfs_file_mmap_prepare,
 	.open = nxfs_file_open,
 	.release = nxfs_release,
-	.fallocate = nxfs_fallocate_unsup,
+	.fallocate = nxfs_fallocate,
+	.remap_file_range = nxfs_remap_file_range,
 	.fsync = nxfs_fsync,
 };
 
@@ -3896,6 +4596,48 @@ static int nxfs_do_umount_clean(struct nxfs_sb_info *sbi, void *opaque)
 	return ret;
 }
 
+static unsigned long nxfs_shrink_count(struct shrinker *shrinker,
+				       struct shrink_control *sc)
+{
+	struct nxfs_sb_info *sbi = shrinker->private_data;
+
+	if (!(sc->gfp_mask & __GFP_FS))
+		return 0;
+	return READ_ONCE(sbi->cache_nodes);
+}
+
+static unsigned long nxfs_shrink_scan(struct shrinker *shrinker,
+				      struct shrink_control *sc)
+{
+	struct nxfs_sb_info *sbi = shrinker->private_data;
+	unsigned int nofs_flags;
+	size_t freed, left = 0;
+
+	if (!(sc->gfp_mask & __GFP_FS))
+		return SHRINK_STOP;
+	if (!sc->nr_to_scan)
+		return 0;
+	if (!mutex_trylock(&sbi->lock))
+		return SHRINK_STOP;
+	nofs_flags = memalloc_nofs_save();
+	if (!sbi->core || nxfs_k_is_dead(sbi->core)) {
+		WRITE_ONCE(sbi->cache_nodes, 0);
+		memalloc_nofs_restore(nofs_flags);
+		mutex_unlock(&sbi->lock);
+		return SHRINK_STOP;
+	}
+	freed = nxfs_k_shrink_cache(sbi->core, sc->nr_to_scan, &left);
+	if (unlikely(nxfs_k_is_dead(sbi->core))) {
+		nxfs_io_drop(&sbi->io);
+		nxfs_abort_sb(sbi, -EIO, "a call that has panicked");
+		left = 0;
+	}
+	WRITE_ONCE(sbi->cache_nodes, left);
+	memalloc_nofs_restore(nofs_flags);
+	mutex_unlock(&sbi->lock);
+	return freed ? freed : SHRINK_STOP;
+}
+
 static void nxfs_put_super(struct super_block *sb)
 {
 	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
@@ -3903,6 +4645,10 @@ static void nxfs_put_super(struct super_block *sb)
 
 	if (!sbi)
 		return;
+	if (sbi->shrinker) {
+		shrinker_free(sbi->shrinker);
+		sbi->shrinker = NULL;
+	}
 	if (sbi->wq)
 		cancel_delayed_work_sync(&sbi->commit_work);
 
@@ -4248,6 +4994,16 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		goto out_core;
 	super_set_uuid(sb, uuid, sizeof(uuid));
 
+	sbi->shrinker = shrinker_alloc(0, "nxfs-%s", sb->s_id);
+	if (!sbi->shrinker) {
+		ret = -ENOMEM;
+		goto out_core;
+	}
+	sbi->shrinker->count_objects = nxfs_shrink_count;
+	sbi->shrinker->scan_objects = nxfs_shrink_scan;
+	sbi->shrinker->seeks = DEFAULT_SEEKS;
+	sbi->shrinker->private_data = sbi;
+
 	root_inode = nxfs_iget(sb, &margs->root_attr, 0);
 	if (IS_ERR(root_inode)) {
 		ret = PTR_ERR(root_inode);
@@ -4259,6 +5015,7 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 		goto out_core;
 	}
 
+	shrinker_register(sbi->shrinker);
 	kfree(margs);
 	/* Reclaim any crash-leftover orphans promptly on RW mount. */
 	if (!rdonly)
@@ -4267,6 +5024,10 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 out_core:
 	nxfs_mount_failed(sb, ret, fc->sb_flags);
+	if (sbi->shrinker) {
+		shrinker_free(sbi->shrinker);
+		sbi->shrinker = NULL;
+	}
 	if (sbi->core) {
 		unsigned int nofs_flags = memalloc_nofs_save();
 

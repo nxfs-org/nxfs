@@ -18,15 +18,18 @@ w=$(realpath -m "${1:-$(dirname "$0")/../../../target/kmod-rw-data-test}")
 ops=${OPS:-6000}
 
 # The same operations on FUSE and on the module, over copies of one image.
-workload() { # SEED OPTIONS CASEDIR
-  local seed=$1 opts=$2 cdir=$3
+# With the test hook PARAMETER=VALUE, if given.
+workload() { # SEED OPTIONS [PARAMETER=VALUE] CASEDIR
+  local seed=$1 opts=$2 cdir=${!#} hook=""
+  [ $# = 3 ] || hook="echo ${3#*=} > /sys/module/nxfs/parameters/${3%%=*} || fail hook"
   "$nxfs" mkfs "$cdir/kmod.img" 65536 --force --lz4 > /dev/null
   cp "$cdir/kmod.img" "$cdir/fuse.img"
   fuse_mount "$cdir/fuse.img"
   "$w/vm-rw-data" workload "$w/mnt" "$seed" "$ops" > "$cdir/host.log" 2>&1 \
     < /dev/null || reasons+=("host: $(tail -1 "$cdir/host.log")")
   fuse_umount
-  run_guest "$cdir" "rw '$opts'; data workload \$N $seed $ops; um; rw; list; um" \
+  run_guest "$cdir" "$hook
+rw '$opts'; data workload \$N $seed $ops; um; rw; list; um" \
     "$cdir/kmod.img"
   want "$cdir" "WORKLOAD-OK ops=$ops"
   fsck_clean "$cdir" "$cdir/kmod.img"
@@ -35,7 +38,7 @@ workload() { # SEED OPTIONS CASEDIR
   fuse_listing "$cdir/fuse.img" | awk '{ $4 = $5 = ""; print }' > "$cdir/ref.txt"
   awk '{ $4 = $5 = ""; print }' "$cdir/vm.txt" | diff "$cdir/ref.txt" - \
     > "$cdir/ref.diff" || reasons+=("result differs from the FUSE run")
-  detail="seed $seed, $ops operations, options '$opts', $(wc -l < "$cdir/vm.txt") files as on FUSE"
+  detail="seed $seed, $ops operations, options '$opts'${hook:+, $3}, $(wc -l < "$cdir/vm.txt") files as on FUSE"
 }
 
 semantics() {
@@ -422,6 +425,9 @@ sync; um; [ "$(dmesg | grep -c "data lost")" = 0 ] || fail lost' "$1/b.img"
 run_case 00-space-model space_model
 run_case 01-workload workload 1 commit=1
 run_case 02-workload-discard workload 2 commit=5,discard
+# Memory too short for copies of the blocks: they are written from the caller's.
+run_case 02-workload-no-copy workload 3 commit=1 fail_copy_every=1
+run_case 02-workload-few-copies workload 4 commit=1 fail_copy_every=3
 run_case 03-semantics semantics
 run_case 04-concurrent concurrent
 run_case 05-fill-small fill 24576 3
