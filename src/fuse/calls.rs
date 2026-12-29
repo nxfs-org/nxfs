@@ -176,10 +176,19 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
                 let i = v
                     .with_strip(strip, |v| match &acl {
                         None => change(v),
-                        Some(acl) => v.grouped(Class::Adding, chmod_cost(acl.len(), &strip), |v| {
-                            v.set_xattr(r, acl::ACCESS, acl, 0)?;
-                            change(v)
-                        }),
+                        Some(acl) => {
+                            let set = |v: &mut Volume<D>| {
+                                v.set_xattr(r, acl::ACCESS, acl, 0)?;
+                                change(v)
+                            };
+                            match v.grouped(Class::Adding, chmod_cost(acl.len(), &strip), set) {
+                                // (The ACL keeps its length.)
+                                Err(NxfsError::NoSpace) if size.is_none() => {
+                                    v.grouped(Class::Freeing, chmod_cost_in_place(&strip), set)
+                                }
+                                r => r,
+                            }
+                        }
                     })
                     .map_err(e)?;
                 lock_privs(&privs).note_inode(r.ino, &i);

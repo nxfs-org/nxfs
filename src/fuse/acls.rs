@@ -48,7 +48,7 @@ pub(super) fn set_acl<D: BlockDevice>(
         ),
         _ => (Class::Giving, Cost::INODE),
     };
-    v.grouped(class, cost, |v| {
+    let change = |v: &mut Volume<D>| {
         if store {
             v.set_xattr(r, name, &value, 0)?;
         } else if remove.is_some() {
@@ -59,23 +59,36 @@ pub(super) fn set_acl<D: BlockDevice>(
         }
         v.setattr(r, Some(mode & 0o7777), None, None, None, None)
             .map(Some)
-    })
+    };
+    match v.grouped(class, cost, change) {
+        // (One that is not longer than the old one needs no more room.)
+        Err(NxfsError::NoSpace) if store => v.grouped(Class::Freeing, Cost::items(2, 0), change),
+        r => r,
+    }
     .map_err(e)
 }
 
 /// What a chmod changes that stores an ACL of `len` bytes and can also cut the file, and
 /// take its capabilities away.
 pub(super) fn chmod_cost(len: usize, strip: &Strip) -> Cost {
-    let capability = match strip.capability {
-        true => Cost::items(1, 0) + Cost::old_attribute(),
-        false => Cost::NONE,
-    };
     Cost::attribute(len)
         + Cost::INODE
         + Cost::INLINE
         + Cost::items(1, 1)
         + Cost::write(1, 1, 1)
-        + capability
+        + capability_cost(strip)
+}
+
+/// The same with an ACL that takes the place of one as long as it, and no new size.
+pub(super) fn chmod_cost_in_place(strip: &Strip) -> Cost {
+    Cost::items(2, 0) + capability_cost(strip)
+}
+
+fn capability_cost(strip: &Strip) -> Cost {
+    match strip.capability {
+        true => Cost::items(1, 0) + Cost::old_attribute(),
+        false => Cost::NONE,
+    }
 }
 
 /// The access ACL of the inode, if it has one, after a chmod to `mode`.

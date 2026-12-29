@@ -114,7 +114,8 @@ impl<D: BlockDevice> Volume<D> {
 
     /// `fallocate(mode, off, len)`:
     /// - 0 or `KEEP_SIZE`: preallocate the holes of the range (reads stay
-    ///   zero; later writes there cannot fail for lack of space); without
+    ///   zero; later writes there have their blocks, and take what they need for
+    ///   nodes from the reserve of accepted work: SPACE 5, class 2); without
     ///   `KEEP_SIZE` the size grows to cover the range.
     /// - `PUNCH_HOLE | KEEP_SIZE`: deallocate whole blocks of the range and
     ///   zero partial edge blocks; the size never changes.

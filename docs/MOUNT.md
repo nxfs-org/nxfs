@@ -121,10 +121,15 @@ was read`. In these cases run `nxfs scrub` on a pool, or `nxfs fsck`, which list
   Decrypted data is held in the page cache like any other data; use encrypted swap. An attacker with write access to
   the locked drive can restore an older state of the whole subvolume without being detected. The encryption has not been
   reviewed by an independent party.
-- **Full volumes:** deletions and writes to space reserved with `fallocate` succeed. Other modifications, such as changes
-  to permissions or attributes, can fail with "no space". In a subvolume with snapshots, deletions can also fail with
-  "no space", because the snapshots still reference the data. In that case delete a snapshot (`nxfs delete-subvol`), which
-  always succeeds. Once the last snapshot has been deleted, all deletions succeed again.
+- **Full volumes:** deletions, writes to space reserved with `fallocate`, and changes to permissions, owners and times
+  succeed. Writes to reserved space need metadata blocks where they split an extent, and the reserve for these is limited:
+  on a completely full volume they can fail as well after many single blocks in random order (several hundred on a volume
+  of 128 MiB). The
+  value of an extended attribute of at most 1024 bytes can be replaced by one that is not longer. Other
+  modifications, such as new attributes, can fail with "no space". In a subvolume with snapshots, deletions and changes
+  to permissions can also fail with "no space", because the snapshots still reference the data. In that case delete a
+  snapshot (`nxfs delete-subvol`), which always succeeds. Once the last snapshot has been deleted, all of these succeed
+  again.
 - **A `chown` by root that changes neither owner nor group** (`-1, -1`) retains the set-user-ID and set-group-ID
   bits, because NXFS cannot distinguish this request from others that must retain them.
 - **Pools on image files** stop all modifications until the next mount if the disk that holds *any* of the images

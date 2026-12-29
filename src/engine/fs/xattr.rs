@@ -669,7 +669,8 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Set an extended attribute. `XATTR_CREATE` fails with `Exist` if it
     /// exists, `XATTR_REPLACE` with `NoData` if it does not. A replaced
-    /// value's blocks are freed in the same transaction.
+    /// value's blocks are freed in the same transaction. On a full volume a value in
+    /// the item can still be replaced by one that is not longer.
     pub fn set_xattr(&mut self, r: InodeRef, name: &[u8], value: &[u8], flags: u32) -> Result<()> {
         valid_xattr_name(name)?;
         if value.len() > XATTR_VALUE_MAX {
@@ -679,7 +680,7 @@ impl<D: BlockDevice> Volume<D> {
             return Err(NxfsError::Invalid);
         }
         let cost = Cost::attribute(value.len());
-        self.txn(Class::Adding, cost, |v| {
+        self.in_place(Class::Adding, cost, Cost::items(2, 0), |v| {
             let mut i = v.checked(r)?;
             let mut gap = None;
             let existing = v.locate_xattr_item_with_gap(r.ino, name, &mut gap)?;
@@ -687,6 +688,12 @@ impl<D: BlockDevice> Volume<D> {
                 (Some(_), XATTR_CREATE) => return Err(NxfsError::Exist),
                 (None, XATTR_REPLACE) => return Err(NxfsError::NoData),
                 _ => {}
+            }
+            if v.store.class() == Class::Freeing {
+                let hit = existing.ok_or(NxfsError::NoSpace)?;
+                v.xattr_change_at(r.ino, hit, value)?;
+                i.ctime = v.now;
+                return v.put_inode(r.ino, &mut i);
             }
             let value = v.xattr_write_value(r.ino, value)?;
             if let Some((k, cont, list, pos)) = existing {
@@ -706,6 +713,31 @@ impl<D: BlockDevice> Volume<D> {
             i.ctime = v.now;
             v.put_inode(r.ino, &mut i)
         })
+    }
+
+    /// Put `value` in the place of a value in the item that is not shorter, with the
+    /// last blocks if need be. `NoSpace` for everything else.
+    #[inline(never)]
+    fn xattr_change_at(&mut self, ino: u64, hit: XattrHit, value: &[u8]) -> Result<()> {
+        let (k, cont, mut list, pos) = hit;
+        let fits = matches!(&list[pos].value, XValue::Inline(old) if value.len() <= old.len());
+        let r = match fits {
+            false => Ok(false),
+            true => self.may_change_with_last(&[k, inode_key(ino)], &Cost::items(2, 0)),
+        };
+        let r = match r {
+            Ok(true) => {
+                let new = XValue::Inline(value.to_vec());
+                let mut old = core::mem::replace(&mut list[pos].value, new);
+                if let XValue::Inline(old) = &mut old {
+                    self.wipe_secret(old);
+                }
+                self.put_rest(k, cont, &list)
+            }
+            r => r.and(Err(NxfsError::NoSpace)),
+        };
+        self.forget_xattrs(&mut list);
+        r
     }
 
     /// Remove an extended attribute (`NoData` if absent). A deletion: one that has
@@ -760,6 +792,25 @@ impl<D: BlockDevice> Volume<D> {
         }
         let old = self.xattr_cost(ino, b"security.capability")?;
         Ok(old.map_or(Cost::NONE, |old| Cost::items(1, 0) + old))
+    }
+
+    /// Whether there is room in a call of class `Freeing` for a change of inode `ino`
+    /// with what `strip_in` does; `cost`: both. A long value goes only like other work
+    /// that gives space back.
+    pub(super) fn may_strip(&mut self, ino: u64, cost: &Cost) -> Result<bool> {
+        if *cost == Cost::INODE {
+            return self.may_change_with_last(&[inode_key(ino)], cost);
+        }
+        let hit = self.locate_xattr_item(ino, b"security.capability")?;
+        let Some((k, _, mut list, pos)) = hit else {
+            return self.may_change_with_last(&[inode_key(ino)], cost);
+        };
+        let inline = matches!(list[pos].value, XValue::Inline(_));
+        self.forget_xattrs(&mut list);
+        match inline {
+            true => self.may_change_with_last(&[k, inode_key(ino)], cost),
+            false => Ok(self.store.may(Class::Giving, cost)),
+        }
     }
 
     /// What goes with the value of an attribute, if there is one.

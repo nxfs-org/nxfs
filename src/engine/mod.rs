@@ -110,6 +110,8 @@ mod groups_tests;
 #[cfg(test)]
 mod hiding_tests;
 #[cfg(test)]
+mod in_place_tests;
+#[cfg(test)]
 mod inner_node_tests;
 #[cfg(test)]
 mod inode_bits_tests;

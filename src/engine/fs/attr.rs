@@ -48,13 +48,25 @@ impl<D: BlockDevice> Volume<D> {
 
     /// `setattr` with every change in one struct (see `SetAttr::ctime`).
     pub fn setattr_with(&mut self, r: InodeRef, a: &SetAttr) -> Result<InodeItem> {
+        self.setattr_as(Class::Adding, r, a)
+    }
+
+    pub(super) fn setattr_as(
+        &mut self,
+        class: Class,
+        r: InodeRef,
+        a: &SetAttr,
+    ) -> Result<InodeItem> {
         // A timestamp the decoder would reject is never committed.
         if !a.times_valid() {
             return Err(NxfsError::Invalid);
         }
         let cost = Cost::INODE + self.strip_cost(r.ino)?;
-        self.txn(Class::Adding, cost, |v| {
+        self.in_place(class, cost, cost, |v| {
             let mut i = v.checked(r)?;
+            if v.store.class() == Class::Freeing && !v.may_strip(r.ino, &cost)? {
+                return Err(NxfsError::NoSpace);
+            }
             i.ctime = v.now;
             a.apply(&mut i);
             v.strip_in(r.ino, &mut i)?;

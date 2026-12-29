@@ -451,11 +451,14 @@ struct NextAcls {
 
 impl NextAcls {
     /// Do `f`, which costs `cost`, and store the ACLs for the inode that it returns.
+    /// `in_place`: `f` only changes an inode, so on a full volume ACLs that are not
+    /// longer than the old ones can still be stored.
     fn with<T>(
         self,
         volume: &mut Volume<KernelDevice>,
         cost: Cost,
-        f: impl FnOnce(&mut Volume<KernelDevice>) -> Result<(InodeRef, T), NxfsError>,
+        in_place: bool,
+        f: impl Fn(&mut Volume<KernelDevice>) -> Result<(InodeRef, T), NxfsError>,
     ) -> Result<(InodeRef, T), NxfsError> {
         let all = [
             (ACL_ACCESS, self.access.as_deref()),
@@ -465,7 +468,7 @@ impl NextAcls {
         let Some(more) = lens.map(Cost::attribute).reduce(|a, b| a + b) else {
             return f(volume);
         };
-        volume.grouped(Class::Adding, cost + more, |v| {
+        let change = |v: &mut Volume<KernelDevice>| {
             let done = f(v)?;
             for (name, value) in all {
                 match value {
@@ -478,7 +481,13 @@ impl NextAcls {
                 }
             }
             Ok(done)
-        })
+        };
+        match volume.grouped(Class::Adding, cost + more, change) {
+            Err(NxfsError::NoSpace) if in_place => {
+                volume.grouped(Class::Freeing, Cost::items(3, 0), change)
+            }
+            r => r,
+        }
     }
 }
 
@@ -1705,7 +1714,7 @@ pub unsafe extern "C" fn nxfs_k_create(
             Ok(dir) => dir,
             Err(err) => return linux_errno(err),
         };
-        let made = acls.with(&mut fs.volume, Cost::CREATE, |v| {
+        let made = acls.with(&mut fs.volume, Cost::CREATE, false, |v| {
             let child = v.create(dir, name, mode & 0o7777)?;
             Ok((child, ()))
         });
@@ -1766,7 +1775,7 @@ pub unsafe extern "C" fn nxfs_k_mkdir(
             Ok(dir) => dir,
             Err(err) => return linux_errno(err),
         };
-        let made = acls.with(&mut fs.volume, Cost::CREATE, |v| {
+        let made = acls.with(&mut fs.volume, Cost::CREATE, false, |v| {
             let child = v.mkdir(dir, name, mode & 0o7777)?;
             Ok((child, ()))
         });
@@ -1825,7 +1834,7 @@ pub unsafe extern "C" fn nxfs_k_mknod(
             Ok(dir) => dir,
             Err(err) => return linux_errno(err),
         };
-        let made = acls.with(&mut fs.volume, Cost::CREATE, |v| {
+        let made = acls.with(&mut fs.volume, Cost::CREATE, false, |v| {
             let child = v.mknod(dir, name, mode, rdev)?;
             Ok((child, ()))
         });
@@ -2143,7 +2152,7 @@ pub unsafe extern "C" fn nxfs_k_setattr(
             fs.volume.setattr_promised(target, &sa)
         } else {
             let set = |v: &mut Volume<KernelDevice>| Ok((target, v.setattr_with(target, &sa)?));
-            acls.with(&mut fs.volume, Cost::INODE, set).map(|r| r.1)
+            acls.with(&mut fs.volume, Cost::INODE, true, set).map(|r| r.1)
         };
         match res {
             Ok(item) => {

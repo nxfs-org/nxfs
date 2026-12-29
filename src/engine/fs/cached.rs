@@ -56,19 +56,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// `setattr_with` for changes the frontend accepted earlier (file times).
     pub fn setattr_promised(&mut self, r: InodeRef, a: &SetAttr) -> Result<InodeItem> {
-        if !a.times_valid() {
-            return Err(NxfsError::Invalid);
-        }
-        let cost = Cost::INODE + self.strip_cost(r.ino)?;
-        self.txn(Class::Giving, cost, |v| {
-            let mut i = v.checked(r)?;
-            i.ctime = v.now;
-            a.apply(&mut i);
-            v.strip_in(r.ino, &mut i)?;
-            i.ctime = a.ctime.unwrap_or(i.ctime);
-            v.put_inode(r.ino, &mut i)?;
-            Ok(i)
-        })
+        self.setattr_as(Class::Giving, r, a)
     }
 
     /// Blocks that later writes can count on now: what ordinary writes may

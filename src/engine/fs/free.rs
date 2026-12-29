@@ -52,6 +52,15 @@ impl<D: BlockDevice> Volume<D> {
         if self.store.may(Class::Giving, cost) {
             return Ok(true);
         }
+        self.may_change_with_last(keys, cost)
+    }
+
+    /// Whether the items `keys` can be changed with the last blocks: only if nothing is
+    /// inserted and no node on their paths is shared with a snapshot, so that each copied
+    /// node takes the place of one that becomes free. A change that gives nothing back
+    /// asks for this at once: what it would take between R1 and R2 is kept for promised
+    /// work and deletions (SPACE 5).
+    pub(super) fn may_change_with_last(&mut self, keys: &[Key], cost: &Cost) -> Result<bool> {
         if cost.new_items > 0 || cost.data > 0 {
             return Ok(false);
         }
@@ -66,6 +75,28 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
         Ok(true)
+    }
+
+    /// `f` changes items in place, none of which gets longer. If there is no room
+    /// for it as a change of `class`, it may use the last blocks: each copied node takes
+    /// the place of one that becomes free (SPACE 5). `f` asks for that itself
+    /// (`may_change_with_last`), because it knows what it changes.
+    pub(super) fn in_place<T>(
+        &mut self,
+        class: Class,
+        cost: Cost,
+        last: Cost,
+        mut f: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let r = self.txn(class, cost, &mut f);
+        let full = matches!(r, Err(NxfsError::NoSpace))
+            && !self.grouped
+            && !self.changes_lost()
+            && !self.store.has_room_with_chunk(class, &cost);
+        match full {
+            true => self.txn(Class::Freeing, last, f),
+            false => r,
+        }
     }
 
     /// `f` takes a name away. If the last blocks are needed for that, the mark of

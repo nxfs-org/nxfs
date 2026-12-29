@@ -156,6 +156,19 @@ fn fill_and_empty<D: BlockDevice>(v: &mut Volume<D>, run: Fill) {
     let mut names: Vec<String> = files.into_iter().map(|(n, _)| n).chain(last).collect();
     let mut waiting = Vec::new();
     while !names.is_empty() || !snaps.is_empty() {
+        // (Changes that insert nothing do not use up what the deletions need.)
+        if !names.is_empty() && rng.below(3) == 0 {
+            let name = &names[rng.below(names.len() as u64) as usize];
+            let f = v.lookup(root, name.as_bytes()).unwrap();
+            let mode = Some(rng.below(0o1000) as u32);
+            let r = v.setattr(f, mode, None, None, None, None);
+            let done = fits(&what, r.map(|_| ()));
+            assert!(done || !snaps.is_empty(), "{what}: chmod of {name}");
+            if let Ok(old) = v.get_xattr(f, b"user.short") {
+                let done = fits(&what, v.set_xattr(f, b"user.short", &old, 0));
+                assert!(done || !snaps.is_empty(), "{what}: value of {name}");
+            }
+        }
         let n = rng.below((names.len() + snaps.len() * 8) as u64) as usize;
         if n < names.len() {
             let name = names.swap_remove(n);
