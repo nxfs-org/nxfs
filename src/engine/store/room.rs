@@ -457,7 +457,11 @@ impl<D: BlockDevice> Store<D> {
         // (This is not to be counted.)
         let ops = TEST_TREE_OPS.with(|ops| *ops.borrow());
         let taken = self.txn.as_ref().map_or(0, |t| t.allocated.blocks());
-        let data = if self.zones.typed { cost.data } else { 0 };
+        let data = if self.zones.typed {
+            self.data_of(cost)
+        } else {
+            0
+        };
         let meta = self.need(&self.known(cost), self.join_old).meta;
         TEST_TREE_OPS.with(|o| *o.borrow_mut() = ops);
         taken + data + meta

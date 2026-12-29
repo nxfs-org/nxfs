@@ -88,6 +88,11 @@ impl<D: BlockDevice> Store<D> {
         let skip = mode <= MODE_DATA;
         #[cfg(test)]
         let skip = skip && !TEST_NO_FULL.with(core::cell::Cell::get);
+        // (Neither pass would find a row that the hint is in the middle of.)
+        let hint = match self.zones.raidz_at(hint) {
+            Some((cs, _, d)) if mode == MODE_DATA => cs + (hint - cs) / d * d,
+            _ => hint,
+        };
         let row = self.zones.raidz.values().map(|r| r.1).max().unwrap_or(1);
         let learn = skip && min == 1 && (mode != MODE_DATA || cap >= row);
         let mut steps = 0u32;

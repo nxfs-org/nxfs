@@ -19,7 +19,7 @@ use super::fs::*;
 use super::pool::PoolOptions;
 use super::pool_test_help::{SIZE, closed, new_pool, rebuild, remove, sound};
 use super::send::{ReceiveOptions, SendOptions};
-use super::store::{TEST_CHECK_FULL, TEST_NO_FULL};
+use super::store::{BackRef, TEST_CHECK_FULL, TEST_NO_FULL};
 use super::tests::{HKEY, UUID};
 use crate::NxfsError;
 use crate::storage::{BLOCK_SIZE, BlockDevice, MemoryDisk};
@@ -452,4 +452,54 @@ fn a_batch_of_small_rewrites_is_committed_in_time() {
     assert!((2..40).contains(&commits), "{commits} commits");
     v.sync().unwrap();
     assert!(v.check().ok());
+}
+
+/// The last free row of a full raidz pool is found, wherever in it the search begins.
+#[test]
+fn the_last_free_row_is_found_from_a_hint_inside_it() {
+    let mut v = new_pool(4, PROFILE_RAIDZ1);
+    let root = v.root().unwrap();
+    let f = v.create(root, b"f", 0o644).unwrap();
+    let mut end = 0;
+    for blocks in [48, 3] {
+        while v.write_at(f, end * B, &vec![1; (blocks * B) as usize]) == Ok((blocks * B) as usize) {
+            end += blocks;
+        }
+    }
+    v.sync().unwrap();
+    v.fallocate(f, FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE, 48 * B, 3 * B)
+        .unwrap();
+    // (Freed blocks are held back for some commits.)
+    for mode in 0..6 {
+        v.setattr(f, Some(0o600 | mode), None, None, None, None)
+            .unwrap();
+        v.sync().unwrap();
+    }
+    v.store.begin().unwrap();
+    let runs = v.store.free_runs().unwrap();
+    let rows: Vec<_> = runs
+        .into_iter()
+        .filter_map(|(s, len)| v.store.raidz_at(s).map(|z| (s, len, z)))
+        .collect();
+    let [(row, 3, (chunk, _, 3))] = rows[..] else {
+        panic!("not one free row: {rows:?}");
+    };
+    assert_eq!((row - chunk) % 3, 0);
+    let owner = BackRef::Data {
+        subvol: FIRST_SUBVOL,
+        ino: f.ino,
+        offset: 48 * B,
+    };
+    v.store.abort();
+    for hint in row - 1..row + 4 {
+        for one_piece in [false, true] {
+            v.store.begin().unwrap();
+            let got = match one_piece {
+                true => v.store.alloc_data_contig(2, Some(hint), owner),
+                false => v.store.alloc_data(1, Some(hint), owner).map(|r| r.0),
+            };
+            assert_eq!(got, Ok(row), "hint {hint}, in one piece: {one_piece}");
+            v.store.abort();
+        }
+    }
 }
