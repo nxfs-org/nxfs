@@ -179,6 +179,8 @@ mod pool_tests;
 #[cfg(test)]
 mod prealloc_tests;
 #[cfg(test)]
+mod random_model_tests;
+#[cfg(test)]
 mod read_run_tests;
 #[cfg(all(test, feature = "cli"))]
 mod reference_tests;

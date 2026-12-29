@@ -986,3 +986,67 @@ fn read_only_snapshot_refuses_all_modifying_calls() {
     assert_eq!(tree_state(&mut v), before);
     clean(&mut v);
 }
+
+#[test]
+fn read_only_snapshot_after_remount_refuses_mutations_and_allows_sync() {
+    use super::tests::{HKEY, UUID};
+
+    let mut v = Volume::format_features(
+        MemoryDisk::new(4096),
+        UUID,
+        HKEY,
+        (1000, 0),
+        1024,
+        WITH_LZ4 | WITH_INLINE,
+    )
+    .unwrap();
+    let root = v.root().unwrap();
+    let f = v.create(root, b"f", 0o644).unwrap();
+    v.write_at(f, 0, &vec![7; 5 * BLOCK]).unwrap();
+    v.set_xattr(f, b"user.x", b"1", 0).unwrap();
+    v.mkdir(root, b"d", 0o755).unwrap();
+    let s = v.snapshot(b"s", true).unwrap();
+    v.write_at(f, 0, &vec![9; 5 * BLOCK]).unwrap();
+    let dev = v.unmount().unwrap();
+    let mut v = Volume::mount(dev, false, (2000, 0)).unwrap();
+    v.select_subvol(s).unwrap();
+    let root = v.root().unwrap();
+    let f = v.lookup(root, b"f").unwrap();
+    let d = v.lookup(root, b"d").unwrap();
+    assert_eq!(v.write_at(f, 0, b"x"), Err(NxfsError::ReadOnly));
+    assert_eq!(v.create(root, b"n", 0o644), Err(NxfsError::ReadOnly));
+    assert_eq!(v.mkdir(root, b"n", 0o755), Err(NxfsError::ReadOnly));
+    assert_eq!(v.unlink(root, b"f"), Err(NxfsError::ReadOnly));
+    assert_eq!(v.rmdir(root, b"d"), Err(NxfsError::ReadOnly));
+    assert_eq!(
+        v.rename(root, b"f", root, b"g", 0),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(v.link(f, d, b"l"), Err(NxfsError::ReadOnly));
+    assert_eq!(v.symlink(root, b"sl", b"t"), Err(NxfsError::ReadOnly));
+    assert_eq!(v.truncate(f, 1), Err(NxfsError::ReadOnly));
+    assert_eq!(
+        v.setattr(f, Some(0), None, None, None, None),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(v.set_xattr(f, b"user.x", b"2", 0), Err(NxfsError::ReadOnly));
+    assert_eq!(v.set_xattr(f, b"user.x", b"1", 0), Err(NxfsError::ReadOnly));
+    assert_eq!(v.remove_xattr(f, b"user.x"), Err(NxfsError::ReadOnly));
+    assert_eq!(v.fallocate(f, 0, 0, 9 * B), Err(NxfsError::ReadOnly));
+    assert_eq!(
+        v.fallocate(f, FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE, 0, B),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(
+        v.fallocate(f, FALLOC_ZERO_RANGE, 0, B),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(v.clone_range(f, 0, f, 8 * B, B), Err(NxfsError::ReadOnly));
+    assert_eq!(v.set_compression(f, true), Err(NxfsError::ReadOnly));
+    let mut buf = vec![0; 5 * BLOCK];
+    v.read_at(f, 0, &mut buf).unwrap();
+    assert!(buf.iter().all(|&x| x == 7));
+    v.fsync(f).unwrap();
+    v.sync().unwrap();
+    clean(&mut v);
+}

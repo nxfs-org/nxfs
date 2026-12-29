@@ -184,4 +184,12 @@ if [ "${RUN_RW_RANGE:-1}" != 0 ]; then
   tail -n 1 rw-range.log || true
   check $r "fallocate, seek, and clone (see $w/rw-range.log)"
 fi
+
+# 18. Reserved writes on full volumes, old errors, and random model test.
+if [ "${RUN_RW_MODEL:-1}" != 0 ]; then
+  NXFS_KO="$ko" NXFS_BIN="$nxfs" bash "$here/run-rw-model.sh" "$w/rw-model" > rw-model.log 2>&1 \
+    && r=ok || r=no
+  tail -n 1 rw-model.log || true
+  check $r "reserved writes, old errors, and random model (see $w/rw-model.log)"
+fi
 exit $fail
