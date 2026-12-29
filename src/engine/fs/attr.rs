@@ -10,6 +10,12 @@ impl<D: BlockDevice> Volume<D> {
         self.store.is_read_only() || self.sv_read_only
     }
 
+    /// Whether the volume itself is mounted read-only (as opposed to only
+    /// the selected subvolume being read-only).
+    pub fn is_volume_read_only(&self) -> bool {
+        self.store.is_read_only()
+    }
+
     /// When the newest commit slot's trees did not validate (media damage)
     /// and the volume was mounted read-only from an older slot: the
     /// generation of the skipped newest slot. None for a normal mount.

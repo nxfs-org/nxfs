@@ -1004,6 +1004,13 @@ pub(crate) struct UnlockArg {
     src: Option<UnlockSource>,
 }
 
+impl UnlockArg {
+    #[cfg(feature = "fuse")]
+    pub(crate) fn target(&self) -> &str {
+        &self.target
+    }
+}
+
 /// Parse `--unlock <name|id>`, or a key option for the `--unlock` before it.
 /// `Ok(false)`: some other argument.
 pub(crate) fn parse_unlock(
@@ -1088,6 +1095,16 @@ pub(crate) fn unlock_for_check<D: BlockDevice>(
         }
     }
     Ok(damaged)
+}
+
+/// Resolve the encrypted subvolume named by `--unlock` without prompting for
+/// or reading any key material.
+#[cfg(feature = "fuse")]
+pub(crate) fn resolve_unlock_target<D: BlockDevice>(
+    v: &mut Volume<D>,
+    arg: &UnlockArg,
+) -> Result<u64, String> {
+    resolve_encrypted_subvol(v, &arg.target)
 }
 
 /// Unlock one subvolume and make it the tree the mount shows.

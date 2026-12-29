@@ -62,6 +62,22 @@ pub enum ControlSocketOpt {
     Disabled,
 }
 
+/// Subvolume selected at mount time via `-o subvol=NAME` or `-o subvolid=N`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SubvolOpt {
+    Name(String),
+    Id(u64),
+}
+
+impl std::fmt::Display for SubvolOpt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Name(name) => write!(f, "subvol={name}"),
+            Self::Id(id) => write!(f, "subvolid={id}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountArgs {
     pub mountpoint: String,
@@ -84,6 +100,8 @@ pub struct MountArgs {
     pub attr_ttl: Duration,
     pub writeback: bool,
     pub control: ControlSocketOpt,
+    /// Subvolume or snapshot selected by `-o subvol=` or `-o subvolid=`.
+    pub subvol: Option<SubvolOpt>,
     /// The encrypted subvolume to mount instead of the default one.
     pub unlock: Option<crate::crypt_cli::UnlockArg>,
 }
@@ -185,6 +203,38 @@ pub(super) fn apply_comma_mount_options(
             out.control = ControlSocketOpt::Path(val.to_string());
             continue;
         }
+        if let Some(val) = opt.strip_prefix("subvol=") {
+            if val.is_empty() {
+                return Err(format!(
+                    "invalid mount option '{opt}': subvol= requires a subvolume name \
+                     (use subvolid=256 for the unnamed initial subvolume)\n{usage}"
+                ));
+            }
+            if out.subvol.is_some() {
+                return Err(format!(
+                    "subvol=/subvolid= cannot be specified more than once\n{usage}"
+                ));
+            }
+            out.subvol = Some(SubvolOpt::Name(val.to_string()));
+            continue;
+        }
+        if let Some(val) = opt.strip_prefix("subvolid=") {
+            let id = (!val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| val.parse::<u64>().ok())
+                .flatten();
+            let Some(id) = id else {
+                return Err(format!(
+                    "invalid mount option '{opt}': subvolid= must be a non-negative integer\n{usage}"
+                ));
+            };
+            if out.subvol.is_some() {
+                return Err(format!(
+                    "subvol=/subvolid= cannot be specified more than once\n{usage}"
+                ));
+            }
+            out.subvol = Some(SubvolOpt::Id(id));
+            continue;
+        }
         match opt {
             "ro" => out.read_only = true,
             "rw" => out.read_only = false,
@@ -258,6 +308,7 @@ pub fn parse_mount_args(args: &[String], usage: &str) -> Result<MountArgs, Strin
         attr_ttl: ATTR_TTL,
         writeback: false,
         control: ControlSocketOpt::Default,
+        subvol: None,
         unlock: None,
     };
     let mut unlock = Vec::new();
@@ -309,6 +360,87 @@ pub fn parse_mount_args(args: &[String], usage: &str) -> Result<MountArgs, Strin
         return Err("a mount shows one subvolume: give --unlock once".into());
     }
     Ok(out)
+}
+
+/// Resolve `-o subvol=NAME` or `-o subvolid=N` against `subs`.
+///
+/// `SubvolOpt::Name` matches only by exact subvolume name (never falling
+/// back to numeric id); `SubvolOpt::Id` matches only by subvolume id.
+/// Subvolumes that are being deleted are refused.
+pub fn resolve_mount_subvol<'a>(
+    subs: &'a [SubvolInfo],
+    spec: &SubvolOpt,
+) -> Result<&'a SubvolInfo, String> {
+    match spec {
+        SubvolOpt::Name(name) => {
+            let Some(sv) = subs.iter().find(|s| s.name == name.as_bytes()) else {
+                return Err(format!("nxfs mount: subvolume '{name}' not found"));
+            };
+            if sv.deleting {
+                return Err(format!(
+                    "nxfs mount: subvolume '{name}' (id {}) is being deleted",
+                    sv.id
+                ));
+            }
+            Ok(sv)
+        }
+        SubvolOpt::Id(id) => {
+            let Some(sv) = subs.iter().find(|s| s.id == *id) else {
+                return Err(format!("nxfs mount: subvolume id {id} not found"));
+            };
+            if sv.deleting {
+                return Err(format!("nxfs mount: subvolume id {id} is being deleted"));
+            }
+            Ok(sv)
+        }
+    }
+}
+
+/// Select the subvolume requested by `-o subvol=` / `-o subvolid=` and/or
+/// `--unlock` on an already-opened volume.
+pub fn select_mount_subvol<D: BlockDevice>(
+    v: &mut Volume<D>,
+    subvol: Option<&SubvolOpt>,
+    unlock: Option<&crate::crypt_cli::UnlockArg>,
+) -> Result<(), String> {
+    match (subvol, unlock) {
+        (None, None) => Ok(()),
+        (None, Some(arg)) => crate::crypt_cli::unlock_for_mount(v, arg),
+        (Some(spec), Some(arg)) => {
+            let subs = v.list_subvols().map_err(super::super::err)?;
+            let sv = resolve_mount_subvol(&subs, spec)?;
+            let unlock_id = crate::crypt_cli::resolve_unlock_target(v, arg)?;
+            if sv.id != unlock_id {
+                return Err(format!(
+                    "nxfs mount: a mount shows one subvolume: {spec} (id {}) and --unlock {} (id {unlock_id}) select different subvolumes",
+                    sv.id,
+                    arg.target()
+                ));
+            }
+            crate::crypt_cli::unlock_for_mount(v, arg)
+        }
+        (Some(spec), None) => {
+            let subs = v.list_subvols().map_err(super::super::err)?;
+            let sv = resolve_mount_subvol(&subs, spec)?;
+            let id = sv.id;
+            match v.select_subvol_now(id) {
+                Ok(()) => Ok(()),
+                Err(NxfsError::Locked) => {
+                    let target = match spec {
+                        SubvolOpt::Name(name) => name.clone(),
+                        SubvolOpt::Id(_) => id.to_string(),
+                    };
+                    Err(format!(
+                        "nxfs mount: subvolume {spec} (id {id}) is encrypted and locked; mount it with --unlock {target} and a key option"
+                    ))
+                }
+                Err(e) => Err(format!(
+                    "nxfs mount: cannot select {spec} (id {id}): {}",
+                    super::super::err(e)
+                )),
+            }
+        }
+    }
 }
 
 pub(super) fn effective_allow_other(mode: AllowOtherMode, is_root: bool) -> bool {

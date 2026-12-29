@@ -1875,3 +1875,349 @@ fn an_unmount_while_a_request_is_taken_is_no_failure() {
     assert_eq!(end(libc::EIO).unwrap_err().raw_os_error(), Some(libc::EIO));
     assert!(or_unmounted(Ok(())).is_ok());
 }
+
+#[test]
+fn parse_mount_args_subvol_and_subvolid() {
+    use super::SubvolOpt;
+
+    let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+    let def = parse_mount_args(&s(&["/mnt"]), "usage").unwrap();
+    assert_eq!(def.subvol, None);
+
+    let by_name = parse_mount_args(&s(&["/mnt", "-o", "subvol=snap1"]), "usage").unwrap();
+    assert_eq!(by_name.subvol, Some(SubvolOpt::Name("snap1".to_string())));
+
+    let by_id = parse_mount_args(&s(&["/mnt", "-o", "subvolid=257"]), "usage").unwrap();
+    assert_eq!(by_id.subvol, Some(SubvolOpt::Id(257)));
+
+    let combo = parse_mount_args(&s(&["/mnt", "-o", "subvolid=256,ro,noatime"]), "usage").unwrap();
+    assert_eq!(combo.subvol, Some(SubvolOpt::Id(256)));
+    assert!(combo.read_only);
+    assert_eq!(combo.atime, AtimeMode::NoAtime);
+
+    // All-digit name in subvol= stays a name, never coerced to an id.
+    let digits = parse_mount_args(&s(&["/mnt", "-o", "subvol=257"]), "usage").unwrap();
+    assert_eq!(digits.subvol, Some(SubvolOpt::Name("257".to_string())));
+
+    for (args, want) in [
+        (&["/mnt", "-o", "subvol="][..], "subvol="),
+        (&["/mnt", "-o", "subvolid="], "subvolid="),
+        (&["/mnt", "-o", "subvolid=abc"], "subvolid="),
+        (&["/mnt", "-o", "subvolid=-1"], "subvolid="),
+        (&["/mnt", "-o", "subvolid=+256"], "subvolid="),
+        (&["/mnt", "-o", "subvol=a,subvol=b"], "more than once"),
+        (&["/mnt", "-o", "subvol=a,subvolid=257"], "more than once"),
+        (
+            &["/mnt", "-o", "subvolid=256,subvolid=257"],
+            "more than once",
+        ),
+        (
+            &["/mnt", "-o", "subvol=a", "-o", "subvolid=257"],
+            "more than once",
+        ),
+    ] {
+        let err = parse_mount_args(&s(args), "usage").unwrap_err();
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+
+    let with_unlock = parse_mount_args(
+        &s(&[
+            "/mnt",
+            "-o",
+            "subvol=vault",
+            "--unlock",
+            "vault",
+            "--key-file",
+            "k",
+        ]),
+        "usage",
+    )
+    .unwrap();
+    assert_eq!(
+        with_unlock.subvol,
+        Some(SubvolOpt::Name("vault".to_string()))
+    );
+    assert!(with_unlock.unlock.is_some());
+}
+
+#[test]
+fn select_mount_subvol_handles_name_id_missing_deleting_locked_and_unlock() {
+    use nxfs::engine::crypt::{
+        KdfParams, MasterKey, NONCE_LEN, NewSlot, derive_keyfile_slot_key, derive_recovery_slot_key,
+    };
+    use nxfs::engine::format::FIRST_SUBVOL;
+
+    use super::{SubvolOpt, select_mount_subvol};
+
+    let s = |vals: &[&str]| vals.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+    let key_path = std::env::temp_dir().join(format!("nxfs-subvol-key-{}", std::process::id()));
+    let key_bytes = [0x42u8; 64];
+    std::fs::write(&key_path, key_bytes).unwrap();
+    let key_str = key_path.to_str().unwrap();
+
+    let mut v = Volume::format(MemoryDisk::new(8192), [3; 16], [4; 16], (100, 0)).unwrap();
+    let root = v.root().unwrap();
+    v.create(root, b"origin", 0o644).unwrap();
+    let work = v.snapshot(b"work", false).unwrap(); // 257
+    // Snapshot literally named after `work`'s numeric id to test exact matching.
+    let named_257 = v.snapshot(work.to_string().as_bytes(), true).unwrap(); // 258
+    let gone = v.snapshot(b"gone", false).unwrap(); // 259
+    let master = MasterKey::from_bytes(&[0x55; 32]).unwrap();
+    let slots = [
+        NewSlot {
+            slot_key: derive_keyfile_slot_key(&key_bytes).unwrap(),
+            kdf: KdfParams::None,
+            nonce: [1u8; NONCE_LEN],
+        },
+        NewSlot {
+            slot_key: derive_recovery_slot_key(&[0x66; 32]).unwrap(),
+            kdf: KdfParams::None,
+            nonce: [2u8; NONCE_LEN],
+        },
+    ];
+    let vault = v.crypt_create(b"vault", &master, &slots).unwrap(); // 260
+    v.set_durability(Durability::Batched {
+        max_dirty_nodes: 1000,
+    })
+    .unwrap();
+    v.delete_subvol_later(gone).unwrap();
+    v.set_durability(Durability::PerCall).unwrap();
+
+    // Name "257" selects the read-only snapshot named "257", not id 257.
+    select_mount_subvol(&mut v, Some(&SubvolOpt::Name(work.to_string())), None).unwrap();
+    assert_eq!(v.selected_subvol(), named_257);
+    assert!(v.is_read_only() && !v.is_volume_read_only());
+
+    // Id 257 selects the writable clone `work`.
+    select_mount_subvol(&mut v, Some(&SubvolOpt::Id(work)), None).unwrap();
+    assert_eq!(v.selected_subvol(), work);
+    assert!(!v.is_read_only() && !v.is_volume_read_only());
+
+    // Unnamed initial subvolume is selected by id.
+    select_mount_subvol(&mut v, Some(&SubvolOpt::Id(FIRST_SUBVOL)), None).unwrap();
+    assert_eq!(v.selected_subvol(), FIRST_SUBVOL);
+
+    // Missing name and id.
+    let err =
+        select_mount_subvol(&mut v, Some(&SubvolOpt::Name("missing".into())), None).unwrap_err();
+    assert!(err.contains("not found"), "{err}");
+    let err = select_mount_subvol(&mut v, Some(&SubvolOpt::Id(999)), None).unwrap_err();
+    assert!(err.contains("not found"), "{err}");
+
+    // Deleting subvolume by name and id.
+    let err = select_mount_subvol(&mut v, Some(&SubvolOpt::Name("gone".into())), None).unwrap_err();
+    assert!(err.contains("being deleted"), "{err}");
+    let err = select_mount_subvol(&mut v, Some(&SubvolOpt::Id(gone)), None).unwrap_err();
+    assert!(err.contains("being deleted"), "{err}");
+
+    // Locked encrypted subvolume without --unlock.
+    let err =
+        select_mount_subvol(&mut v, Some(&SubvolOpt::Name("vault".into())), None).unwrap_err();
+    assert!(
+        err.contains("encrypted and locked") && err.contains("--unlock"),
+        "{err}"
+    );
+    let err = select_mount_subvol(&mut v, Some(&SubvolOpt::Id(vault)), None).unwrap_err();
+    assert!(
+        err.contains("encrypted and locked") && err.contains("--unlock"),
+        "{err}"
+    );
+
+    // Conflicting subvol= and --unlock are rejected before reading the key file.
+    let mismatch = parse_mount_args(
+        &s(&[
+            "/mnt",
+            "-o",
+            "subvol=work",
+            "--unlock",
+            "vault",
+            "--key-file",
+            "/nonexistent-nxfs-key",
+        ]),
+        "usage",
+    )
+    .unwrap();
+    let err = select_mount_subvol(&mut v, mismatch.subvol.as_ref(), mismatch.unlock.as_ref())
+        .unwrap_err();
+    assert!(err.contains("select different subvolumes"), "{err}");
+
+    // Matching subvol= and --unlock succeeds and selects the encrypted subvolume.
+    let matching = parse_mount_args(
+        &s(&[
+            "/mnt",
+            "-o",
+            "subvol=vault",
+            "--unlock",
+            "vault",
+            "--key-file",
+            key_str,
+        ]),
+        "usage",
+    )
+    .unwrap();
+    select_mount_subvol(&mut v, matching.subvol.as_ref(), matching.unlock.as_ref()).unwrap();
+    assert_eq!(v.selected_subvol(), vault);
+
+    let _ = std::fs::remove_file(&key_path);
+}
+
+#[test]
+fn a_read_only_snapshot_keeps_its_inode_numbers() {
+    use nxfs::engine::format::ROOT_INO;
+
+    let mut v = Volume::format(MemoryDisk::new(4096), [5; 16], [6; 16], (200, 0)).unwrap();
+    let origin_root = v.root().unwrap();
+    let origin_file = v.create(origin_root, b"f", 0o644).unwrap();
+    let ro = v.snapshot(b"ro", true).unwrap();
+    let clone = v.snapshot(b"clone", false).unwrap();
+
+    // Read-only snapshot on a writable volume mounts RO in kernel options.
+    v.select_subvol_now(ro).unwrap();
+    assert!(v.is_read_only() && !v.is_volume_read_only());
+    let opts = build_mount_options(
+        v.is_read_only(),
+        false,
+        AllowOtherMode::Auto,
+        AtimeMode::Relatime,
+        VfsMountFlags::default(),
+    );
+    assert!(opts.contains(&MountOption::RO));
+
+    let snap_root = v.root().unwrap();
+    let snap_file = v.lookup(snap_root, b"f").unwrap();
+    // Inode numbers map root 256 -> FUSE 1 and preserve origin inode/generation.
+    assert_eq!(super::fuse_ino(snap_root.ino), 1);
+    assert_eq!(super::engine_ino(1), ROOT_INO);
+    assert_eq!(resolve_lookup(&v, 1, b".").unwrap(), snap_root);
+    assert_eq!(resolve_lookup(&v, 1, b"..").unwrap(), snap_root);
+    assert_eq!(snap_file, origin_file);
+
+    // A new file created in a writable clone gets an independent inode number.
+    v.select_subvol_now(clone).unwrap();
+    let clone_root = v.root().unwrap();
+    let extra = v.create(clone_root, b"only-in-clone", 0o644).unwrap();
+    assert!(extra.ino > origin_file.ino);
+    assert_eq!(super::fuse_ino(extra.ino), extra.ino);
+    assert_eq!(super::engine_ino(extra.ino), extra.ino);
+}
+
+#[test]
+fn control_server_non_default_and_read_only_subvols() {
+    use super::super::ctl;
+    use super::{BoundControl, ControlSocketOpt};
+
+    let base = std::env::temp_dir().join(format!("nxfs-ctl-subvol-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let sock_path = base.join("sockdir").join("test.sock");
+    let sock_str = sock_path.to_str().unwrap();
+
+    let call_errno = |args: &[&str]| -> (u32, String) {
+        let mut conn = ctl::connect(sock_str).unwrap();
+        ctl::write_request(&mut conn, args).unwrap();
+        ctl::read_status(&mut conn).unwrap()
+    };
+
+    let mut v = Volume::format(MemoryDisk::new(8192), [9; 16], [10; 16], (300, 0)).unwrap();
+    let work = v.snapshot(b"work", false).unwrap();
+    v.select_subvol_now(work).unwrap();
+    let work_root = v.root().unwrap();
+    let f = v.create(work_root, b"only-in-work", 0o644).unwrap();
+    v.write_at(f, 0, b"work-data").unwrap();
+    let ro_snap = v.snapshot(b"ro-snap", true).unwrap();
+
+    // Case 1: writable non-default subvolume mounted.
+    let vol: Shared<MemoryDisk> = Arc::new(super::VolLock::new(Some(v)));
+    let unmounting = Arc::new(AtomicBool::new(false));
+    let bound = BoundControl::bind(
+        "/unused",
+        &ControlSocketOpt::Path(sock_str.to_string()),
+        Arc::clone(&unmounting),
+    )
+    .unwrap()
+    .unwrap();
+    let server = bound.start(Arc::clone(&vol), Arc::new(|| Ok(()))).unwrap();
+
+    let out = ctl::call_simple(sock_str, &["snapshot", "from-work", "--read-only"]).unwrap();
+    assert!(out.contains("snapshot from-work is subvolume "), "{out}");
+    {
+        let mut guard = vol.write().unwrap();
+        let v = guard.as_mut().unwrap();
+        let subs = v.list_subvols().unwrap();
+        let fw = subs.iter().find(|s| s.name == b"from-work").unwrap();
+        assert_eq!(fw.parent, work);
+        let fw_root = v.root_in(fw.id).unwrap();
+        assert!(v.lookup_in(fw.id, fw_root, b"only-in-work").is_ok());
+    }
+
+    let (code, msg) = call_errno(&["delete-subvol", "work"]);
+    assert_eq!(code, libc::EBUSY as u32, "{msg}");
+    assert!(msg.contains("currently mounted"), "{msg}");
+    let (code, msg) = call_errno(&["delete-subvol", &work.to_string()]);
+    assert_eq!(code, libc::EBUSY as u32, "{msg}");
+    assert!(msg.contains("currently mounted"), "{msg}");
+    let (code, msg) = call_errno(&["delete-subvol", "256"]);
+    assert_eq!(code, libc::EINVAL as u32, "{msg}");
+    assert!(msg.contains("default subvolume"), "{msg}");
+    ctl::call_simple(sock_str, &["delete-subvol", "from-work"]).unwrap();
+    server.stop();
+
+    // Case 2: read-only snapshot mounted on RW volume in batched mode.
+    // (`stop` has set the flag of the server before.)
+    let unmounting = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = vol.write().unwrap();
+        let v = guard.as_mut().unwrap();
+        v.select_subvol_now(ro_snap).unwrap();
+        v.set_durability(Durability::Batched {
+            max_dirty_nodes: 1000,
+        })
+        .unwrap();
+    }
+    let bound = BoundControl::bind(
+        "/unused",
+        &ControlSocketOpt::Path(sock_str.to_string()),
+        Arc::clone(&unmounting),
+    )
+    .unwrap()
+    .unwrap();
+    let fail_wb = || Err(std::io::Error::from_raw_os_error(libc::EIO));
+    let server = bound.start(Arc::clone(&vol), Arc::new(fail_wb)).unwrap();
+
+    // RO subvolume skips write_back and still permits snapshotting on an RW volume.
+    ctl::call_simple(sock_str, &["snapshot", "clone-of-ro"]).unwrap();
+    let (code, msg) = call_errno(&["delete-subvol", "ro-snap"]);
+    assert_eq!(code, libc::EBUSY as u32, "{msg}");
+    assert!(msg.contains("currently mounted"), "{msg}");
+    // Deleting another subvolume finishes dropping even while an RO snapshot is mounted.
+    ctl::call_simple(sock_str, &["delete-subvol", "clone-of-ro"]).unwrap();
+    let list_after = ctl::call_simple(sock_str, &["subvols"]).unwrap();
+    assert!(!list_after.contains("clone-of-ro"), "{list_after}");
+    server.stop();
+
+    // Case 3: volume itself mounted read-only.
+    // (`stop` has set the flag of the server before.)
+    let unmounting = Arc::new(AtomicBool::new(false));
+    let v = vol.write().unwrap().take().unwrap();
+    let dev = v.unmount().unwrap();
+    let v_ro = Volume::mount(dev, true, (400, 0)).unwrap();
+    let vol_ro: Shared<MemoryDisk> = Arc::new(super::VolLock::new(Some(v_ro)));
+    let bound = BoundControl::bind(
+        "/unused",
+        &ControlSocketOpt::Path(sock_str.to_string()),
+        Arc::clone(&unmounting),
+    )
+    .unwrap()
+    .unwrap();
+    let server = bound.start(Arc::clone(&vol_ro), Arc::new(fail_wb)).unwrap();
+
+    let (code, msg) = call_errno(&["snapshot", "nope"]);
+    assert_eq!(code, libc::EROFS as u32, "{msg}");
+    assert!(msg.contains("read-only file system"), "{msg}");
+    let (code, msg) = call_errno(&["delete-subvol", "ro-snap"]);
+    assert_eq!(code, libc::EROFS as u32, "{msg}");
+    assert!(msg.contains("read-only file system"), "{msg}");
+    let list_ro = ctl::call_simple(sock_str, &["subvols"]).unwrap();
+    assert!(list_ro.contains("ro-snap"), "{list_ro}");
+    server.stop();
+    let _ = std::fs::remove_dir_all(&base);
+}

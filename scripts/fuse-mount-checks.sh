@@ -327,3 +327,92 @@ fusermount3 -u "$M"
 wait "$pid" || true
 trap - EXIT
 "$B" set-default "$IMG" 256
+
+# Mount the read-only snapshot directly by name (-o subvol=frozen) without
+# changing the default subvolume: verify ro option, inode numbers, and EROFS
+# across modifying syscalls.
+timeout 120 "$B" mount "$IMG" "$M" -o subvol=frozen > "$F/mount-subvol-ro.log" 2>&1 &
+pid=$!
+trap cleanup EXIT
+for _ in $(seq 1 800); do mountpoint -q "$M" && break; sleep 0.1; done
+opts=$(awk -v m="$M" '$2 == m {print $4}' /proc/mounts)
+case ",$opts," in
+*,ro,*) echo "PASS -o subvol=frozen mounts ro ($opts)" ;;
+*) echo "FAIL -o subvol=frozen mounted as $opts"; exit 1 ;;
+esac
+python3 -I - "$M" <<'PY'
+import errno, os, sys
+m = sys.argv[1]
+assert os.stat(m).st_ino == 1, "snapshot root inode"
+p = os.path.join(m, "b")
+assert open(p, "rb").read() == b"A" * 20000, "snapshot contents"
+def must_erofs(name, fn):
+    try:
+        fn()
+        raise SystemExit(f"FAIL {name} succeeded on read-only snapshot")
+    except OSError as e:
+        assert e.errno == errno.EROFS, f"{name}: expected EROFS, got {e}"
+must_erofs("open write", lambda: open(p, "r+b"))
+must_erofs("open creat", lambda: open(os.path.join(m, "new"), "w"))
+must_erofs("open trunc", lambda: open(p, "wb"))
+must_erofs("mkdir", lambda: os.mkdir(os.path.join(m, "d_ro")))
+must_erofs("unlink", lambda: os.unlink(p))
+must_erofs("rename", lambda: os.rename(p, os.path.join(m, "b2")))
+must_erofs("link", lambda: os.link(p, os.path.join(m, "b_link")))
+must_erofs("symlink", lambda: os.symlink("b", os.path.join(m, "b_sym")))
+must_erofs("chmod", lambda: os.chmod(p, 0o600))
+must_erofs("truncate", lambda: os.truncate(p, 0))
+must_erofs("setxattr", lambda: os.setxattr(p, "user.ro", b"1"))
+must_erofs("removexattr", lambda: os.removexattr(p, "user.ro"))
+print("PASS -o subvol=frozen EROFS matrix and inode check")
+PY
+fusermount3 -u "$M"
+wait "$pid" || true
+trap - EXIT
+
+# Mount the same read-only snapshot by numeric id (-o subvolid=...).
+timeout 120 "$B" mount "$IMG" "$M" -o "subvolid=$sv" > "$F/mount-subvolid-ro.log" 2>&1 &
+pid=$!
+trap cleanup EXIT
+for _ in $(seq 1 800); do mountpoint -q "$M" && break; sleep 0.1; done
+opts=$(awk -v m="$M" '$2 == m {print $4}' /proc/mounts)
+case ",$opts," in
+*,ro,*) echo "PASS -o subvolid=$sv mounts ro ($opts)" ;;
+*) echo "FAIL -o subvolid=$sv mounted as $opts"; exit 1 ;;
+esac
+python3 -I - "$M" <<'PY'
+import os, sys
+m = sys.argv[1]
+assert open(os.path.join(m, "b"), "rb").read() == b"A" * 20000
+print("PASS -o subvolid read contents")
+PY
+fusermount3 -u "$M"
+wait "$pid" || true
+trap - EXIT
+
+# Mount a writable clone by name while default remains 256; verify control
+# commands operate on the mounted clone and refuse deleting it.
+"$B" snapshot "$IMG" work
+work_id=$("$B" subvols "$IMG" | awk '$NF == "work" {print $1; exit}')
+timeout 120 "$B" mount "$IMG" "$M" -o subvol=work > "$F/mount-subvol-work.log" 2>&1 &
+pid=$!
+trap cleanup EXIT
+for _ in $(seq 1 800); do mountpoint -q "$M" && break; sleep 0.1; done
+echo "work-only" > "$M/only-in-work"
+"$B" snapshot --mount "$M" from-work --read-only
+if "$B" delete-subvol --mount "$M" work; then
+    echo "FAIL delete-subvol removed mounted subvolume work"
+    exit 1
+fi
+"$B" delete-subvol --mount "$M" frozen
+fusermount3 -u "$M"
+wait "$pid" || true
+trap - EXIT
+if "$B" cat "$IMG" /only-in-work > /dev/null 2>&1; then
+    echo "FAIL /only-in-work leaked into default subvolume 256"
+    exit 1
+fi
+fw_parent=$("$B" subvols "$IMG" | awk '$NF == "from-work" {for (i=1;i<NF;i++) if ($i=="parent") print $(i+1)}')
+test "$fw_parent" = "$work_id" || { echo "FAIL from-work parent=$fw_parent expected $work_id"; exit 1; }
+echo "PASS -o subvol=work isolation and control commands"
+"$B" fsck "$IMG"

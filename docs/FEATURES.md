@@ -13,7 +13,7 @@ the FUSE mount on Linux. Section 5 describes the maturity of the release.
 | Full volumes | files can always be deleted, and commits never fail for lack of space (with snapshots: see section 3) |
 | Error handling | a damaged block returns an error, never incorrect data. The log identifies the block, `fsck` the affected files |
 | **Snapshots and replication** | |
-| Snapshots | created instantly, read-only or writable. On a mounted volume the command can wait after a large deletion; other programs are not blocked |
+| Snapshots | created instantly, read-only or writable. Any subvolume or snapshot can be mounted via `-o subvol=NAME` or `-o subvolid=N`. On a mounted volume the command can wait after a large deletion; other programs are not blocked |
 | Rollback | any snapshot can become the default subvolume (`set-default`) |
 | Clones | `cp` shares the blocks of a file instead of copying them (coreutils 9.0 or newer) |
 | Replication | `send` and `receive`, full or incremental, to another volume or to a file; also from a mounted volume |
@@ -45,8 +45,8 @@ the FUSE mount on Linux. Section 5 describes the maturity of the release.
 
 ## 3. Limitations
 
-- **Snapshots cannot be mounted next to the default subvolume.** A mount exposes one subvolume.
-  [`GUIDE.md`](GUIDE.md) 4 describes how to restore a file from a snapshot.
+- **A mount exposes one subvolume.** Any subvolume or snapshot can be mounted with `-o subvol=NAME` or
+  `-o subvolid=N`, but two subvolumes of the same volume cannot be mounted at the same time.
 - **Check, repair and scrub require an unmounted volume.**
 - **Single-device volumes cannot be shrunk.** Members can be removed from a pool.
 - **Existing data is not rebalanced across new members.** As a result, adding one drive to a full mirror provides
@@ -68,7 +68,6 @@ No release dates are given. "Existing volumes" states whether a volume created t
 |---|---|
 | Compression control (`-o compress`, `chattr +c`) | yes |
 | Online `fsck`, followed by online `scrub` | yes |
-| Mounting any subvolume or snapshot by name | yes |
 | Rebalancing pool data across added members | yes |
 | Snapshots and `send` for encrypted subvolumes, after an independent review | yes |
 | Kernel module: pools, `fallocate`, clones, long-term tests, packages | yes |

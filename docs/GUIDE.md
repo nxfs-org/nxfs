@@ -85,16 +85,15 @@ nxfs delete-subvol --mount ~/nxfs monday
 For an unmounted volume, specify the image instead: `nxfs snapshot disk.img monday --read-only`. The following examples
 use this snapshot. IDs are never reused, so the numbers on your volume can differ.
 
-**Restoring a file from a snapshot.** A mount exposes the default subvolume. To access a snapshot, make it the default
-temporarily while the volume is unmounted:
+**Restoring a file from a snapshot.** Mount the snapshot directly with `-o subvol=<name>` or `-o subvolid=<id>`. A
+read-only snapshot is mounted read-only:
 
 ```bash
 nxfs subvols disk.img
 #    256 default  parent 0
 #    257 read-only  parent 256 monday
-nxfs set-default disk.img 257
-nxfs mount disk.img ~/nxfs           # second terminal: cp ~/nxfs/lost.txt ~/ ; fusermount3 -u ~/nxfs
-nxfs set-default disk.img 256
+nxfs mount disk.img ~/nxfs -o subvol=monday
+# second terminal: cp ~/nxfs/lost.txt ~/ ; fusermount3 -u ~/nxfs
 ```
 
 **Rolling back permanently.** Create a writable snapshot *of the snapshot* and make it the default:

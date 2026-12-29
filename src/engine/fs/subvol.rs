@@ -153,6 +153,17 @@ impl<D: BlockDevice> Volume<D> {
         self.select_inner(id)
     }
 
+    /// Select subvolume `id` without synchronous whole-volume reclamation
+    /// (as `select_subvol` does via `sync`). Commits any open batch first;
+    /// refused while handles are open.
+    pub fn select_subvol_now(&mut self, id: u64) -> Result<()> {
+        if !self.open.is_empty() {
+            return Err(NxfsError::Invalid);
+        }
+        self.commit_batch()?;
+        self.select_inner(id)
+    }
+
     // ------------------------------------------------------------------
     // Read-only access to another subvolume
     // ------------------------------------------------------------------

@@ -28,8 +28,8 @@ Each connection carries one request. All integers are little-endian.
 | Arguments | Notes |
 |---|---|
 | `subvols` | |
-| `snapshot <name> [--read-only]` | requests the kernel to write back its cached pages, and commits before responding. If this fails or takes longer than two minutes, no snapshot is created. |
-| `delete-subvol <name or number>` | |
+| `snapshot <name> [--read-only]` | snapshots the mounted subvolume. On a writable volume, requests the kernel to write back its cached pages, and commits before responding. If this fails or takes longer than two minutes, no snapshot is created. Returns `EROFS` if the volume itself is mounted read-only. |
+| `delete-subvol <name or number>` | returns `EBUSY` if currently mounted or pinned by an active `send`, `EINVAL` if default, `ENOENT` if missing or already being deleted, and `EROFS` if the volume itself is mounted read-only. |
 | `send <snapshot> [--parent <snapshot>] [--lz4]` | snapshots are specified by name or number |
 
 **Response,** except for `send`: `errno: u32` (0 on success), `len: u32` (at most 1 MiB), followed by the text. A

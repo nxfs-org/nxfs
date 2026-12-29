@@ -151,6 +151,8 @@ nxfs send disk.img day2 --parent day1 | nxfs receive backup.img
               writeback  enable kernel writeback caching (default off)
               control=PATH  override control socket path
               nocontrol  disable the control socket
+              subvol=NAME  mount this subvolume or snapshot instead of the default
+              subvolid=N  mount subvolume number N instead of the default
   --degraded, --part DEV  before any other command: same as the mount options
 ```
 
@@ -231,7 +233,7 @@ nxfs send disk.img day2 --parent day1 | nxfs receive backup.img
 - A volume in use is locked. A second `mount` waits up to two minutes for the first to
   finish; other commands report that the volume is in use.
 - `--read-only` requests a read-only mount. Volumes that the engine can only open read-only
-  (unknown `ro_compat` feature, damaged newest commit slot, read-only default subvolume, some
+  (unknown `ro_compat` feature, damaged newest commit slot, read-only subvolume or snapshot, some
   degraded pools) are also mounted read-only by the kernel.
 - Permissions are enforced by the kernel (`default_permissions`).
 - File reads are served by several threads (`-o threads=N`); modifications are serialised.
@@ -254,7 +256,8 @@ fusermount3 -u /tmp/vault                       # unmounting locks it
 nxfs fsck disk.img --unlock vault --passphrase  # includes the encrypted contents
 ```
 
-- A mount exposes one subvolume: the default one, or the one selected with `--unlock`.
+- A mount exposes one subvolume: the default one, the one selected with `-o subvol=` or
+  `-o subvolid=`, or the one selected with `--unlock`.
 - File contents, names, sizes, timestamps and attributes are encrypted and authenticated.
   The name of the subvolume, the space it uses and the time at which that space was written
   remain visible ([`docs/v1/ENCRYPTION.md`](docs/v1/ENCRYPTION.md)).

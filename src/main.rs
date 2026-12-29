@@ -154,6 +154,8 @@ Usage (IMG = an image, a device, or pool members as a,b,c):
               writeback  enable kernel writeback caching (default off)
               control=PATH  override control socket path
               nocontrol  disable the control socket
+              subvol=NAME  mount this subvolume or snapshot instead of the default
+              subvolid=N  mount subvolume number N instead of the default
   --degraded, --part DEV  before any other command: same as the mount options";
 
 /// Control socket protocol (`NXFSCTL1`, `docs/CONTROL.md`):
@@ -480,9 +482,10 @@ fn run() -> Result<(), String> {
             };
             let mut vol =
                 mount_with_opts(img()?, args.read_only, &vol_opts, MOUNT_IN_USE_WAIT, &wish)?;
-            if let Some(arg) = &args.unlock
-                && let Err(e) = with_vol!(vol, v => crypt_cli::unlock_for_mount(v, arg))
-            {
+            if let Err(e) = with_vol!(
+                vol,
+                v => fuse::select_mount_subvol(v, args.subvol.as_ref(), args.unlock.as_ref())
+            ) {
                 // The reason matters more than a failing close after it.
                 let _ = close(vol);
                 return Err(e);

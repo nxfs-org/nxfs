@@ -2506,3 +2506,86 @@ fn a_key_file_for_everybody_is_told() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[cfg(feature = "fuse")]
+#[test]
+fn mount_subvol_options_and_error_cases() {
+    let dir = tmpdir("mount-subvol");
+    let path = |n: &str| dir.join(n).to_str().unwrap().to_string();
+    let (img, mnt, key) = (path("v.img"), path("mnt"), path("k"));
+    std::fs::create_dir_all(&mnt).unwrap();
+
+    ok(&["mkfs", &img, "8192"]);
+    ok(&["write", &img, "/f", "data"]);
+    ok(&["snapshot", &img, "s1", "--read-only"]);
+    ok(&["snapshot", &img, "w1"]);
+
+    let mut random = vec![0u8; 64];
+    std::io::Read::read_exact(
+        &mut std::fs::File::open("/dev/urandom").unwrap(),
+        &mut random,
+    )
+    .unwrap();
+    std::fs::write(&key, &random).unwrap();
+    let rec = path("vault.rec");
+    ok(&[
+        "crypt",
+        "create",
+        &img,
+        "vault",
+        "--key-file",
+        &key,
+        "--recovery-key-out",
+        &rec,
+    ]);
+    let vault_id = ok(&["subvols", &img])
+        .lines()
+        .find(|l| l.ends_with(" vault"))
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+
+    for (opt, want) in [
+        ("subvol=", "subvol="),
+        ("subvolid=abc", "subvolid="),
+        ("subvol=s1,subvol=w1", "more than once"),
+        ("subvol=s1,subvolid=257", "more than once"),
+    ] {
+        let (good, out) = nxfs(&["mount", &img, &mnt, "-o", opt]);
+        assert!(!good && out.contains(want), "{opt}: {out}");
+    }
+
+    for opt in ["subvol=nope", "subvolid=999"] {
+        let (good, out) = nxfs(&["mount", &img, &mnt, "-o", opt]);
+        assert!(!good && out.contains("not found"), "{opt}: {out}");
+    }
+
+    for opt in ["subvol=vault".to_string(), format!("subvolid={vault_id}")] {
+        let (good, out) = nxfs(&["mount", &img, &mnt, "-o", &opt]);
+        assert!(
+            !good && out.contains("encrypted and locked") && out.contains("--unlock"),
+            "{opt}: {out}"
+        );
+    }
+
+    let (good, out) = nxfs(&[
+        "mount",
+        &img,
+        &mnt,
+        "-o",
+        "subvol=s1",
+        "--unlock",
+        "vault",
+        "--key-file",
+        &key,
+    ]);
+    assert!(
+        !good && out.contains("select different subvolumes"),
+        "{out}"
+    );
+
+    ok(&["fsck", &img]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

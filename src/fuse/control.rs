@@ -454,10 +454,31 @@ pub(super) fn handle_ctl_connection<D: BlockDevice>(
                     return;
                 }
             }
+            let sv_ro = {
+                let Ok(guard) = vol.read() else {
+                    let _ =
+                        ctl::write_status(&mut stream, libc::EIO as u32, "volume lock poisoned");
+                    return;
+                };
+                let Some(v) = guard.as_ref() else {
+                    let _ =
+                        ctl::write_status(&mut stream, libc::ENODEV as u32, "volume is unmounting");
+                    return;
+                };
+                if v.is_volume_read_only() {
+                    let _ = ctl::write_status(
+                        &mut stream,
+                        libc::EROFS as u32,
+                        "snapshot: read-only file system",
+                    );
+                    return;
+                }
+                v.is_read_only()
+            };
             // (It frees what was deleted, and nobody else could do anything meanwhile.)
             free_in_parts(&vol, &unmounting, FREE_BEFORE_SNAPSHOT);
             // The snapshot holds every write that already returned.
-            if let Err(err) = write_back() {
+            if !sv_ro && let Err(err) = write_back() {
                 let _ = ctl::write_status(
                     &mut stream,
                     err.raw_os_error().unwrap_or(libc::EIO) as u32,
@@ -524,26 +545,51 @@ pub(super) fn handle_ctl_connection<D: BlockDevice>(
                     return;
                 };
                 let _ = v.set_now(super::super::clock());
-                match v.list_subvols() {
-                    Err(e) => Err((e.errno(), format!("delete-subvol: {e}"))),
-                    Ok(subs) => match super::super::resolve_subvol_any(&subs, spec) {
-                        Err((errno, msg)) => Err((errno, format!("delete-subvol: {msg}"))),
-                        Ok(sv) => {
-                            let id = sv.id;
-                            if v.is_subvol_pinned(id) {
-                                Err((
-                                    libc::EBUSY,
-                                    format!(
-                                        "delete-subvol: subvolume '{spec}' (id {id}) is in use by an active send"
-                                    ),
-                                ))
-                            } else {
-                                v.delete_subvol_later(id)
-                                    .map(|()| id)
-                                    .map_err(|e| (e.errno(), format!("delete-subvol: {e}")))
+                if v.is_volume_read_only() {
+                    Err((libc::EROFS, "delete-subvol: read-only file system".into()))
+                } else {
+                    match v.list_subvols() {
+                        Err(e) => Err((e.errno(), format!("delete-subvol: {e}"))),
+                        Ok(subs) => match super::super::resolve_subvol_any(&subs, spec) {
+                            Err((errno, msg)) => Err((errno, format!("delete-subvol: {msg}"))),
+                            Ok(sv) => {
+                                let id = sv.id;
+                                if sv.deleting {
+                                    Err((
+                                        libc::ENOENT,
+                                        format!(
+                                            "delete-subvol: subvolume '{spec}' (id {id}) is already being deleted"
+                                        ),
+                                    ))
+                                } else if id == v.selected_subvol() {
+                                    Err((
+                                        libc::EBUSY,
+                                        format!(
+                                            "delete-subvol: subvolume '{spec}' (id {id}) is currently mounted"
+                                        ),
+                                    ))
+                                } else if v.default_subvol().ok() == Some(id) {
+                                    Err((
+                                        libc::EINVAL,
+                                        format!(
+                                            "delete-subvol: subvolume '{spec}' (id {id}) is the default subvolume"
+                                        ),
+                                    ))
+                                } else if v.is_subvol_pinned(id) {
+                                    Err((
+                                        libc::EBUSY,
+                                        format!(
+                                            "delete-subvol: subvolume '{spec}' (id {id}) is in use by an active send"
+                                        ),
+                                    ))
+                                } else {
+                                    v.delete_subvol_later(id)
+                                        .map(|()| id)
+                                        .map_err(|e| (e.errno(), format!("delete-subvol: {e}")))
+                                }
                             }
-                        }
-                    },
+                        },
+                    }
                 }
             };
             match res {

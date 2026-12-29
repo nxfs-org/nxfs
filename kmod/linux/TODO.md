@@ -20,7 +20,7 @@ that must be met before the module can leave preview status.
 |---|---|
 | `fallocate`, `SEEK_DATA`, `SEEK_HOLE`, `FICLONE` | Supported by the engine (`WRITE_DESIGN.md`, section 12). |
 | `chattr +c`, and the flags "immutable" and "append only" | The engine supports the first, but not the others. |
-| Mounting another subvolume, `subvol=` | Until then, snapshots are created and read through FUSE. |
+| Mounting another subvolume, `subvol=` | Supported through FUSE (`-o subvol=NAME`, `-o subvolid=N`); not yet in the kernel module. |
 | Pools | The module opens a single device. Pools require the member set, degraded reads, and repair. |
 | Encrypted subvolumes | Require a mechanism for passing the key, and the kernel ciphers. |
 | NFS export | Inode numbers are never reused, which simplifies the implementation. Requires file handles and a lookup from an inode to its parent. |

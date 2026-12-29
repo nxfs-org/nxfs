@@ -20,7 +20,7 @@ use nxfs::engine::format::{MAX_NAME, ROOT_INO};
 use nxfs::engine::fs::{
     AtimeMode, Class, Cost, Discards, Durability, InodeItem, InodeRef, MountOptions,
     RECLAIM_ITEMS_PER_TXN, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
-    SetAttr, Strip, Volume,
+    SetAttr, Strip, SubvolInfo, Volume,
 };
 use nxfs::engine::send::{SendCursor, SendOptions};
 use nxfs::storage::BlockDevice;

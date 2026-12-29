@@ -113,7 +113,8 @@ pub(super) fn run_commit_tick<D: BlockDevice>(
     if done.committed {
         v.commit_batch().map_err(TickError::Commit)?;
     }
-    if v.is_read_only() || v.changes_lost() {
+    // (With only the mounted snapshot read-only, the others are freed all the same.)
+    if v.is_volume_read_only() || v.changes_lost() {
         return Ok(done);
     }
     let start = Instant::now();

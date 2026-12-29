@@ -48,10 +48,13 @@ pub fn serve<D: BlockDevice + Send + Sync + 'static>(
     // SAFETY: geteuid has no preconditions and cannot fail.
     let is_root = unsafe { libc::geteuid() == 0 };
     // A volume the engine mounted read-only (unknown ro_compat feature,
-    // degraded pool, read-only default subvolume, ...) is mounted
+    // degraded pool, read-only subvolume, ...) is mounted
     // read-only for the kernel too.
+    // The volume itself can still change below a mounted read-only snapshot:
+    // subvolumes are deleted, and their space is freed.
+    let idle = v.is_volume_read_only();
     let ro = ro || v.is_read_only();
-    if !ro {
+    if !idle {
         v.set_durability(durability).map_err(super::super::err)?;
     }
     let unmounting = Arc::new(AtomicBool::new(false));
@@ -65,7 +68,7 @@ pub fn serve<D: BlockDevice + Send + Sync + 'static>(
     let handles = Arc::new(Mutex::new(HashMap::new()));
     let next_handle = Arc::new(AtomicU64::new(1));
     let pool = (threads > 1).then(|| Arc::new(Pool::new(threads)));
-    let committer = if ro {
+    let committer = if idle {
         None
     } else {
         commit_every
@@ -223,7 +226,7 @@ pub fn serve<D: BlockDevice + Send + Sync + 'static>(
                         }
                     }
                 }
-                if let Some(step) = rebuild.filter(|_| !ro) {
+                if let Some(step) = rebuild.filter(|_| !idle) {
                     let tell = |line: &str| eprintln!("nxfs: {line}");
                     tell("the rebuild goes on while the pool is mounted");
                     rebuilder = Some(Rebuilder::start(Arc::clone(&vol), step, tell));

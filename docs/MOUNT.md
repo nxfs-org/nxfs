@@ -62,12 +62,16 @@ and closes the volume. Data written by programs after that point is lost.
 | `degraded` | off | pools: permit writes while members are missing |
 | `part=DEV` | | pools with diverged members: continue with the part that contains this device. The first modification **permanently** discards changes that exist only on the other members |
 | `control=PATH`, `nocontrol` | | see section 3 |
+| `subvol=NAME` | default | mount the named subvolume or snapshot instead of the default (exact name match; cannot be combined with `subvolid=`) |
+| `subvolid=N` | default | mount subvolume number `N` instead of the default (use for the unnamed initial subvolume `256` or names containing `,`) |
 
 Most options also exist in their opposite form, for example `discard`, `inline`, `async` and `nosuid`; if both are given,
 the last one applies. `--read-only` is equivalent to `-o ro`.
 
+Read-only snapshots are mounted read-only for the kernel (`EROFS` on every modifying call) even without `-o ro`.
 `--unlock <subvolume>` together with a key (`--key-file`, `--passphrase` or `--recovery-key`) mounts an encrypted
-subvolume instead of the default one.
+subvolume instead of the default one. If `-o subvol=` or `-o subvolid=` is also given, both must refer to the same
+subvolume.
 
 If a volume can only be mounted read-only although read-write access was requested, the mount reports this and the reason.
 
@@ -75,9 +79,10 @@ If a volume can only be mounted read-only although read-write access was request
 
 `snapshot`, `subvols`, `delete-subvol` and `send` also work on a mounted volume: specify `--mount <DIR>` instead of the
 image. They communicate with the running mount through a socket in `$XDG_RUNTIME_DIR/nxfs/` (for root, `/run/nxfs/` if
-the variable is not set), accessible only to its owner and root. A snapshot created this way includes every write that
-had completed beforehand. The space of deleted files is reclaimed first, which can take some time after a large
-deletion; other programs are not blocked.
+the variable is not set), accessible only to its owner and root. `snapshot --mount` snapshots the currently mounted
+subvolume and includes every write that had completed beforehand. The space of deleted files is reclaimed first, which can
+take some time after a large deletion; other programs are not blocked. `delete-subvol --mount` refuses to delete the
+currently mounted subvolume (`EBUSY`) or the default subvolume (`EINVAL`).
 
 `fsck`, `repair` and all other commands that open a volume require an unmounted volume.
 

@@ -834,3 +834,155 @@ fn reclaim_steps_are_not_starved_by_an_open_unlinked_truncated_file() {
     let mut v = remount(v);
     clean(&mut v);
 }
+
+#[test]
+fn select_subvol_now_skips_reclaim_and_tracks_read_only() {
+    use super::crypt::{
+        KdfParams, MasterKey, NONCE_LEN, NewSlot, derive_keyfile_slot_key, derive_recovery_slot_key,
+    };
+
+    let mut v = vol(8192, 2048);
+    assert!(!v.is_read_only());
+    assert!(!v.is_volume_read_only());
+    populate(&mut v);
+    let c = v.snapshot(b"clone", false).unwrap();
+    let ro = v.snapshot(b"ro", true).unwrap();
+    let gone = v.snapshot(b"gone", false).unwrap();
+
+    let master = MasterKey::from_bytes(&[0x11; 32]).unwrap();
+    let slots = [
+        NewSlot {
+            slot_key: derive_keyfile_slot_key(&[0x22; 64]).unwrap(),
+            kdf: KdfParams::None,
+            nonce: [1u8; NONCE_LEN],
+        },
+        NewSlot {
+            slot_key: derive_recovery_slot_key(&[0x33; 32]).unwrap(),
+            kdf: KdfParams::None,
+            nonce: [2u8; NONCE_LEN],
+        },
+    ];
+    let vault = v.crypt_create(b"vault", &master, &slots).unwrap();
+
+    // Mark `gone` deleting without dropping its tree.
+    v.set_durability(Durability::Batched {
+        max_dirty_nodes: 1000,
+    })
+    .unwrap();
+    v.delete_subvol_later(gone).unwrap();
+    v.set_durability(Durability::PerCall).unwrap();
+    assert!(v.reclaim_pending().unwrap());
+
+    // Selecting `ro` must not synchronously reclaim `gone`.
+    v.select_subvol_now(ro).unwrap();
+    assert_eq!(v.selected_subvol(), ro);
+    assert!(v.is_read_only());
+    assert!(!v.is_volume_read_only());
+    assert!(v.reclaim_pending().unwrap());
+
+    // Switching to writable clone updates subvolume read-only flag.
+    v.select_subvol_now(c).unwrap();
+    assert_eq!(v.selected_subvol(), c);
+    assert!(!v.is_read_only());
+    assert!(!v.is_volume_read_only());
+
+    // Refused while a handle is open on the current subvolume.
+    let root = v.root().unwrap();
+    let a = v.lookup(root, b"a").unwrap();
+    v.open(a).unwrap();
+    assert_eq!(v.select_subvol_now(ro), Err(NxfsError::Invalid));
+    v.release(a).unwrap();
+
+    // Deleting, missing, and locked encrypted subvolumes are rejected.
+    assert_eq!(v.select_subvol_now(gone), Err(NxfsError::NotFound));
+    assert_eq!(v.select_subvol_now(9999), Err(NxfsError::NotFound));
+    assert_eq!(v.select_subvol_now(vault), Err(NxfsError::Locked));
+
+    // Read-only volume mount reports both flags true.
+    let dev = v.unmount().unwrap();
+    let v_ro = Volume::mount(dev, true, (2, 0)).unwrap();
+    assert!(v_ro.is_read_only());
+    assert!(v_ro.is_volume_read_only());
+    let dev = v_ro.unmount().unwrap();
+    let mut v = Volume::mount(dev, false, (3, 0)).unwrap();
+    clean(&mut v);
+}
+
+#[test]
+fn read_only_snapshot_refuses_all_modifying_calls() {
+    let mut v = vol(4096, 1024);
+    populate(&mut v);
+    let ro = v.snapshot(b"ro", true).unwrap();
+    let before = tree_state(&mut v);
+    v.select_subvol_now(ro).unwrap();
+    assert!(v.is_read_only() && !v.is_volume_read_only());
+
+    let root = v.root().unwrap();
+    let a = v.lookup(root, b"a").unwrap();
+    let d = v.lookup(root, b"dir").unwrap();
+    let b = v.lookup(d, b"b").unwrap();
+
+    assert_eq!(v.write_at(a, 0, b"x"), Err(NxfsError::ReadOnly));
+    assert_eq!(v.clone_range(a, 0, b, 0, 4096), Err(NxfsError::ReadOnly));
+    assert_eq!(v.fallocate(a, 0, 0, 4096), Err(NxfsError::ReadOnly));
+    assert_eq!(
+        v.fallocate(a, FALLOC_KEEP_SIZE, 0, 4096),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(
+        v.fallocate(a, FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE, 0, 4096),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(
+        v.fallocate(a, FALLOC_ZERO_RANGE, 0, 4096),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(v.truncate(a, 0), Err(NxfsError::ReadOnly));
+    assert_eq!(
+        v.truncate_setattr(a, 10, &SetAttr::default()),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(
+        v.setattr(a, Some(0o600), None, None, None, None),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(
+        v.setattr_with(a, &SetAttr::default()),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(v.create(root, b"new", 0o644), Err(NxfsError::ReadOnly));
+    assert_eq!(
+        v.create_open(root, b"new2", 0o644),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(v.mkdir(root, b"nd", 0o755), Err(NxfsError::ReadOnly));
+    assert_eq!(
+        v.mknod(root, b"fifo", S_IFIFO | 0o644, 0),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(v.symlink(root, b"sl", b"a"), Err(NxfsError::ReadOnly));
+    assert_eq!(v.link(a, root, b"hl"), Err(NxfsError::ReadOnly));
+    assert_eq!(v.unlink(root, b"a"), Err(NxfsError::ReadOnly));
+    assert_eq!(v.rmdir(root, b"dir"), Err(NxfsError::ReadOnly));
+    assert_eq!(
+        v.rename(root, b"a", root, b"a2", 0),
+        Err(NxfsError::ReadOnly)
+    );
+    assert_eq!(v.set_xattr(a, b"user.k", b"v", 0), Err(NxfsError::ReadOnly));
+    assert_eq!(v.remove_xattr(a, b"user.x"), Err(NxfsError::ReadOnly));
+
+    // Read operations continue to succeed and leave state intact.
+    assert!(v.getattr(a).is_ok());
+    assert!(!v.readdir(root, 0, 100).unwrap().is_empty());
+    let mut buf = [0u8; 4];
+    assert_eq!(v.read_at(a, 0, &mut buf).unwrap(), 4);
+    assert_eq!(buf, [1u8; 4]);
+    assert!(v.get_xattr(a, b"user.x").is_ok());
+    assert!(v.list_xattr(a).is_ok());
+    assert_eq!(v.seek_data(a, 0).unwrap(), 0);
+    assert!(v.seek_hole(a, 0).is_ok());
+    v.open(a).unwrap();
+    v.release(a).unwrap();
+    assert_eq!(tree_state(&mut v), before);
+    clean(&mut v);
+}
