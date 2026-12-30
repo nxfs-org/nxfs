@@ -1,0 +1,450 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Vishal Bagade
+#
+# File data through nxfs.ko inside a QEMU VM: writes, truncates, the space
+# promise, freeze, remount and unmount with dirty pages, lost batches, fsx.
+# Results are read back after drop_caches, after a new mount, and through FUSE
+# on the host; `nxfs fsck` must be clean.
+#
+#   KERNEL=/path/to/vmlinuz run-rw-data.sh [WORKDIR]
+#
+# Environment: see rw-common.sh. ONLY='pattern' picks cases; OPS (default
+# 6000) operations per random workload; FSX_OPS (default 500000); FSX_SRC, the
+# source of fsx.c (xfstests ltp/): its cases are left out without it.
+set -euo pipefail
+w=$(realpath -m "${1:-$(dirname "$0")/../../../target/kmod-rw-data-test}")
+. "$(dirname "$0")/rw-common.sh"
+ops=${OPS:-6000}
+
+# The same operations on FUSE and on the module, over copies of one image.
+workload() { # SEED OPTIONS CASEDIR
+  local seed=$1 opts=$2 cdir=$3
+  "$nxfs" mkfs "$cdir/kmod.img" 65536 --force --lz4 > /dev/null
+  cp "$cdir/kmod.img" "$cdir/fuse.img"
+  fuse_mount "$cdir/fuse.img"
+  "$w/vm-rw-data" workload "$w/mnt" "$seed" "$ops" > "$cdir/host.log" 2>&1 \
+    < /dev/null || reasons+=("host: $(tail -1 "$cdir/host.log")")
+  fuse_umount
+  run_guest "$cdir" "rw '$opts'; data workload \$N $seed $ops; um; rw; list; um" \
+    "$cdir/kmod.img"
+  want "$cdir" "WORKLOAD-OK ops=$ops"
+  fsck_clean "$cdir" "$cdir/kmod.img"
+  same_through_fuse "$cdir" "$cdir/kmod.img"
+  # Owners differ (root in the VM).
+  fuse_listing "$cdir/fuse.img" | awk '{ $4 = $5 = ""; print }' > "$cdir/ref.txt"
+  awk '{ $4 = $5 = ""; print }' "$cdir/vm.txt" | diff "$cdir/ref.txt" - \
+    > "$cdir/ref.diff" || reasons+=("result differs from the FUSE run")
+  detail="seed $seed, $ops operations, options '$opts', $(wc -l < "$cdir/vm.txt") files as on FUSE"
+}
+
+semantics() {
+  cargo run -q --release --example rw_data_fixture --manifest-path \
+    "$repo/Cargo.toml" --target-dir "$w/target" -- "$1/a.img" < /dev/null
+  run_guest "$1" 'rw commit=2
+data semantics $N
+data capability $N/cap
+{ yes "compressible line" | head -c 900000; } > $N/comp 2> /dev/null
+{ yes "compressible line" | head -c 900000; } > /tmp/comp 2> /dev/null
+cp $N/copied $N/copy2 || fail cp
+drop
+cmp $N/comp /tmp/comp || fail "compressed file"
+cmp $N/copied $N/copy2 || fail "copied file"
+um; rw
+cmp $N/comp /tmp/comp || fail "compressed file after a new mount"
+list; um' "$1/a.img"
+  want "$1" SEMANTICS-OK; want "$1" CAPABILITY-OK
+  fsck_clean "$1" "$1/a.img"
+  same_through_fuse "$1" "$1/a.img"
+  detail="$(wc -l < "$1/vm.txt") files as through FUSE"
+}
+
+concurrent() {
+  "$nxfs" mkfs "$1/a.img" 32768 --force --lz4 > /dev/null
+  run_guest "$1" 'rw commit=1; data concurrent $N; list; um' "$1/a.img"
+  want "$1" CONCURRENT-OK
+  fsck_clean "$1" "$1/a.img"
+  same_through_fuse "$1" "$1/a.img"
+  detail="3 writers and 3 readers of one file"
+}
+
+fill_image() { # CASEDIR BLOCKS: old files that a snapshot holds
+  "$nxfs" mkfs "$1/a.img" "$2" --force --lz4 > /dev/null
+  fuse_mount "$1/a.img"
+  "$w/vm-rw-data" fill-prepare "$w/mnt" > "$1/host.log" < /dev/null
+  fuse_umount
+  "$nxfs" snapshot "$1/a.img" before --read-only > /dev/null
+  truncate -s 1M "$1/map.img"
+}
+
+# Writers fill the volume. All they were told is written must be there: at
+# fsync, after a new mount, and (fill_fuse) through FUSE.
+fill() { # BLOCKS WRITERS CASEDIR
+  local cdir=$3
+  fill_image "$cdir" "$1"
+  VM_TIMEOUT=${VM_TIMEOUT:-900} run_guest "$cdir" "at() { echo \"AT \$(cut -d' ' -f1 /proc/uptime) \$1\"; }
+rw commit=1
+at start; data fill \$N /tmp/map $2
+data fill-verify \$N /tmp/map
+at filled; drop; data fill-verify \$N /tmp/map
+um; rw
+data fill-verify \$N /tmp/map
+at rm; rm -r \${N:?}/n[0-9] || fail 'rm on a full volume'
+at write
+# Most deleted files still wait for reclaim: a writer must get their space.
+dd if=/dev/zero of=\$N/again bs=1M count=$(($1 / 256 / 2)) 2> /dev/null || fail 'no space after rm'
+sync || fail sync
+at end; um; rw; um" "$cdir/a.img"
+  want "$cdir" FILL-OK
+  [ "$(grep -c FILL-VERIFY-OK "$cdir/vm.log")" = 3 ] || reasons+=("fill-verify")
+  # The background step reclaims thousands of files slowly: pending is fine.
+  fsck_clean "$cdir" "$cdir/a.img" ""
+  detail="$(found "$cdir/vm.log" 'enospc=.*'); $(found "$cdir/vm.log" 'VERIFY-OK .*')"
+}
+
+fill_fuse() { # CASEDIR
+  fill_image "$1" 32768
+  # The second disk takes the list of what was accepted out of the VM.
+  VM_TIMEOUT=${VM_TIMEOUT:-900} run_guest "$1" 'rw commit=1
+data fill $N /tmp/map 8
+cat /tmp/map > /dev/vdb; sync
+um' "$1/a.img" "$1/map.img"
+  want "$1" FILL-OK
+  fsck_clean "$1" "$1/a.img"
+  fuse_mount "$1/a.img"
+  "$w/vm-rw-data" fill-verify "$w/mnt" "$1/map.img" >> "$1/host.log" 2>&1 \
+    < /dev/null || reasons+=("through FUSE: $(tail -1 "$1/host.log")")
+  fuse_umount
+  detail="$(found "$1/vm.log" 'enospc=.*'); FUSE: $(tail -1 "$1/host.log")"
+}
+
+# Deleted files of a full volume are reclaimed in order, and the first ones free
+# nothing, because a snapshot holds them. A writer must get the space of the
+# last one all the same.
+reclaim_order() { # CASEDIR
+  fill_image "$1" 24576
+  fuse_mount "$1/a.img"
+  dd if=/dev/urandom of="$w/mnt/last" bs=1M 2> /dev/null < /dev/null || true
+  fuse_umount
+  run_guest "$1" 'rw commit=60
+df $N | tail -1
+rm -r ${N:?}/old && rm $N/last || fail rm
+dd if=/dev/zero of=$N/again bs=1M count=40 2> /dev/null || fail "no space for a write"
+sync || fail sync
+[ $(stat -c %s $N/again) = 41943040 ] || fail "short file"
+um; rw; um' "$1/a.img"
+  fsck_clean "$1" "$1/a.img" ""
+  detail="40 MiB written at once after rm, $(sed -n 's/.*leak(s), //p' "$1/fsck.log")"
+}
+
+# A full volume, a snapshot that holds all inodes, and many files that are only
+# read. Their access times must not take the reserve, with which files are
+# deleted, nor a commit for each file.
+atime_full() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 16384 --force --lz4 > /dev/null
+  fuse_mount "$1/a.img"
+  local d f
+  for d in $(seq 1 40); do
+    mkdir "$w/mnt/$d"
+    for f in $(seq 1 500); do echo "$d $f" > "$w/mnt/$d/$f"; done
+  done
+  fuse_umount
+  "$nxfs" snapshot "$1/a.img" before --read-only > /dev/null
+  VM_TIMEOUT=${VM_TIMEOUT:-600} run_guest "$1" 'rw commit=5
+free() { stat -f -c %f $N; }
+up() { cut -d. -f1 /proc/uptime; }
+dd if=/dev/urandom of=$N/fill bs=1M 2> /dev/null && fail "the volume is not full"
+sync; sync
+before=$(free); stamp=$(stat -c %X $N/7/7); t=$(up)
+sleep 2
+find $N -type f ! -name fill -exec cat {} + > /dev/null || fail read
+[ $(stat -c %X $N/7/7) -gt $stamp ] || fail "reading sets no access time"
+sync || fail sync
+t=$(($(up) - t)); used=$((before - $(free)))
+echo "ATIME used=$used of $before blocks, $t s"
+[ $used -le 128 ] || fail "access times took $used blocks of the reserve"
+[ $t -le 30 ] || fail "$t s for access times"
+# No error may be waiting for an fsync of a file that was only read.
+dd if=/dev/null of=$N/7/7 conv=notrunc,fsync 2> /dev/null || fail "fsync of a file that was read"
+rm $N/fill || fail "rm on the full volume"
+rm -r ${N:?}/[0-9]* || fail "rm of the files that were read"
+sync || fail "sync after rm"
+um; rw; echo ATIME-FULL-OK; um' "$1/a.img"
+  want "$1" ATIME-FULL-OK
+  fsck_clean "$1" "$1/a.img" ""
+  detail="20000 files read, $(found "$1/vm.log" 'used=.*')"
+}
+
+# The accounting itself, with many threads on the host. The program must also
+# find the fault of a version that reserves nothing.
+space_model() { # CASEDIR
+  "${CC:-gcc}" -O2 -Wall -Wextra -Werror -pthread "$here/space-model.c" -o "$1/space-model"
+  "$1/space-model" > "$1/log" 2>&1 < /dev/null || reasons+=("$(tail -1 "$1/log")")
+  ! "$1/space-model" check-only > "$1/check-only" 2>&1 < /dev/null \
+    || reasons+=("the program does not notice a missing reservation")
+  detail=$(tail -1 "$1/log")
+}
+
+lifecycle() { # freeze, remount and unmount with dirty pages
+  "$nxfs" mkfs "$1/a.img" 40960 --force --lz4 > /dev/null
+  run_guest "$1" 'head -c 30000000 /dev/urandom > /tmp/r
+rw commit=60
+data freeze $N /dev/vda
+cp /tmp/r $N/r1; mount -o remount,ro $N || fail "remount ro"
+{ echo x > $N/no; } 2> /dev/null && fail "a write on a read-only mount"
+drop; cmp /tmp/r $N/r1 || fail "after remount ro"
+um; mount -t nxfs -o ro /dev/vda $N; cmp /tmp/r $N/r1 || fail "after umount"
+um; rw commit=60
+cp /tmp/r $N/r2; um; rw commit=60
+cmp /tmp/r $N/r2 || fail "umount with dirty pages"
+exec 3> $N/held; echo held >&3
+mount -o remount,ro $N 2> /dev/null && fail "remount ro with a writer"
+exec 3>&-
+mount -o remount,ro $N || fail "second remount ro"
+mount -o remount,rw,sync $N || fail "remount rw"
+cp /tmp/r $N/r3; mount -o remount,ro $N || fail "remount ro after sync"
+mount -o remount,rw,async $N || fail "remount async"
+cp $N/r3 $N/r4; rm $N/r3; sync
+list; um' "$1/a.img"
+  want "$1" FREEZE-OK
+  fsck_clean "$1" "$1/a.img"
+  same_through_fuse "$1" "$1/a.img"
+  detail="$(wc -l < "$1/vm.txt") files as through FUSE"
+}
+
+abort() { # MODE CASEDIR
+  local mode=$1 cdir=$2
+  "$nxfs" mkfs "$cdir/a.img" 32768 --force --lz4 > /dev/null
+  run_guest "$cdir" "rw commit=60
+data abort-data \$N $mode
+grep \$N /proc/mounts | sed 's/^/MOUNT /'
+um
+rw; ls -l \$N; um" "$cdir/a.img"
+  want "$cdir" "ABORT-DATA-OK mode=$mode"
+  [ "$mode" = writeback ] || want "$cdir" " nxfs ro,"
+  fsck_clean "$cdir" "$cdir/a.img"
+  detail="mode $mode"
+}
+
+# With POSIX ACLs the VFS leaves the umask to the file system.
+umask_applied() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 4096 --force --lz4 > /dev/null
+  run_guest "$1" 'rw commit=1
+for m in 022 077 000; do
+  umask $m; mkdir $N/$m; cd $N/$m
+  : > f; touch t; mkdir d; mkfifo p; mknod c c 1 3; ln -s f s
+  mkdir -m 777 e
+  chmod 666 t
+  echo "MODES $m $(stat -c %a . f t d p c s e | tr "\n" " ")"
+  cd /
+done
+um' "$1/a.img"
+  want "$1" 'MODES 022 755 644 666 755 644 644 777 777'
+  want "$1" 'MODES 077 700 600 666 700 600 600 777 777'
+  want "$1" 'MODES 000 777 666 666 777 666 666 777 777'
+  fsck_clean "$1" "$1/a.img"
+  detail="files, directories, FIFOs and devices with 3 umasks"
+}
+
+fsync_readonly() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 4096 --force --lz4 > /dev/null
+  run_guest "$1" 'rw commit=60; data fsync-readonly $N; um' "$1/a.img"
+  want "$1" FSYNC-READONLY-OK
+  fsck_clean "$1" "$1/a.img"
+  detail="lost data, then remount,ro and sysrq-u"
+}
+
+# Each change of names is durable when it returns: after each one, a copy of
+# the device as it is then goes to the second disk.
+dirsync() { # CASEDIR
+  local cdir=$1 i names
+  "$nxfs" mkfs "$cdir/a.img" 4096 --force --lz4 > /dev/null
+  truncate -s 160M "$cdir/copies.img"
+  run_guest "$cdir" "rw commit=600,dirsync
+k=0
+# A commit in the background (it frees deleted files) can come in the middle of
+# reading the disk: only what two reads in a row agree on is one state of it.
+disk() { dd if=/dev/vda of=/tmp/\$1 bs=16M iflag=direct 2> /dev/null || fail dd; }
+copy() {
+  disk a; disk b
+  until cmp -s /tmp/a /tmp/b; do mv /tmp/b /tmp/a; disk b; done
+  dd if=/tmp/b of=/dev/vdb bs=16M seek=\$k oflag=direct 2> /dev/null || fail dd
+  k=\$((k + 1))
+}
+grep -q dirsync /proc/mounts || fail 'no dirsync'
+cd \$N; copy
+mkdir d; copy
+mkdir d/sub; copy
+: > d/f; copy
+ln d/f d/g; copy
+mv d/g g; copy
+ln -s x d/s; copy
+mkfifo d/p; copy
+rmdir d/sub; copy
+rm d/f; copy
+cd /; um" "$cdir/a.img" "$cdir/copies.img"
+  i=0
+  for names in '' 'd ' 'd d/sub ' 'd d/f d/sub ' 'd d/f d/g d/sub ' 'd d/f d/sub g ' \
+    'd d/f d/s d/sub g ' 'd d/f d/p d/s d/sub g ' 'd d/f d/p d/s g ' 'd d/p d/s g '; do
+    dd if="$cdir/copies.img" of="$cdir/copy.img" bs=16M skip=$i count=1 2> /dev/null
+    fsck_clean "$cdir" "$cdir/copy.img" ""
+    fuse_mount "$cdir/copy.img" || { reasons+=("copy $i: no mount"); break; }
+    [ "$(cd "$w/mnt" && find . -mindepth 1 | sed 's,^\./,,' | LC_ALL=C sort | tr '\n' ' ')" = "$names" ] \
+      || reasons+=("after change $i: $(ls -R "$w/mnt" | tr '\n' ' '), not '$names'")
+    fuse_umount
+    i=$((i + 1))
+  done
+  fsck_clean "$cdir" "$cdir/a.img"
+  detail="$((i - 1)) changes, each durable when it returned"
+}
+
+append_full() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 4096 --force --lz4 > /dev/null
+  run_guest "$1" 'rw commit=1; data append-full $N 150; rm $N/log; um' "$1/a.img"
+  want "$1" APPEND-FULL-OK
+  fsck_clean "$1" "$1/a.img" ""
+  detail="3 writers with O_APPEND, $(found "$1/vm.log" 'rounds=.*') writes"
+}
+
+scattered() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 131072 --force --lz4 > /dev/null
+  run_guest "$1" 'rw commit=300; data scattered $N 30000; um' "$1/a.img"
+  want "$1" SCATTERED-OK
+  fsck_clean "$1" "$1/a.img"
+  detail="$(found "$1/vm.log" 'pages=.*') far apart, twice, without memory that may be refused"
+}
+
+# Names that lead to inodes with a damaged link count.
+link_count() { # CASEDIR
+  local f ino
+  "$nxfs" mkfs "$1/a.img" 4096 --force --lz4 > /dev/null
+  fuse_mount "$1/a.img"
+  for f in zero low good; do head -c 100 /dev/zero | tr '\0' o > "$w/mnt/$f"; done
+  mkdir "$w/mnt/zerodir"
+  ln "$w/mnt/low" "$w/mnt/low2"
+  # A directory has 2 links: one less twice.
+  ino=$(cd "$w/mnt" && stat -c %i zero low zerodir zerodir)
+  fuse_umount
+  for f in $ino; do
+    python3 "$here/corrupt.py" target "$1/a.img" "$1/b.img" --damage link_count \
+      --ino "$f" >> "$1/host.log" < /dev/null || reasons+=("corrupt.py")
+    mv "$1/b.img" "$1/a.img"
+  done
+  "$nxfs" fsck "$1/a.img" > "$1/fsck-before.log" 2>&1 < /dev/null \
+    && reasons+=("fsck finds nothing")
+  [ "$(grep -cE 'nlink [01] but [12] links found' "$1/fsck-before.log")" = 3 ] \
+    || reasons+=("fsck does not tell of 3 link counts")
+  run_guest "$1" 'rw commit=1; data link-count $N; um' "$1/a.img"
+  want "$1" LINK-COUNT-OK
+  # Its last counted link gone, the inode of low2 went with it: repair says so.
+  "$nxfs" repair "$1/a.img" > "$1/repair.log" 2>&1 < /dev/null && reasons+=("nothing lost")
+  [ "$(grep -c '^LOST: ' "$1/repair.log")" = 1 ] && grep -q '^LOST: "low2" in directory / ' \
+    "$1/repair.log" && grep -q 'the volume is in order' "$1/repair.log" || reasons+=("repair")
+  fsck_clean "$1" "$1/a.img" ""
+  fuse_mount "$1/a.img"
+  [ "$(stat -c '%h %s' "$w/mnt/zero")" = "1 100" ] || reasons+=("not repaired: zero")
+  [ "$(stat -c %h "$w/mnt/zerodir")" = 2 ] || reasons+=("not repaired: zerodir")
+  fuse_umount
+  detail="refused, and repaired by nxfs repair"
+}
+
+forced_release() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 16384 --force --lz4 > /dev/null
+  run_guest "$1" 'rw commit=1; data forced-release $N /dev/vda; um' "$1/a.img"
+  want "$1" FORCED-RELEASE-OK
+  fsck_clean "$1" "$1/a.img"
+  detail="space of files deleted before, closed during and after a forced read-only time"
+}
+
+# A partition can end in the middle of a block; FUSE mounts such a volume, too.
+odd_size() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 4096 --force --lz4 > /dev/null
+  truncate -s +512 "$1/a.img"
+  run_guest "$1" 'rw commit=1; echo odd > $N/f; um; rw; [ "$(cat $N/f)" = odd ] || fail read; um' "$1/a.img"
+  fsck_clean "$1" "$1/a.img"
+  detail="16 MiB and 512 bytes"
+}
+
+# Writeback of files whose extent items cannot be read fails after write() and
+# close() succeeded. No fsync asks for the error: the kernel log must tell of it.
+lost_write() { # CASEDIR
+  local i leaf
+  "$nxfs" mkfs "$1/a.img" 16384 --force > /dev/null
+  fuse_mount "$1/a.img"
+  for i in $(seq 1 1500); do head -c 9000 /dev/zero | tr '\0' a > "$w/mnt/f$i"; done
+  fuse_umount
+  # A leaf in the middle: it has only data. (Without one about nodes, no commit works.)
+  leaf=$(python3 "$here/corrupt.py" list "$1/a.img" --json < /dev/null | python3 -c '
+import json, sys
+nodes = json.load(sys.stdin)["nodes"]
+leaves = [n["block"] for n in nodes if n["tree_name"] == "extent" and n["level"] == 0]
+print(leaves[len(leaves) // 2])')
+  python3 "$here/corrupt.py" target "$1/a.img" "$1/b.img" --tree extent --role leaf --block "$leaf" \
+    --damage crc --no-fallback > "$1/host.log" < /dev/null || reasons+=("corrupt.py")
+  run_guest "$1" 'rw commit=1
+head -c 9000 /dev/zero | tr "\0" b > /tmp/b
+for i in $(seq 1 5 1500); do dd if=/tmp/b of=$N/f$i conv=notrunc bs=9000 2> /dev/null; done
+sync; um; mount -t nxfs /dev/vda $N || fail mount
+lost=0
+for i in $(seq 1 5 1500); do cmp -s $N/f$i /tmp/b || lost=$((lost + 1)); done
+um; told=$(dmesg | grep -c "nxfs.*data lost")
+[ $lost -gt 0 ] || fail "nothing was lost: the test is wrong"
+[ $told -gt 0 ] || fail "$lost files lost what was written, and the log says nothing"
+echo "LOST-WRITE-OK lost=$lost"' "$1/b.img"
+  detail="$(found "$1/vm.log" 'lost=.*')"
+}
+
+# A flag of a file says that only a later version knows what is in it (NAMESPACE 1).
+# Then no write may be accepted: nothing of it could ever reach the disk.
+later_flag() { # CASEDIR
+  local ino
+  "$nxfs" mkfs "$1/a.img" 4096 --force > /dev/null
+  fuse_mount "$1/a.img"
+  head -c 20000 /dev/zero | tr '\0' o > "$w/mnt/f"
+  # (For whoever is not the owner, the look for an ACL would refuse it first.)
+  chmod 600 "$w/mnt/f"
+  ino=$(stat -c %i "$w/mnt/f")
+  fuse_umount
+  python3 "$here/corrupt.py" target "$1/a.img" "$1/b.img" --damage later_flag --ino "$ino" \
+    > "$1/host.log" < /dev/null || reasons+=("corrupt.py")
+  run_guest "$1" 'rw commit=1; head -c 8192 /dev/zero > /tmp/z
+dd if=/tmp/z of=$N/f bs=4096 conv=notrunc 2> /dev/null && fail "a write was accepted"
+{ echo more >> $N/f; } 2> /dev/null && fail "an append was accepted"
+cat $N/f > /dev/null 2>&1 && fail "read"
+[ "$(stat -c %s $N/f)" = 20000 ] || fail stat
+sync; um; [ "$(dmesg | grep -c "data lost")" = 0 ] || fail lost' "$1/b.img"
+  # One wrong bit, as no feature explains it: repair takes it away.
+  "$nxfs" repair "$1/b.img" > "$1/repair.log" 2>&1 < /dev/null || reasons+=("repair")
+  fsck_clean "$1" "$1/b.img"
+  detail="refused at open"
+}
+
+run_case 00-space-model space_model
+run_case 01-workload workload 1 commit=1
+run_case 02-workload-discard workload 2 commit=5,discard
+run_case 03-semantics semantics
+run_case 04-concurrent concurrent
+run_case 05-fill-small fill 24576 3
+run_case 06-fill fill 65536 8
+run_case 07-fill-fuse fill_fuse
+run_case 08-lifecycle lifecycle
+run_case 14-reclaim-order reclaim_order
+run_case 15-atime-full atime_full
+for mode in write flush io writeback dirty; do
+  run_case "09-abort-$mode" abort "$mode"
+done
+run_case 20-umask umask_applied
+run_case 21-fsync-readonly fsync_readonly
+run_case 22-dirsync dirsync
+run_case 23-append-full append_full
+run_case 24-scattered scattered
+run_case 25-link-count link_count
+run_case 26-forced-release forced_release
+run_case 27-odd-size odd_size
+run_case 28-lost-write lost_write
+run_case 29-later-flag later_flag
+if have_fsx; then # with mappings: run-rw-mmap.sh
+  run_case 10-fsx fsx 1 "-W -l 400000 -o 60000"
+  run_case 12-fsx-busy fsx 3 "-W -l 300000 -o 50000" busy
+fi
+finish "file data VM suite"

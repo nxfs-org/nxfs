@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Vishal Bagade
+#
+# Kernel-object flags live in build-kernel-obj.sh: they need unstable -Z
+# options (as the Linux kernel's own Rust build does) and a rebuilt
+# core/alloc (-Zbuild-std). Host `cargo test` uses no special flags.

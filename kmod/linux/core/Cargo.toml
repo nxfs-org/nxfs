@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Vishal Bagade
+
+[package]
+name = "nxfs-kmod-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "GPL-2.0-only"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+nxfs = { path = "../../..", default-features = false, features = ["extern-crc32c"] }
+
+[dev-dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+# A number that is out of range ends the call and the mount (`guarded` in lib.rs)
+# instead of going on with a wrong one.
+overflow-checks = true
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+

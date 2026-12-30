@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Vishal Bagade
+
+obj-m += nxfs.o
+
+nxfs-y := nxfs_shim.o nxfs_io.o nxfs_try.o nxfs_core.o
+ccflags-y += -I$(src)/../core
+# Parameters that make writes fail: for the tests only.
+ccflags-$(if $(filter 1,$(NXFS_FAULTS)),y) += -DNXFS_FAULTS
+
+CORE_DIR := $(src)/../core
+NXFS_DIR := $(CORE_DIR)/../../..
+CORE_SOURCES := $(wildcard $(CORE_DIR)/src/*.rs) \
+	$(shell find $(NXFS_DIR)/src -type f -name '*.rs') \
+	$(CORE_DIR)/Cargo.toml \
+	$(CORE_DIR)/Cargo.lock \
+	$(NXFS_DIR)/Cargo.toml \
+	$(NXFS_DIR)/Cargo.lock \
+	$(CORE_DIR)/.cargo/config.toml \
+	$(CORE_DIR)/build-kernel-obj.sh
+
+$(obj)/nxfs_core.o_shipped: $(CORE_SOURCES)
+	$(CORE_DIR)/build-kernel-obj.sh $@
+
+# objtool lists the returns and calls that the kernel patches at load time
+# (retbleed, call depth). Kernels with delay-objtool run it on the whole
+# module; the others per object, but not on a shipped one.
+quiet_cmd_nxfs_core = OBJTOOL $@
+      cmd_nxfs_core = cp $< $@ $(if $(delay-objtool),,$(if $(CONFIG_OBJTOOL), \
+	; $(objtool) $(objtool-args) --link $@))
+
+# if_changed writes .nxfs_core.o.cmd, which modpost requires.
+$(obj)/nxfs_core.o: $(obj)/nxfs_core.o_shipped FORCE
+	$(call if_changed,nxfs_core)
+
+targets += nxfs_core.o
+
+clean-files += nxfs_core.o nxfs_core.o_shipped
+

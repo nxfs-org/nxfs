@@ -1,0 +1,14 @@
+# Seeds that once found a fault. scripts/test-run.py runs them first.
+# <campaign of test-run.py> VARIABLE=value ...   # what it was, date
+# Add a line for every seed that fails. If a generator changes, an old seed
+# gives another case: then it only costs its second or two; the fault itself
+# needs a test of its own.
+boot-fuzz NXFS_BOOT_FUZZ_ITERS=200 NXFS_BOOT_FUZZ_SEED=29   # overlapping extents: engine and boot reader differ (b0c0f25, 17 Dec 2026)
+histories NXFS_FIRST=190002 NXFS_HISTORIES=1   # the test expected a removed member, whose labels are cleared, to name a newer state (27 Dec 2026)
+space NXFS_FIRST=1992 NXFS_HISTORIES=1   # check counted a node twice while two trees that share it were deleted (27 Dec 2026)
+space NXFS_FIRST=2453 NXFS_HISTORIES=1   # the same
+repair NXFS_REPAIR_SEED=1387 NXFS_REPAIR_SEEDS=1   # the test took a file for healthy that read as zeros before the repair (27 Dec 2026)
+repair NXFS_REPAIR_SEED=1590 NXFS_REPAIR_SEEDS=1   # salvage refused a node with an impossible version (27 Dec 2026)
+sessions NXFS_FIRST=11975 NXFS_COUNT=1   # a member with a commit of its own, and who could tell is away (27 Dec 2026)
+sessions NXFS_FIRST=12984 NXFS_COUNT=1   # the same
+sessions NXFS_FIRST=13949 NXFS_COUNT=1   # the same

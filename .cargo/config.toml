@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Vishal Bagade
+#
+# x86_64 soft-float targets (no SSE): RustCrypto's AES-NI/CLMUL backends
+# cannot be lowered there, even behind runtime detection. Force the
+# constant-time software backends. NexOS must set the same flags for its
+# Ring 3 targets (docs/v1/ENCRYPTION.md).
+[target.x86_64-unknown-none]
+rustflags = ["--cfg", "aes_force_soft", "--cfg", "polyval_force_soft"]
+
+[target.x86_64-unknown-uefi]
+rustflags = ["--cfg", "aes_force_soft", "--cfg", "polyval_force_soft"]

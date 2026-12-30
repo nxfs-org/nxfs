@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Vishal Bagade
+
+[toolchain]
+# Pinned: NXFS builds and is verified on
+# exactly this release. Raise deliberately, with a full re-verification.
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+targets = [
+    "x86_64-unknown-none",
+    "aarch64-unknown-none",
+    "riscv64gc-unknown-none-elf",
+    "x86_64-unknown-uefi",
+]

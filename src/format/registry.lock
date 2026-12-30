@@ -1,0 +1,63 @@
+tree 1 root
+tree 2 extent
+tree 3 group
+tree 4 checksum
+tree 6 device
+item 1 INODE
+item 2 INODE_REF
+item 3 DIR_HASH
+item 4 DIR_INDEX
+item 5 EXTENT_DATA
+item 6 XATTR
+item 7 INODE_EXTREF
+item 8 CRYPT_META
+item 10 PENDING
+item 20 ROOT
+item 21 SUBVOL
+item 22 DEFAULT_SUBVOL
+item 23 RECEIVED
+item 24 CRYPT_ROOT
+item 25 SALVAGE
+item 30 EXTENT
+item 31 GROUP
+item 50 CSUM
+item 51 CRYPT_TAG
+item 61 CHUNK
+item 62 GONE
+item 63 MIGRATE
+feature Incompat 0 pool
+feature Incompat 1 raidz
+feature Incompat 128 lz4
+feature Incompat 129 encryption
+record 1 class 0 version 1 features
+record 2 class 0 version 1 name
+record 3 class 1 version 1 grown
+record 16 class 2 version 1 members
+record 17 class 2 version 1 system-chunks
+node 1 plain
+node 2 encrypted
+state 0 living
+state 1162626372 deleted
+state 1447249234 receiving
+owner 1 node
+owner 2 data
+owner 3 encrypted-data
+group 1 mixed
+group 2 metadata
+group 3 data
+group 4 system
+data 0 written
+data 1 inline
+data 2 preallocated
+data 3 lost
+compression 0 none
+compression 1 lz4
+value 0 inline
+value 1 in-extents
+profile 1 single
+profile 2 mirror2
+profile 3 mirror3
+profile 4 raidz1
+profile 5 raidz2
+member 1 current
+member 2 behind

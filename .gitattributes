@@ -1,0 +1,2 @@
+# Files of released versions are never changed, also not by git.
+tests/fixtures/** -text

@@ -1,0 +1,52 @@
+# NXFS kernel module: open items
+
+The module is an experimental preview for virtual machines. FUSE is the
+supported interface for NXFS on Linux. The first section lists the requirements
+that must be met before the module can leave preview status.
+
+## Required before production use
+
+| Item | Reason | Completion criteria |
+|---|---|---|
+| Long-term tests | The suites run for minutes. Races and leaks can take days to appear. | Several days of mixed load with interspersed power loss; each volume passes `nxfs fsck` and matches the record of written data. |
+| Debugging kernels | All write suites pass on a kernel with lockdep, `DEBUG_VM`, slab debugging and `failslab`. With KASAN, only four of the data cases have been run. KMSAN, UBSAN and kmemleak have not been used. | All suites run on such kernels without reports. |
+| xfstests | Only `fsx` is used so far. | The generic group runs; every excluded test is listed with its reason. |
+| Physical devices | All tests use a virtual disk. | Power loss and disconnection tests with a USB drive, an SSD and a hard disk. |
+| Review by a VFS expert | No review so far has been carried out by a kernel developer. | All findings are resolved. |
+
+## Features
+
+| Item | Notes |
+|---|---|
+| `fallocate`, `SEEK_DATA`, `SEEK_HOLE`, `FICLONE` | Supported by the engine (`WRITE_DESIGN.md`, section 12). |
+| `chattr +c`, and the flags "immutable" and "append only" | The engine supports the first, but not the others. |
+| Mounting another subvolume, `subvol=` | Until then, snapshots are created and read through FUSE. |
+| Pools | The module opens a single device. Pools require the member set, degraded reads, and repair. |
+| Encrypted subvolumes | Require a mechanism for passing the key, and the kernel ciphers. |
+| NFS export | Inode numbers are never reused, which simplifies the implementation. Requires file handles and a lookup from an inode to its parent. |
+| `O_DIRECT` | Copy-on-write and checksums require stable pages, so it would be implemented as a buffered write. |
+| `RENAME_WHITEOUT` | Required by overlayfs. |
+
+## Performance
+
+| Item | Notes |
+|---|---|
+| Directory listing | Every call takes the mount-wide lock. |
+| Concurrent writers | Modifications are serialised by the same lock. |
+| Large uncached reads | To be measured again: read-ahead no longer blocks since `WRITE_DESIGN.md`, section 10. |
+| Node cache | No shrinker: the cache keeps 1/64 of the memory (4 to 128 MiB) for each mount, even under memory pressure. |
+
+## Security
+
+| Item | Notes |
+|---|---|
+| Labels of new files | `security_inode_init_security()` is not called: with SELinux or Smack, files created by the module have no label. |
+
+## Build and distribution
+
+| Item | Notes |
+|---|---|
+| Other kernel versions | Only Linux 7.0 is supported. `writeback_iter()` (`WRITE_DESIGN.md`, section 4.2) and `mmap_prepare` (section 4.5) differ in other versions. |
+| `RUSTC_BOOTSTRAP` | Required until the flags for return thunks and call padding are stable. |
+| DKMS, packages | Users would need the Rust compiler and its source, or a prebuilt object. |
+| Signed modules, Secure Boot | Not tested. |

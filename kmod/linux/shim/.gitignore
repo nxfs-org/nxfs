@@ -1,0 +1,10 @@
+*.o
+*.o_shipped
+*.ko
+.*.cmd
+*.mod
+*.mod.c
+modules.order
+Module.symvers
+*.dtbo
+

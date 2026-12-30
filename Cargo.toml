@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 Vishal Bagade
+
+[package]
+name = "nxfs"
+version = "1.0.0-alpha"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-2.0-only"
+description = "NXFS: a copy-on-write B-tree filesystem engine with snapshots, checksums and multi-device pools (no_std core)"
+readme = "README.md"
+documentation = "https://docs.rs/nxfs"
+homepage = "https://nxfs.org"
+repository = "https://github.com/nxfs-org/nxfs"
+include = [
+    "Cargo.toml",
+    "README.md",
+    "LICENSE*",
+    "LICENSING.md",
+    "CLA.md",
+    "SECURITY.md",
+    "src/**/*.rs",
+    # Compared with the format by the tests.
+    "src/format/registry.lock",
+    "tests/**/*.rs",
+    "docs/**/*.md",
+    "scripts/**/*.sh",
+    "scripts/**/*.py",
+    # Read by scripts/test-run.py.
+    "tests/seeds.txt",
+    "rust-toolchain.toml",
+]
+
+[lib]
+name = "nxfs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nxfs"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[dependencies]
+# Encryption (docs/v1/ENCRYPTION.md): exact pins, every upgrade reviewed, no
+# default features, and nothing that asks the system for random numbers.
+aes-gcm-siv = { version = "=0.11.1", default-features = false, features = ["aes"] }
+# Already a dependency of aes-gcm-siv; named here only to turn on zeroize of
+# the AES key schedule when a cipher is dropped.
+aes = { version = "=0.8.4", default-features = false, features = ["zeroize"] }
+hkdf = { version = "=0.12.4", default-features = false }
+hmac = { version = "=0.12.1", default-features = false }
+sha2 = { version = "=0.10.9", default-features = false }
+zeroize = { version = "=1.8.1", default-features = false, features = ["alloc"] }
+# Passphrase KDF: host CLI only, never in the engine.
+argon2 = { version = "=0.5.3", default-features = false, features = ["alloc", "zeroize"], optional = true }
+
+[dev-dependencies]
+nxfs = { path = ".", features = ["test-internals"] }
+
+# Bare-metal targets are soft-float (no SSE/NEON): software SHA-256 only.
+[target.'cfg(any(target_os = "none", target_os = "uefi"))'.dependencies]
+sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }
+
+[target.'cfg(target_family = "unix")'.dependencies]
+libc = "0.2"
+fuser = { version = "0.14", default-features = false, features = ["abi-7-31"], optional = true }
+
+[features]
+default = ["cli"]
+cli = ["dep:argon2"]
+test-internals = []
+fuse = ["cli", "dep:fuser", "shared-reads"]
+# Hosted builds: the store's node cache sits behind a Mutex so several
+# readers may share one volume.
+shared-reads = []
+# For bare metal: checksums from a function of the caller (`nxfs_c_crc32c`), which
+# can use the CPU's instructions where such a build does not. The Linux module does.
+extern-crc32c = []
+argon2 = ["dep:argon2"]
+
+# Matches NexOS's VFS release build (no_std+alloc core, opt-level "z", fat LTO).
+[profile.nexos-sim]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+
+# Tests with overflow checks and debug assertions (scripts/test-run.py): as
+# fast as a release build in the tests, and compiled in half the time.
+[profile.checked]
+inherits = "release"
+opt-level = 1
+lto = "off"
+debug-assertions = true
+overflow-checks = true
