@@ -9,11 +9,14 @@ use alloc::vec::Vec;
 
 use super::crypt_store_tests::create_enc_root;
 use super::fallible::test_fail_allocations;
-use super::format::{BLOCK, PROFILE_MIRROR2, PROFILE_RAIDZ1, PROFILE_SINGLE, WITH_LZ4};
+use super::format::{
+    BLOCK, CSUM_TREE, EXTENT_TREE, FIRST_SUBVOL, GROUP_TREE, PROFILE_MIRROR2, PROFILE_RAIDZ1,
+    PROFILE_SINGLE, WITH_LZ4,
+};
 use super::fs::{Durability, MountOptions, Volume};
 use super::fs_tests::{clean, vol};
 use super::fsck::{CheckOptions, Report};
-use super::pool_test_help::{new_pool, remove};
+use super::pool_test_help::{SIZE, new_pool, rebuild, remove};
 use super::store::{Discards, MODE_DATA};
 use super::tests::{HKEY, Rng, UUID};
 use crate::error::NxfsError;
@@ -538,4 +541,71 @@ fn a_member_that_is_removed_ends_the_check() {
     assert!(r.problems.is_empty(), "{:#?}", r.problems);
     let r = run_online(&mut v, 4, &CheckOptions::default());
     assert!(r.ok(), "{:#?}", r.problems);
+}
+
+/// A damaged node is reported for each tree, with the name of the tree.
+#[test]
+fn a_damaged_node_is_reported_for_each_tree() {
+    for tree in [EXTENT_TREE, GROUP_TREE, CSUM_TREE, FIRST_SUBVOL] {
+        let mut v = vol(8192, 1024);
+        populate(&mut v);
+        let (mut top, mut level) = (0, None);
+        let see = &mut |b: u64, n: &super::node::Node| {
+            if Some(n.level) > level {
+                (top, level) = (b, Some(n.level));
+            }
+            Ok(())
+        };
+        v.store.walk(tree, see).unwrap();
+
+        let mut cur = v.check_online_begin(&CheckOptions::default()).unwrap();
+        let mut b = [0u8; BLOCK];
+        v.store.dev.read_block(top, &mut b).unwrap();
+        b[BLOCK / 2] ^= 1;
+        v.store.dev.write_block(top, &b).unwrap();
+        // (A node in memory is not read again.)
+        v.store.test_node_cache().clear();
+        while !v.check_online_step(&mut cur, 4).unwrap() {}
+        let r = v.check_online_end(cur);
+        let names_it = |p: &alloc::string::String| {
+            p.contains(&format!("tree {tree}: ")) && p.contains(&format!(" node {top} "))
+        };
+        assert!(r.problems.iter().any(names_it), "{:#?}", r.problems);
+        assert!(
+            r.damaged_nodes
+                .iter()
+                .any(|n| (n.tree, n.block) == (tree, top))
+        );
+    }
+}
+
+/// A rebuilt member has only what is in use now, not what the check still reads. The
+/// check ends when the rebuild does.
+#[test]
+fn a_rebuild_that_is_done_ends_the_check() {
+    for profile in [PROFILE_MIRROR2, PROFILE_RAIDZ1] {
+        let mut v = new_pool(3, profile);
+        let root = v.root().unwrap();
+        for i in 0..20 {
+            let f = v
+                .create(root, format!("file_{i}").as_bytes(), 0o644)
+                .unwrap();
+            v.write_at(f, 0, &vec![i as u8; 3 * BLOCK]).unwrap();
+        }
+        v.sync().unwrap();
+        v.replace_member(1, MemoryDisk::new(SIZE), [7; 16]).unwrap();
+        let mut cur = v.check_online_begin(&CheckOptions::default()).unwrap();
+        for i in 0..20 {
+            v.unlink(root, format!("file_{i}").as_bytes()).unwrap();
+        }
+        v.sync().unwrap();
+        assert!(v.store.has_check_pin(), "profile {profile}");
+        assert!(rebuild(&mut v).done);
+        assert!(!v.store.has_check_pin(), "profile {profile}");
+        assert_eq!(v.check_online_step(&mut cur, 4), Err(NxfsError::Invalid));
+        let r = v.check_online_end(cur);
+        assert!(r.problems.is_empty(), "{:#?}", r.problems);
+        let r = run_online(&mut v, 4, &CheckOptions::default());
+        assert!(r.ok(), "profile {profile}: {:#?}", r.problems);
+    }
 }
