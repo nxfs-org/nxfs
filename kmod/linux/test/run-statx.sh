@@ -462,7 +462,12 @@ for p, fc in sorted(fuse.items()):
             fuse_mismatches += 1
             if fuse_mismatches <= 10:
                 notes.append(f"FUSE-VS-VM {p} ino: fuse={fc[1]} vm={vc[1]}")
+    # For a block device file the kernel replaces the block size with that of the
+    # device that has this number, if there is one: the host may have one, the VM not.
+    blockdev = (int(fc[2], 8) & 0o170000) == 0o060000
     for idx in compare_idx:
+        if idx == 8 and blockdev:
+            continue
         if fc[idx] != vc[idx]:
             fuse_mismatches += 1
             if fuse_mismatches <= 10:
