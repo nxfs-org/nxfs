@@ -131,6 +131,7 @@ impl CheckPin {
 
     /// Save the `G0` bitmap block `(group_start, idx)` if not already saved.
     /// Returns `false` if saving would exceed `MAX_PIN_BITMAP_BYTES`.
+    #[inline(never)]
     pub(super) fn save_bitmap(
         &mut self,
         group_start: u64,
@@ -212,6 +213,8 @@ impl<D: BlockDevice> Store<D> {
 
     /// Forcibly revoke the active online-check pin (e.g. space pressure or
     /// incompatible state change).
+    #[cold]
+    #[inline(never)]
     pub(crate) fn revoke_check_pin(&mut self, why: CheckAbort) {
         let Some(pin) = self.check_pin.take() else {
             return;
@@ -286,6 +289,7 @@ impl<D: BlockDevice> Store<D> {
     }
 
     /// Maintain exact `new_since` / `held` induction after a durable commit.
+    #[inline(never)]
     pub(super) fn record_commit_for_pin(&mut self, allocated: &RangeSet, pinned: &RangeSet) {
         let over_limit = 'pin: {
             let Some(pin) = self.check_pin.as_deref_mut() else {
@@ -329,6 +333,7 @@ impl<D: BlockDevice> Store<D> {
 
     /// Helper for `release_oldest_deferred`: queue `[a, e)` into `undiscarded`
     /// except sub-ranges currently protected by `check_pin.held`.
+    #[inline(never)]
     pub(super) fn release_deferred_range(&mut self, a: u64, e: u64) {
         let Some(pin) = self.check_pin.as_ref() else {
             self.undiscarded.insert(a, e - a);

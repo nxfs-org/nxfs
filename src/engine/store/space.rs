@@ -130,29 +130,7 @@ impl<D: BlockDevice> Store<D> {
                         at = b;
                         continue;
                     }
-                    let excl = self.zones.excl[mode].first_overlap(s, run_end);
-                    let local = partitioned
-                        .then(|| self.locality_exclusion(mode))
-                        .flatten()
-                        .and_then(|(a, b)| {
-                            (a < run_end && b > s).then_some((a.max(s), b.min(run_end)))
-                        });
-                    let held = self.deferred_all.first_overlap(s, run_end);
-                    let check_held = self
-                        .check_pin
-                        .as_ref()
-                        .and_then(|p| p.held.first_overlap(s, run_end));
-                    let t = self.txn()?;
-                    let blocked = t
-                        .allocated
-                        .first_overlap(s, run_end)
-                        .into_iter()
-                        .chain(t.pinned.first_overlap(s, run_end))
-                        .chain(held)
-                        .chain(check_held)
-                        .chain(local)
-                        .chain(excl)
-                        .min_by_key(|r| r.0.max(s));
+                    let blocked = self.first_blocked(mode, partitioned, s, run_end)?;
                     // [s, gap_end) is allocatable; the next candidate
                     // starts after the blocking range (always > s).
                     let (gap_end, skip_to) = match blocked {
@@ -177,6 +155,38 @@ impl<D: BlockDevice> Store<D> {
             }
         }
         Err(NxfsError::NoSpace)
+    }
+
+    /// The first range of [s, e), free in the bitmaps, that cannot be handed out now.
+    /// (In a function of its own: the stack of the search is that of each commit.)
+    #[inline(never)]
+    fn first_blocked(
+        &self,
+        mode: usize,
+        partitioned: bool,
+        s: u64,
+        e: u64,
+    ) -> Result<Option<(u64, u64)>> {
+        let t = self.txn.as_ref().ok_or(NxfsError::Invalid)?;
+        let mut first = None;
+        let mut add = |r: Option<(u64, u64)>| {
+            if let Some((a, b)) = r
+                && first.is_none_or(|(f, _): (u64, u64)| a.max(s) < f.max(s))
+            {
+                first = Some((a, b));
+            }
+        };
+        add(t.allocated.first_overlap(s, e));
+        add(t.pinned.first_overlap(s, e));
+        add(self.deferred_all.first_overlap(s, e));
+        if let Some(pin) = self.check_pin.as_ref() {
+            add(pin.held.first_overlap(s, e));
+        }
+        if partitioned && let Some((a, b)) = self.locality_exclusion(mode) {
+            add((a < e && b > s).then_some((a.max(s), b.min(e))));
+        }
+        add(self.zones.excl[mode].first_overlap(s, e));
+        Ok(first)
     }
 
     /// Remember that [from, to) has nothing left to allocate. Only what took

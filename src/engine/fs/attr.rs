@@ -68,17 +68,20 @@ impl<D: BlockDevice> Volume<D> {
             return Err(NxfsError::Invalid);
         }
         let cost = Cost::INODE + self.strip_cost(r.ino)?;
+        // (Not as the result of the transaction, which would copy it several times: all of
+        // that is on the stack during the commit.)
+        let mut item = None;
         self.in_place(class, cost, cost, |v| {
-            let mut i = v.checked(r)?;
+            let i = item.insert(v.checked(r)?);
             if v.store.class() == Class::Freeing && !v.may_strip(r.ino, &cost)? {
                 return Err(NxfsError::NoSpace);
             }
             i.ctime = v.now;
-            a.apply(&mut i);
-            v.strip_in(r.ino, &mut i)?;
+            a.apply(i);
+            v.strip_in(r.ino, i)?;
             i.ctime = a.ctime.unwrap_or(i.ctime);
-            v.put_inode(r.ino, &mut i)?;
-            Ok(i)
-        })
+            v.put_inode(r.ino, i)
+        })?;
+        item.ok_or(NxfsError::Invalid)
     }
 }
