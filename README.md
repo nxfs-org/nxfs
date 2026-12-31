@@ -49,6 +49,8 @@ NXFS is used through the `nxfs` command and a FUSE mount.
 - Reads run in parallel; modifications are serialised.
 - The Linux kernel module in `kmod/linux` is an experimental preview, intended for virtual
   machines only.
+  **Warning:** The kernel module in 1.0.0-alpha can crash the system under heavy load. Use
+  FUSE until the next version.
 
 ## Getting started
 
