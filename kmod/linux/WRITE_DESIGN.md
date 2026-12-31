@@ -456,3 +456,20 @@ Implemented in `nxfs_fallocate()`, `nxfs_llseek()`, and
   refused by the core.
 - **The list** is read in groups of 32 with the lock released in between, so
   that a volume with many snapshots does not block others.
+
+## 14. The stream of a snapshot
+
+`NXFS_IOC_SEND` returns a descriptor of its own (`nxfs_send_fops`). Each `read()` that
+needs more takes the lock of the volume for one step of the core
+(`nxfs_k_send_read()`), which makes about 128 KiB, or compares at most 4096 blocks and
+items that give no record (`Work` in `send/diff.rs`). The rest is copied from a buffer
+without the lock.
+
+- **Between two steps** the core keeps only keys, counters and the checksum of the
+  stream, no nodes and no block numbers. The volume can be changed, committed and
+  reclaimed as always.
+- **The snapshot and its parent** cannot be deleted meanwhile (`EBUSY`). The descriptor
+  holds the file that the call was made on, and thus the mount: `umount` returns
+  `EBUSY` until it is closed.
+- **An error** ends the stream, and every later read returns it as well. The log names
+  the file, of a long path the end. A stream without its last record is refused by `receive`.

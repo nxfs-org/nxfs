@@ -101,6 +101,7 @@ skipped by setting its variable to 0.
 | `run-rw-range.sh` | `RUN_RW_RANGE` | `fallocate` (default, `KEEP_SIZE`, `PUNCH_HOLE`, `ZERO_RANGE`), `SEEK_DATA`/`SEEK_HOLE`, and `FICLONE`/`FICLONERANGE`, including dirty pages, shared mappings, `RLIMIT_FSIZE`, privilege stripping, two-inode locking, full volumes, abort/read-only behavior, and FUSE parity. |
 | `run-rw-model.sh` | `RUN_RW_MODEL` | Reserved-space writes on full volumes beside concurrent `fsync`, `sync`, and another writer; stale-error isolation (`old-errors`); and randomized file operations against an in-memory model on roomy and nearly full volumes. |
 | `run-xfstests.sh` | not part of `run-tests.sh` | The generic group of xfstests, about two hours. Requires a built tree of xfstests (`XFSTESTS`). The known failures are listed in `TODO.md`. |
+| `run-nfs.sh` | not part of `run-tests.sh` | The NFS server of the kernel exports a volume to a client in the same VM: files, `fsx`, `fsstress`, locks, a new mount of the volume while the client writes, and the loss of the machine. Requires `XFSTESTS`, and nfs-utils and rpcbind on the host or unpacked in `NFS_ROOT`. |
 | `run-rw-soak.sh` | not part of `run-tests.sh` | Mixed load for `HOURS`, with power loss at random times and a check after each. |
 
 `fsx` requires `FSX_SRC=.../xfstests-dev/ltp/fsx.c`. To test with a lockdep
@@ -136,7 +137,10 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 - Snapshots of the mounted subvolume, and the list and the deletion of subvolumes, with
   `nxfs snapshot`, `subvols` and `delete-subvol --mount DIR` as root. A snapshot contains
   every write that had completed before, including those through a mapping. Writers wait
-  while it is created. The calls (`ioctl`) are described in
+  while it is created.
+- `nxfs send --mount DIR` as root: a full or incremental backup of a read-only snapshot
+  while the volume is in use. The volume stays mounted, and the snapshot cannot be
+  deleted, until the command ends. The calls (`ioctl`) are described in
   [`shim/nxfs_ioctl.h`](shim/nxfs_ioctl.h) and require `CAP_SYS_ADMIN`.
 - `FIEMAP` (`filefrag`): the place of a file on the device, with the marks for
   compressed, shared, preallocated and inline data. "Shared" includes data that a
@@ -151,8 +155,9 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 - `O_TMPFILE`: a file without a name, to which `linkat` can give one. After a
   crash, a file that has no name is removed.
 - File handles (`name_to_handle_at`, `open_by_handle_at`), which stay valid after a new
-  mount and belong to one subvolume. The kernel can export the volume over NFS with
-  them, which has not been tested.
+  mount and belong to one subvolume. The NFS server of the kernel uses them to export the
+  volume. This has been tested with NFS 3 and 4.2 and one client on the same machine
+  (`run-nfs.sh`), not over a network.
 - overlayfs, with its upper and work directories on NXFS.
 - Extended attributes `user.*`, `trusted.*` and `security.*`, and POSIX ACLs,
   readable and writable. New files inherit the default ACL of their directory,
@@ -182,7 +187,7 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 | Pools (several devices) | mount: `EOPNOTSUPP` |
 | Encrypted subvolumes | mount: `ENOKEY` |
 | `rw` for a read-only snapshot | mount: `EROFS` (`mount` then mounts it read-only) |
-| `send`, `receive` and `fsck --online` on a mounted volume | `nxfs` reports an error; they work on the unmounted volume |
+| `receive` and `fsck --online` on a mounted volume | `nxfs` reports an error; `receive` and `fsck` work on the unmounted volume |
 | `rw` on a volume whose newest commit is unusable, or that is read-only | mount: `EROFS` |
 | `fallocate` (`COLLAPSE_RANGE`, `INSERT_RANGE`, `UNSHARE_RANGE`, `NO_HIDE_STALE`, `PUNCH_HOLE` without `KEEP_SIZE`, `PUNCH_HOLE` with `ZERO_RANGE`) | `EOPNOTSUPP` |
 | `FIDEDUPERANGE` | `EOPNOTSUPP` |

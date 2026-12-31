@@ -2542,6 +2542,137 @@ fn send_stepwise<D: BlockDevice>(
     (out, steps)
 }
 
+/// Two snapshots with a lot between them that is the same in the end, or gives few records:
+/// no step does much, and the stream is that of `send`.
+#[test]
+fn a_step_ends_also_if_there_is_nothing_to_send() {
+    let features = WITH_LZ4 | WITH_INLINE;
+    let disk = MemoryDisk::new(16_384);
+    let mut v =
+        Volume::format_features(disk, SRC_UUID, SRC_HKEY, (1000, 0), 1024, features).unwrap();
+    // (Chains of items for the attributes.)
+    v.set_hash_mask_for_tests(3);
+    let root = v.root().unwrap();
+    let plain = v.create(root, b"plain", 0o644).unwrap();
+    let packed = v.create(root, b"packed", 0o644).unwrap();
+    v.set_compression(packed, true).unwrap();
+    let reserved = v.create(root, b"reserved", 0o644).unwrap();
+    let marked = v.create(root, b"marked", 0o644).unwrap();
+    let data: Vec<u8> = (0..300 * BLOCK).map(|i| (i / 97 % 251) as u8).collect();
+    let xattr = |i: usize| format!("user.{}{i}", "n".repeat(i % 90)).into_bytes();
+    v.write_at(plain, 0, &data).unwrap();
+    v.write_at(packed, 0, &data).unwrap();
+    v.write_at(reserved, 0, b"x").unwrap();
+    for i in 0..200 {
+        let value = vec![i as u8; if i % 20 == 0 { 9000 } else { i }];
+        v.set_xattr(marked, &xattr(i), &value, 0).unwrap();
+    }
+    for i in 0..200u32 {
+        v.create(root, format!("f{i}").as_bytes(), 0o644).unwrap();
+    }
+    let one = v.snapshot(b"one", true).unwrap();
+
+    // The same data again, in other places.
+    v.write_at(plain, 0, &data).unwrap();
+    v.write_at(packed, 0, &data).unwrap();
+    // Extents without data, each of its own.
+    for i in 0..1500u64 {
+        let at = (2 * i + 1) * BLOCK as u64;
+        v.fallocate(reserved, 0, at, BLOCK as u64).unwrap();
+    }
+    v.write_at(reserved, 3000 * BLOCK as u64, b"y").unwrap();
+    for i in (0..200).rev() {
+        let value = vec![i as u8; if i % 20 == 0 { 9000 } else { i }];
+        match i % 10 {
+            3 => v.remove_xattr(marked, &xattr(i)).unwrap(),
+            4 => v.set_xattr(marked, &xattr(i), b"other", 0).unwrap(),
+            _ => {
+                v.remove_xattr(marked, &xattr(i)).unwrap();
+                v.set_xattr(marked, &xattr(i), &value, 0).unwrap();
+            }
+        }
+    }
+    v.set_xattr(marked, b"user.new", &[7; 5000], 0).unwrap();
+    for i in 0..200u32 {
+        let f = v.lookup(root, format!("f{i}").as_bytes()).unwrap();
+        v.link(f, root, b"again").unwrap();
+        v.unlink(root, b"again").unwrap();
+    }
+    let two = v.snapshot(b"two", true).unwrap();
+
+    let mut dst = Volume::format_features(
+        MemoryDisk::new(16_384),
+        DST_UUID,
+        DST_HKEY,
+        (1000, 0),
+        1024,
+        features,
+    )
+    .unwrap();
+    for (snap, parent, name) in [(one, None, b"one"), (two, Some(one), b"two")] {
+        for lz4 in [false, true] {
+            let whole = send_to_vec(&mut v, snap, parent, lz4);
+            let (steps, n) = send_stepwise(&mut v, snap, parent, lz4, 1 << 30);
+            assert!(steps == whole, "{name:?} {lz4}");
+            // Each block that was written again is compared, some in one step.
+            if parent.is_some() {
+                assert!(n > 200, "{n} steps");
+                assert!(whole.len() < 100_000, "{} bytes", whole.len());
+            }
+        }
+        let stream = send_to_vec(&mut v, snap, parent, false);
+        let got = receive_from_slice(&mut dst, &stream, Some(name)).unwrap();
+        assert_subvols_equal(&mut v, snap, &mut dst, got, "received");
+    }
+}
+
+/// One kind of work at a time, none of which gives a record until the end.
+#[test]
+fn each_kind_of_work_without_a_record_is_done_in_steps() {
+    let data: Vec<u8> = (0..300 * BLOCK).map(|i| (i / 97 % 251) as u8).collect();
+    for (kind, least) in [("data", 150), ("attributes", 150), ("reserved", 300)] {
+        let mut v = Volume::format_with(MemoryDisk::new(8192), SRC_UUID, SRC_HKEY, (1000, 0), 1024)
+            .unwrap();
+        let root = v.root().unwrap();
+        let f = v.create(root, b"f", 0o644).unwrap();
+        let mut write = |v: &mut Volume<MemoryDisk>, again: bool| match kind {
+            "data" => {
+                v.write_at(f, 0, &data).unwrap();
+            }
+            "attributes" => {
+                for i in 0..150 {
+                    let name = format!("user.{i}").into_bytes();
+                    if again {
+                        v.remove_xattr(f, &name).unwrap();
+                    }
+                    v.set_xattr(f, &name, b"value", 0).unwrap();
+                }
+            }
+            _ if again => {
+                for i in 0..900 {
+                    v.fallocate(f, 0, 2 * i * BLOCK as u64, BLOCK as u64)
+                        .unwrap();
+                }
+                v.truncate(f, 0).unwrap();
+                for i in 0..900 {
+                    v.fallocate(f, FALLOC_KEEP_SIZE, 2 * i * BLOCK as u64, BLOCK as u64)
+                        .unwrap();
+                }
+            }
+            _ => {}
+        };
+        write(&mut v, false);
+        let one = v.snapshot(b"one", true).unwrap();
+        write(&mut v, true);
+        let two = v.snapshot(b"two", true).unwrap();
+        let whole = send_to_vec(&mut v, two, Some(one), false);
+        let (steps, n) = send_stepwise(&mut v, two, Some(one), false, 1 << 30);
+        assert_eq!(steps, whole);
+        assert!(whole.len() < 1000, "{kind}: {} bytes", whole.len());
+        assert!(n >= least, "{kind}: {n} steps");
+    }
+}
+
 #[test]
 fn send_stepwise_byte_identical_across_budgets_on_lineage_and_model_chain() {
     // 1. Lineage mismatch scenario (full, type-swap incremental, same-type
@@ -3265,5 +3396,15 @@ fn a_repaired_snapshot_is_no_base() {
             let r3 = receive_from_slice(&mut dst, &inc, None).unwrap();
             assert_subvols_equal(&mut src, s3, &mut dst, r3, &ctx);
         }
+    }
+}
+
+#[test]
+fn numbers_in_names_are_decimal() {
+    for n in [0, 7, 10, 256, 1 << 40, u64::MAX] {
+        assert_eq!(
+            super::send::with_number("subvolume-", n),
+            format!("subvolume-{n}")
+        );
     }
 }

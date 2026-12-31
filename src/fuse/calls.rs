@@ -274,13 +274,17 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
                 // The kernel sends both times that it kept, and with a new mtime also a
                 // descriptor, because the file was written. Without one it can be
                 // utimensat(2). With the ctime alone it is a chown(2) that changes nothing.
-                let kept = late_times
-                    && req_ctime.is_some()
-                    && match req_mtime {
-                        Some(_) if fh.is_some() => true,
-                        Some(m) => v.getattr_shared(r).map_err(e)?.mtime == stamp(m),
-                        None => false,
-                    };
+                let (kept, nothing) = match req_mtime {
+                    Some(_) if !late_times || req_ctime.is_none() => (false, false),
+                    Some(_) if fh.is_some() => (true, false),
+                    Some(m) => {
+                        let i = v.getattr_shared(r).map_err(e)?;
+                        let same = i.mtime == stamp(m);
+                        // (Then the ctime of an immutable file does not change either.)
+                        (same, same && i.flags & INODE_IMMUTABLE != 0)
+                    }
+                    None => (false, false),
+                };
                 let checked = if !kept {
                     let times = (req_atime, asked_mtime(req_mtime, req_ctime));
                     let ids = (uid, gid);
@@ -344,7 +348,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
                 };
                 let change = |v: &mut Volume<D>| match size {
                     Some(sz) => v.truncate_setattr(r, sz, &a),
-                    None if a.is_empty() => v.getattr(r),
+                    None if nothing || a.is_empty() => v.getattr(r),
                     None => v.setattr_with(r, &a),
                 };
                 if let (Some(sz), Some(_)) = (size, &acl) {

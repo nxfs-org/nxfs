@@ -85,8 +85,8 @@ subvolume and includes every write that had completed beforehand. The space of d
 take some time after a large deletion; other programs are not blocked. `delete-subvol --mount` refuses to delete the
 currently mounted subvolume (`EBUSY`) or the default subvolume (`EINVAL`).
 
-If the kernel module has mounted the volume, `snapshot`, `subvols` and `delete-subvol` work in the same way, but require
-root. `send --mount` and `fsck --online` are not available there. Writers wait while a snapshot is created.
+If the kernel module has mounted the volume, `snapshot`, `subvols`, `delete-subvol` and `send` work in the same way, but
+require root. `fsck --online` is not available there. Writers wait while a snapshot is created.
 
 `fsck --online <DIR>` runs a read-only metadata check of the last committed generation on a mounted volume (namespace
 and file data are not checked). It yields to writers and stops cleanly if the volume is unmounted or runs out of space.
@@ -148,4 +148,5 @@ was read`. In these cases run `nxfs scrub` on a pool, or `nxfs fsck`, which list
   is full. "No space" is not treated as a member failure, even with `-o degraded`. Data already confirmed by `fsync`
   is safe. Preallocate the images at their full size (`fallocate`), or use whole drives.
 - **Modifications are serialised.** Reads from several programs run in parallel; writes wait for each other.
-- **NFS export** of a mounted NXFS volume has not been tested.
+- **NFS export:** a volume that the kernel module has mounted has been exported over NFS 3 and 4.2 to a client on the
+  same machine, in a virtual machine only. The export of a FUSE mount has not been tested.

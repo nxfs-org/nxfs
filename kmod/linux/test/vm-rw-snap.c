@@ -297,7 +297,8 @@ static void calls(void)
 	struct nxfs_ioc_delete d = { .id = 256, .reserved = 1 };
 	struct nxfs_ioc_subvol v[3];
 	struct nxfs_ioc_list l = { .subvols = (uintptr_t)v, .count = 3 };
-	int dir = open(".", O_RDONLY);
+	struct nxfs_ioc_send send = {};
+	int dir = open(".", O_RDONLY), stream;
 	char longest[258];
 	uint64_t id, other;
 
@@ -332,8 +333,23 @@ static void calls(void)
 	l.count = 1;
 	l.subvols = 8;
 	FAILS(EFAULT, ioctl(dir, NXFS_IOC_LIST, &l));
+	send.id = id;
+	stream = ioctl(dir, NXFS_IOC_SEND, &send);
+	if (stream < 0 || read(stream, longest, 100) != 100)
+		die("a stream");
+	/* It has no position. */
+	FAILS(ESPIPE, lseek(stream, 0, SEEK_SET));
+	FAILS(ESPIPE, pread(stream, longest, 100, 0));
+	FAILS(EBADF, write(stream, longest, 100));
+	FAILS(EBUSY, delete(dir, id));
+	if (close(stream))
+		die("close");
+	send.reserved = 1;
+	FAILS(EINVAL, ioctl(dir, NXFS_IOC_SEND, &send));
+	send.reserved = 0;
 	if (seteuid(1000))
 		die("seteuid");
+	FAILS(EPERM, ioctl(dir, NXFS_IOC_SEND, &send));
 	FAILS(EPERM, snapshot(dir, "user", 0, &other));
 	FAILS(EPERM, delete(dir, id));
 	FAILS(EPERM, ioctl(dir, NXFS_IOC_LIST, &l));

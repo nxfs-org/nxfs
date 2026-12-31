@@ -9,6 +9,9 @@ const NOT_ALL: &str = "names, files and data were not checked, because the trees
 /// A path with more folders is not shown.
 const MAX_SHOWN_DEPTH: usize = 1 << 16;
 
+/// Of a longer path, only the end is shown, where little memory may be used.
+const MAX_SHOWN_PATH: usize = 4096;
+
 impl<D: BlockDevice> Volume<D> {
     /// Full check: structure + space (`fsck::check`) and namespace.
     pub fn check(&mut self) -> Report {
@@ -308,7 +311,7 @@ impl<D: BlockDevice> Volume<D> {
                     if !reported.insert((fault.block, ino)) {
                         continue;
                     }
-                    let path = self.resolve_object_path(tree, parent, name);
+                    let path = self.resolve_object_path(tree, parent, name, usize::MAX);
                     report.bad(format!(
                         "tree {}: {} node {} affects inode {ino}{}",
                         fault.tree,
@@ -364,6 +367,19 @@ impl<D: BlockDevice> Volume<D> {
     /// A path of inode `ino` of subvolume tree `tree`, for a message. `None`:
     /// none is known, or it is not for others to see.
     pub(in crate::engine) fn path_of_inode(&mut self, tree: u64, ino: u64) -> Option<Vec<u8>> {
+        self.path_of_inode_within(tree, ino, usize::MAX)
+    }
+
+    /// The same, or "..." and the end of the path, if it is a long one.
+    pub(in crate::engine) fn end_of_path_of_inode(
+        &mut self,
+        tree: u64,
+        ino: u64,
+    ) -> Option<Vec<u8>> {
+        self.path_of_inode_within(tree, ino, MAX_SHOWN_PATH)
+    }
+
+    fn path_of_inode_within(&mut self, tree: u64, ino: u64, limit: usize) -> Option<Vec<u8>> {
         if !self.names_are_public(tree) {
             return None;
         }
@@ -386,16 +402,23 @@ impl<D: BlockDevice> Volume<D> {
             }
             _ => return None,
         };
-        self.resolve_object_path(tree, parent, name)
+        self.resolve_object_path(tree, parent, name, limit)
     }
 
     /// Path of `name` in directory `parent` of subvolume tree `tree`, by
     /// point lookups up the `INODE_REF` chain (bounded memory). `None` as in
-    /// `path_of_inode`.
-    fn resolve_object_path(&mut self, tree: u64, parent: u64, name: Vec<u8>) -> Option<Vec<u8>> {
+    /// `path_of_inode`. Of a path with more than `limit` bytes, the end, after "...".
+    fn resolve_object_path(
+        &mut self,
+        tree: u64,
+        parent: u64,
+        name: Vec<u8>,
+        limit: usize,
+    ) -> Option<Vec<u8>> {
         if !self.names_are_public(tree) {
             return None;
         }
+        let mut len = name.len() + 1;
         let mut components: Vec<Vec<u8>> = alloc::vec![name];
         let mut current = parent;
         let mut seen = BTreeSet::new();
@@ -403,13 +426,13 @@ impl<D: BlockDevice> Volume<D> {
             if !seen.insert(current) {
                 return None;
             }
-            if current == ROOT_INO {
-                components.reverse();
-                let mut path = b"/".to_vec();
-                for (i, component) in components.iter().enumerate() {
-                    if i != 0 {
-                        path.push(b'/');
-                    }
+            if current == ROOT_INO || len > limit {
+                let mut path = Vec::with_capacity(len + 3);
+                if current != ROOT_INO {
+                    path.extend_from_slice(b"...");
+                }
+                for component in components.iter().rev() {
+                    path.push(b'/');
                     path.extend_from_slice(component);
                 }
                 return Some(path);
@@ -421,6 +444,7 @@ impl<D: BlockDevice> Volume<D> {
             if index < FIRST_INDEX {
                 return None;
             }
+            len += name.len() + 1;
             components.push(name);
             current = key.offset;
         }

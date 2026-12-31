@@ -7,7 +7,7 @@
 use std::fs::File;
 use std::io;
 use std::mem::size_of;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 
 use super::*;
 
@@ -60,6 +60,16 @@ struct List {
     mounted_id: u64,
 }
 
+#[repr(C)]
+struct Send {
+    id: u64,
+    parent: u64,
+    flags: u32,
+    reserved: u32,
+}
+
+const SEND_LZ4: u32 = 1 << 0;
+
 const WRITE: u32 = 1;
 const READ_WRITE: u32 = 3;
 
@@ -71,6 +81,7 @@ const fn code<T>(dir: u32, nr: u32) -> u32 {
 const IOC_SNAPSHOT: u32 = code::<Snapshot>(READ_WRITE, 1);
 const IOC_DELETE: u32 = code::<Delete>(WRITE, 2);
 const IOC_LIST: u32 = code::<List>(READ_WRITE, 3);
+const IOC_SEND: u32 = code::<Send>(WRITE, 4);
 
 const _: () = assert!(size_of::<Subvol>() == 296 && size_of::<Snapshot>() == 272);
 
@@ -96,12 +107,12 @@ pub(super) fn refuse(dir: &str, what: &str) -> Result<(), String> {
 }
 
 /// `T` must be the structure that `code` was made from.
-fn call<T>(file: &File, code: u32, arg: &mut T) -> io::Result<()> {
+fn call<T>(file: &File, code: u32, arg: &mut T) -> io::Result<i32> {
     // SAFETY: the module reads and writes one `T` there, and what it points to
     // (`list`) is as large as it says.
     match unsafe { libc::ioctl(file.as_raw_fd(), code as _, arg as *mut T) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
+        -1 => Err(io::Error::last_os_error()),
+        n => Ok(n),
     }
 }
 
@@ -164,5 +175,18 @@ pub(super) fn snapshot(file: &File, name: &str, read_only: bool) -> io::Result<u
 }
 
 pub(super) fn delete(file: &File, id: u64) -> io::Result<()> {
-    call(file, IOC_DELETE, &mut Delete { id, reserved: 0 })
+    call(file, IOC_DELETE, &mut Delete { id, reserved: 0 }).map(|_| ())
+}
+
+/// The stream of a read-only snapshot, or of what has changed since `parent`.
+pub(super) fn send(file: &File, id: u64, parent: Option<u64>, lz4: bool) -> io::Result<File> {
+    let mut req = Send {
+        id,
+        parent: parent.unwrap_or(0),
+        flags: if lz4 { SEND_LZ4 } else { 0 },
+        reserved: 0,
+    };
+    let fd = call(file, IOC_SEND, &mut req)?;
+    // SAFETY: the call returned it, and nobody else has it.
+    Ok(unsafe { File::from_raw_fd(fd) })
 }

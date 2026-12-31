@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Vishal Bagade
 
 #include <linux/align.h>
+#include <linux/anon_inodes.h>
 #include <linux/atomic.h>
 #include <linux/bio.h>
 #include <linux/blkdev.h>
@@ -16,6 +17,7 @@
 #include <linux/exportfs.h>
 #include <linux/falloc.h>
 #include <linux/fiemap.h>
+#include <linux/file.h>
 #include <linux/fileattr.h>
 #include <linux/kprobes.h>
 #include <linux/fs.h>
@@ -5860,6 +5862,185 @@ static int nxfs_ioc_delete(struct file *file,
 	return ret;
 }
 
+/*
+ * --- The stream of a snapshot ---
+ *
+ * A descriptor of its own, whose file holds that of the call, and with it the
+ * mount. Between two reads the core keeps no more than names and numbers, so
+ * the volume can be used as always; only the snapshots cannot be deleted.
+ */
+#define NXFS_SEND_BUF	SZ_64K
+
+struct nxfs_send {
+	struct file *on;	/* a file of the volume */
+	struct nxfs_k_send *core;
+	struct mutex lock;	/* one read at a time */
+	u64 id;
+	int error;		/* there is no more after it */
+	unsigned char *buf;
+	size_t got, given;	/* what is in @buf, and given to the reader */
+};
+
+struct nxfs_send_args {
+	struct nxfs_send *send;
+	struct nxfs_ioc_send req;
+	size_t len;
+};
+
+static struct nxfs_sb_info *nxfs_send_sbi(struct nxfs_send *send)
+{
+	return nxfs_sbi(file_inode(send->on)->i_sb);
+}
+
+static int nxfs_do_send_begin(struct nxfs_sb_info *sbi, void *opaque)
+{
+	struct nxfs_send_args *a = opaque;
+
+	return nxfs_k_send_begin(sbi->core, a->req.id, a->req.parent,
+				 a->req.flags & NXFS_IOC_SEND_LZ4,
+				 &a->send->core);
+}
+
+static int nxfs_do_send_read(struct nxfs_sb_info *sbi, void *opaque)
+{
+	struct nxfs_send_args *a = opaque;
+
+	return nxfs_k_send_read(sbi->core, a->send->core, a->send->buf,
+				&a->len);
+}
+
+static int nxfs_do_send_end(struct nxfs_sb_info *sbi, void *opaque)
+{
+	struct nxfs_send_args *a = opaque;
+
+	nxfs_k_send_end(sbi->core, a->send->core);
+	return 0;
+}
+
+static ssize_t nxfs_send_read(struct file *file, char __user *to, size_t count,
+			      loff_t *pos)
+{
+	struct nxfs_send *send = file->private_data;
+	struct nxfs_sb_info *sbi = nxfs_send_sbi(send);
+	struct nxfs_send_args args = { .send = send };
+	ssize_t ret;
+
+	(void)pos;
+	if (!count)
+		return 0;
+	if (mutex_lock_interruptible(&send->lock))
+		return -ERESTARTSYS;
+	ret = send->error;
+	while (!ret && send->given == send->got) {
+		if (signal_pending(current)) {
+			ret = -ERESTARTSYS;
+			goto out;
+		}
+		args.len = NXFS_SEND_BUF;
+		ret = nxfs_run_changing(sbi, nxfs_do_send_read, &args);
+		if (ret == -EAGAIN) {
+			ret = 0;
+			cond_resched();
+			continue;
+		}
+		if (ret) {
+			send->error = ret;
+			pr_err("nxfs (%s): sending subvolume %llu failed (error %zd)%s%*pE\n",
+			       file_inode(send->on)->i_sb->s_id, send->id, ret,
+			       args.len ? ": " : "", (int)args.len, send->buf);
+			break;
+		}
+		if (!args.len)		/* the end, also for the next read */
+			goto out;
+		send->got = args.len;
+		send->given = 0;
+	}
+	if (!ret) {
+		count = min(count, send->got - send->given);
+		if (copy_to_user(to, send->buf + send->given, count)) {
+			ret = -EFAULT;
+			goto out;
+		}
+		send->given += count;
+		ret = count;
+	}
+out:
+	mutex_unlock(&send->lock);
+	return ret;
+}
+
+static void nxfs_send_free(struct nxfs_send *send)
+{
+	fput(send->on);
+	kvfree(send->buf);
+	kfree(send);
+}
+
+static int nxfs_send_release(struct inode *inode, struct file *file)
+{
+	struct nxfs_send *send = file->private_data;
+	struct nxfs_send_args args = { .send = send };
+
+	(void)inode;
+	nxfs_run_changing(nxfs_send_sbi(send), nxfs_do_send_end, &args);
+	nxfs_send_free(send);
+	return 0;
+}
+
+static const struct file_operations nxfs_send_fops = {
+	.owner = THIS_MODULE,
+	.read = nxfs_send_read,
+	.release = nxfs_send_release,
+};
+
+static int nxfs_ioc_send(struct file *file, struct nxfs_ioc_send __user *arg)
+{
+	struct nxfs_sb_info *sbi = nxfs_sbi(file_inode(file)->i_sb);
+	struct nxfs_send_args args;
+	struct nxfs_send *send;
+	struct file *stream;
+	int ret, fd;
+
+	if (copy_from_user(&args.req, arg, sizeof(args.req)))
+		return -EFAULT;
+	if ((args.req.flags & ~NXFS_IOC_SEND_LZ4) || args.req.reserved)
+		return -EINVAL;
+	send = kzalloc(sizeof(*send), GFP_KERNEL);
+	if (!send)
+		return -ENOMEM;
+	mutex_init(&send->lock);
+	send->id = args.req.id;
+	send->on = get_file(file);
+	send->buf = kvmalloc(NXFS_SEND_BUF, GFP_KERNEL);
+	ret = -ENOMEM;
+	if (!send->buf)
+		goto free;
+	args.send = send;
+	ret = nxfs_run_changing(sbi, nxfs_do_send_begin, &args);
+	if (ret)
+		goto free;
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	ret = fd;
+	if (fd < 0)
+		goto end;
+	stream = anon_inode_getfile("[nxfs-send]", &nxfs_send_fops, send,
+				    O_RDONLY);
+	ret = PTR_ERR_OR_ZERO(stream);
+	if (ret) {
+		put_unused_fd(fd);
+		goto end;
+	}
+	/* It has no position: no lseek(), no pread(). */
+	stream_open(file_inode(stream), stream);
+	fd_install(fd, stream);
+	return fd;
+end:
+	nxfs_run_changing(sbi, nxfs_do_send_end, &args);
+free:
+	nxfs_send_free(send);
+	return ret;
+}
+
 /* So many at a time: the core has the lock of the volume for them. */
 #define NXFS_LIST_MAX	32U
 
@@ -5940,6 +6121,10 @@ static long nxfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
 		return nxfs_ioc_list(sb, (void __user *)arg);
+	case NXFS_IOC_SEND:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		return nxfs_ioc_send(file, (void __user *)arg);
 	default:
 		return -ENOTTY;
 	}

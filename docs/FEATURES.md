@@ -108,5 +108,5 @@ NXFS is alpha software. It has been tested extensively ([`TESTING.md`](TESTING.m
 production use. **Keep a second copy of all data.**
 
 Not yet tested: physical power loss of drives connected directly by PCIe or SATA (a USB flash drive and an NVMe drive
-in a USB enclosure have been tested: [`TESTING.md`](TESTING.md) 6), NFS export, long-term use, and the items listed in
-[`PLATFORMS.md`](PLATFORMS.md).
+in a USB enclosure have been tested: [`TESTING.md`](TESTING.md) 6), NFS export over a network, long-term use, and the
+items listed in [`PLATFORMS.md`](PLATFORMS.md).

@@ -223,6 +223,29 @@ impl<D: BlockDevice> Volume<D> {
         Ok(siphash24_two(&self.store.dir_hash_key_for_selected()?, b"x:", name) & self.hash_mask)
     }
 
+    /// The value of attribute `name` of inode `ino` in subvolume tree `tree`, which has the
+    /// hash key of the selected one: a snapshot or its parent.
+    pub(crate) fn xattr_value_in(
+        &self,
+        tree: u64,
+        ino: u64,
+        name: &[u8],
+    ) -> Result<Option<XValue>> {
+        let h = self.xattr_hash(name)?;
+        for j in 0..MAX_HASH_CHAIN {
+            let k = Key::new(ino, T_XATTR, h.checked_add(j).ok_or(NxfsError::Corrupted)?);
+            let item = self.store.get_with_shared(tree, &k, |v| {
+                v.map(|b| scan_xattr_value(b, name)).transpose()
+            })?;
+            match item {
+                Some((_, Some(value))) => return Ok(Some(value)),
+                Some((cont, None)) if cont.goes_on() => {}
+                _ => return Ok(None),
+            }
+        }
+        Err(NxfsError::Corrupted)
+    }
+
     pub(crate) fn locate_xattr_item(&self, ino: u64, name: &[u8]) -> Result<Option<XattrHit>> {
         self.locate_xattr_item_with_gap(ino, name, &mut None)
     }

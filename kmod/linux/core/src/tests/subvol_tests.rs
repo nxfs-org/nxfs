@@ -465,3 +465,178 @@ fn snapshot_calls_without_memory_say_so() {
         }
     }
 }
+
+fn read_stream(fs: *mut NxfsK, send: *mut NxfsKSend, room: usize) -> Result<Vec<u8>, i32> {
+    let mut buf = alloc::vec![0; room];
+    let mut len = room;
+    loop {
+        match unsafe { nxfs_k_send_read(fs, send, buf.as_mut_ptr(), &mut len) } {
+            0 => break,
+            rc if rc == -EAGAIN => {}
+            rc => return Err(rc),
+        }
+    }
+    buf.truncate(len);
+    Ok(buf)
+}
+
+fn begin(fs: *mut NxfsK, id: u64, parent: u64) -> Result<*mut NxfsKSend, i32> {
+    let mut send = ptr::null_mut();
+    match unsafe { nxfs_k_send_begin(fs, id, parent, false, &mut send) } {
+        0 => Ok(send),
+        rc => {
+            assert!(send.is_null());
+            Err(rc)
+        }
+    }
+}
+
+/// The stream is the one that the engine makes of the volume when nobody uses it, whatever
+/// the size of the reads and although the volume changes between them. The snapshots stay
+/// until it ends.
+#[test]
+fn a_snapshot_is_sent_while_the_volume_changes() {
+    reset_write_hook();
+    let (mut img, ids) = volume_with_snapshots();
+    let page = nxfs::BLOCK_SIZE;
+    let (first, second) = {
+        let mut disk = img.disk.lock().unwrap();
+        let mut v = Volume::mount(disk.clone(), false, (3000, 0)).unwrap();
+        let root = v.root().unwrap();
+        let mut ids = Vec::new();
+        for n in 0..2u8 {
+            for i in 0..40 {
+                let name = alloc::format!("data{n}-{i}");
+                let r = v.create(root, name.as_bytes(), 0o644).unwrap();
+                let data = alloc::vec![n * 100 + i; (i as usize + 1) * 1999];
+                v.write_at(r, 3 * page as u64, &data).unwrap();
+            }
+            let name = alloc::format!("send{n}");
+            ids.push(v.snapshot(name.as_bytes(), true).unwrap());
+        }
+        *disk = v.unmount().unwrap();
+        (ids[0], ids[1])
+    };
+    let expect = |img: &TestImage, parent| {
+        let disk = img.disk.lock().unwrap().clone();
+        let mut v = Volume::mount(disk, true, (3001, 0)).unwrap();
+        let mut out = Vec::new();
+        v.send(second, parent, &SendOptions::new(), &mut out)
+            .unwrap();
+        out
+    };
+    let (full, part) = (expect(&img, None), expect(&img, Some(first)));
+    assert!(part.len() < full.len());
+
+    let fs = try_mount(&mut img, NXFS_K_MNT_DEFER_RECLAIM, ptr::null()).unwrap();
+    let delete = |id| unsafe { nxfs_k_delete_subvol(fs, id, 3500, 0) };
+    // (s0 is writable.)
+    for (id, parent, errno) in [
+        (ids[0], 0, EINVAL),
+        (second, ids[0], EINVAL),
+        (9999, 0, ENOENT),
+        (second, 9999, ENOENT),
+    ] {
+        assert_eq!(begin(fs, id, parent), Err(-errno), "{id} {parent}");
+    }
+    let mut n = 0;
+    for (parent, want, room) in [(0, &full, 5000), (first, &part, 65_536), (0, &full, 7)] {
+        let send = begin(fs, second, parent).unwrap();
+        let mut got = Vec::new();
+        loop {
+            let some = read_stream(fs, send, room).unwrap();
+            if some.is_empty() {
+                break;
+            }
+            got.extend(some);
+            if n < 200 {
+                n += 1;
+                make(
+                    fs,
+                    alloc::format!("while{n}").as_bytes(),
+                    4000 + i64::from(n),
+                );
+                assert_eq!(unsafe { nxfs_k_commit_batch(fs, 4300, 0) }, 0);
+            }
+            assert_eq!(delete(second), -EBUSY);
+            if parent != 0 {
+                assert_eq!(delete(parent), -EBUSY);
+            }
+        }
+        assert!(got == *want, "{} bytes, not {}", got.len(), want.len());
+        // The end stays the end.
+        assert_eq!(read_stream(fs, send, room), Ok(Vec::new()));
+        unsafe { nxfs_k_send_end(fs, send) };
+    }
+    // One that is not read to its end.
+    let send = begin(fs, second, first).unwrap();
+    assert_eq!(read_stream(fs, send, 100).unwrap(), part[..100]);
+    unsafe { nxfs_k_send_end(fs, send) };
+    assert_eq!((delete(first), delete(second)), (0, 0));
+    assert_eq!(begin(fs, second, 0), Err(-ENOENT));
+    assert_eq!(unsafe { nxfs_k_umount_clean(fs, 5000, 0) }, 0);
+    let mut v = Volume::mount(img.disk.lock().unwrap().clone(), false, (5001, 0)).unwrap();
+    let rep = v.check();
+    assert!(rep.ok(), "{:?}", rep.problems);
+}
+
+/// A block that cannot be read ends the stream with the path of its file.
+#[test]
+fn a_stream_with_a_damaged_file_ends_with_an_error() {
+    reset_write_hook();
+    let mut v = Volume::mount(formatted_disk(16_384), false, (2000, 0)).unwrap();
+    let root = v.root().unwrap();
+    let above = v.mkdir(root, &[b'x'; 250], 0o755).unwrap();
+    let dir = v.mkdir(above, b"dir", 0o755).unwrap();
+    let page = nxfs::BLOCK_SIZE;
+    for name in [b"a", b"b", b"c"] {
+        let r = v.create(dir, name, 0o644).unwrap();
+        v.write_at(r, 0, &alloc::vec![name[0]; 4 * page]).unwrap();
+    }
+    let id = v.snapshot(b"s", true).unwrap();
+    let mut disk = v.unmount().unwrap();
+    // The third block of "b" gets wrong bytes.
+    let mut hits = 0;
+    for block in 0..disk.total_blocks() {
+        let mut buf = [0; nxfs::BLOCK_SIZE];
+        disk.read_block(block, &mut buf).unwrap();
+        if buf.iter().all(|&x| x == b'b') {
+            hits += 1;
+            if hits == 3 {
+                buf[77] ^= 1;
+                disk.write_block(block, &buf).unwrap();
+            }
+        }
+    }
+    assert_eq!(hits, 4);
+    let mut img = Box::new(TestImage {
+        disk: Mutex::new(disk),
+    });
+    let fs = try_mount(&mut img, NXFS_K_MNT_RDONLY, ptr::null()).unwrap();
+    let send = begin(fs, id, 0).unwrap();
+    let mut buf = alloc::vec![0; 1 << 16];
+    let (rc, len) = loop {
+        let mut len = buf.len();
+        match unsafe { nxfs_k_send_read(fs, send, buf.as_mut_ptr(), &mut len) } {
+            0 => assert!(len > 0, "the stream is complete"),
+            rc if rc == -EAGAIN => {}
+            rc => break (rc, len),
+        }
+    };
+    assert_eq!(rc, linux_errno(NxfsError::Corrupted));
+    // (The end of the path: a line of the kernel log has no room for more.)
+    assert!(buf[..len].ends_with(b"xx/dir/b"), "{:?}", &buf[..len]);
+    assert_eq!(len, 200);
+    assert!(read_stream(fs, send, 100).is_err());
+    // After an internal error there is nothing in the buffer.
+    let mut len = buf.len();
+    unsafe { (*fs).dead.store(true, Ordering::Relaxed) };
+    assert_eq!(
+        unsafe { nxfs_k_send_read(fs, send, buf.as_mut_ptr(), &mut len) },
+        -EIO
+    );
+    assert_eq!(len, 0);
+    unsafe { (*fs).dead.store(false, Ordering::Relaxed) };
+    unsafe { nxfs_k_send_end(fs, send) };
+    unsafe { nxfs_k_umount(fs) };
+}

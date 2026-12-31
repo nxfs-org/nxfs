@@ -46,7 +46,7 @@ fi
 [ ${#tests[@]} -gt 0 ] || { echo "no tests"; exit 1; }
 
 # The tree, with the one change that it needs: mkfs with a size.
-rm -rf "${w:?}/tree" "${w:?}/tools" "${w:?}/rootfs"
+rm -rf "${w:?}/tree"
 cp -a "$xfstests" "$w/tree"
 python3 - "$w/tree/common/rc" <<'P'
 import sys
@@ -60,81 +60,9 @@ if "\n\tnxfs)" not in text:
     open(path, "w").write(text)
 P
 
-# What the VM needs of NXFS: the module, the program, and mkfs and fsck as xfstests
-# calls them.
-mkdir -p "$w/tools/bin" "$w/tools/gnu"
-cp "$ko" "$w/tools/nxfs.ko"
-cp "$nxfs" "$w/tools/nxfs"
+. "$here/host-vm.sh"
 cp "$here/vm-xfstests.sh" "$w/tools/guest.sh"
-cat > "$w/tools/bin/mkfs.nxfs" <<'S'
-#!/bin/bash
-# mkfs.nxfs [OPTIONS] DEVICE [BLOCKS]. Replaces what is there if BLOCKS is given, or for a
-# "y" from a pipe.
-dev= n= force= opts=()
-for a in "$@"; do
-  case $a in --) ;; -*) opts+=("$a") ;; /*) dev=$a ;; *) n=$a force=--force ;; esac
-done
-[ -p /proc/$$/fd/0 ] && read -r -t 1 y && [ "$y" = y ] && force=--force
-[ -n "$n" ] || n=$(($(if [ -b "$dev" ]; then blockdev --getsize64 "$dev"; else stat -c %s "$dev"; fi) / 4096))
-exec /nx/nxfs mkfs "$dev" "$n" $force "${opts[@]}"
-S
-cat > "$w/tools/bin/fsck.nxfs" <<'S'
-#!/bin/bash
-for a in "$@"; do case $a in /*) dev=$a ;; esac; done
-exec /nx/nxfs fsck "$dev"
-S
-chmod +x "$w/tools/bin/"*
-# xfstests is written for the GNU tools; some hosts have others under these names.
-for f in /usr/bin/gnu*; do
-  n=${f#/usr/bin/gnu}
-  [ ! -x "$f" ] || [ -z "$n" ] || ln -s "$f" "$w/tools/gnu/$n"
-done
 
-# The first root folder: busybox, the modules for 9p and overlayfs, and an /etc with the
-# users of xfstests.
-r=$w/rootfs
-mkdir -p "$r"/{bin,proc,sys,dev,new,m,etc/pam.d,etc/security}
-cp "$(command -v busybox)" "$r/bin/busybox"
-for a in $("$r/bin/busybox" --list); do [ "$a" = busybox ] || ln -sf busybox "$r/bin/$a"; done
-version=$(modinfo -F vermagic "$ko" | cut -d' ' -f1)
-: > "$r/mods"
-for m in 9pnet_virtio 9p overlay; do
-  modprobe -S "$version" --show-depends "$m" 2> /dev/null | awk '$1 == "insmod" { print $2 }' || true
-done | awk '!seen[$0]++' | while read -r f; do
-  b=$(basename "$f")
-  b=${b%.zst}
-  case $f in *.zst) zstd -dqf "$f" -o "$r/m/$b" ;; *) cp "$f" "$r/m/$b" ;; esac
-  echo "$b" >> "$r/mods"
-done
-[ ! -d /etc/alternatives ] || cp -a /etc/alternatives "$r/etc/"
-for f in ld.so.cache nsswitch.conf mke2fs.conf login.defs protocols services localtime shells networks; do
-  [ ! -e "/etc/$f" ] || cp "/etc/$f" "$r/etc/"
-done
-for f in su su-l runuser runuser-l other; do
-  printf '%s\n' 'auth sufficient pam_rootok.so' 'account required pam_permit.so' \
-    'session required pam_permit.so' 'password required pam_permit.so' > "$r/etc/pam.d/$f"
-done
-cat > "$r/etc/passwd" <<'S'
-root:x:0:0:root:/root:/bin/bash
-daemon:x:1:1::/:/bin/sh
-bin:x:2:2::/:/bin/sh
-nobody:x:65534:65534::/:/bin/sh
-fsgqa:x:9001:9001::/home/fsgqa:/bin/bash
-fsgqa2:x:9002:9002::/home/fsgqa:/bin/bash
-123456-fsgqa:x:9003:9003::/home/fsgqa:/bin/bash
-S
-sed 's/:x:.*/:*:19000:0:99999:7:::/' "$r/etc/passwd" > "$r/etc/shadow"
-printf '%s\n' root:x:0: daemon:x:1: bin:x:2: sys:x:3: nogroup:x:65534: fsgqa:x:9001: \
-  fsgqa2:x:9002: 123456-fsgqa:x:9003: > "$r/etc/group"
-echo '127.0.0.1 localhost nxvm' > "$r/etc/hosts"
-ln -s /proc/mounts "$r/etc/mtab"
-cp "$here/vm-xfstests-init.sh" "$r/init"
-chmod +x "$r/init"
-(cd "$r" && find . | cpio -o -H newc --quiet | gzip -1) > "$w/xfstests.cpio.gz"
-
-share() { # share TAG FOLDER [MORE [SECURITY_MODEL]]: the arguments of QEMU
-  echo "-virtfs local,path=$2,mount_tag=$1,security_model=${4:-none},id=$1,multidevs=remap${3:-}"
-}
 run_vm() { # run_vm NAME TEST...: the console goes to NAME/console
   local out=$w/${1:?} d drives=()
   shift
@@ -149,7 +77,7 @@ run_vm() { # run_vm NAME TEST...: the console goes to NAME/console
   # (The words of `share` are separate arguments.)
   # shellcheck disable=SC2046
   timeout "${VM_TIMEOUT:-14400}" qemu-system-x86_64 -enable-kvm -cpu host -m "${MEM:-3072}" \
-    -smp 2 -nographic -no-reboot -nic none -kernel "$KERNEL" -initrd "$w/xfstests.cpio.gz" \
+    -smp 2 -nographic -no-reboot -nic none -kernel "$KERNEL" -initrd "$w/host.cpio.gz" \
     "${drives[@]}" $(share usr /usr ,readonly=on) $(share nx "$w/tools" ,readonly=on) \
     $(share xfstests "$w/tree" ,readonly=on) $(share out "$out" "" mapped-xattr) \
     -append "console=ttyS0 panic=-1 oops=panic quiet loglevel=4" \

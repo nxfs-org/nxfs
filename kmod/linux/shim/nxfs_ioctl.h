@@ -55,15 +55,32 @@ struct nxfs_ioc_list {
 	__u64 mounted_id;	/* out */
 };
 
+/* nxfs_ioc_send.flags */
+#define NXFS_IOC_SEND_LZ4	(1U << 0)
+
+struct nxfs_ioc_send {
+	__u64 id;		/* a read-only snapshot */
+	__u64 parent;		/* only the changes since this one; 0: all */
+	__u32 flags;
+	__u32 reserved;
+};
+
 /*
  * What was written before the call is in the snapshot, also from a mapping.
  * EIO: data of some file was lost since the last call. This is said once; the
  * next call makes the snapshot.
  */
 #define NXFS_IOC_SNAPSHOT	_IOWR(0xe9, 1, struct nxfs_ioc_snapshot)
-/* EBUSY: it is mounted. EINVAL: it is the default one. Its space comes later. */
+/* EBUSY: mounted or being sent. EINVAL: the default one. Its space comes later. */
 #define NXFS_IOC_DELETE		_IOW(0xe9, 2, struct nxfs_ioc_delete)
 /* In the order of the numbers. Fewer than asked for: that was the last one. */
 #define NXFS_IOC_LIST		_IOWR(0xe9, 3, struct nxfs_ioc_list)
+
+/*
+ * Returns a descriptor from which the stream of docs/v1/STREAM.md is read, to
+ * its end. It keeps the volume mounted and both snapshots there until it is
+ * closed. A read that fails ends the stream: the kernel log says where.
+ */
+#define NXFS_IOC_SEND		_IOW(0xe9, 4, struct nxfs_ioc_send)
 
 #endif /* NXFS_IOCTL_H */

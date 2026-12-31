@@ -7,14 +7,13 @@
 //! target read-only snapshot tree `S` in key order, skipping subtrees whose
 //! `(block, generation, CRC)` child pointers are equal without reading them from
 //! disk. Records are streamed in the strict §6 phase order so peak memory stays
-//! bounded by one inode's metadata plus one 64 KiB I/O chunk.
+//! bounded by a few items plus one attribute value or 64 KiB I/O chunk.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::cmp::Ordering;
 
 use super::SendOptions;
@@ -28,8 +27,7 @@ use crate::engine::format::{
 use crate::engine::fs::{
     COMPRESS_LZ4, EXT_INLINE, EXT_LOST, EXT_REGULAR, FileExtent, InodeItem, MAX_INLINE,
     MAX_SYMLINK, S_IFLNK, S_IFMT, S_IFREG, SUBVOL_DELETING, SUBVOL_F_ENCRYPTED, SUBVOL_READ_ONLY,
-    SUBVOL_RECEIVING, SubvolItem, Volume, XValue, decode_extrefs, decode_index, decode_refs,
-    decode_xattrs,
+    SUBVOL_RECEIVING, SubvolItem, Volume, decode_extrefs, decode_index, decode_refs, decode_xattrs,
 };
 use crate::engine::node::{Body, Expect, Node};
 use crate::engine::store::{Store, next_key};
@@ -81,6 +79,26 @@ enum ReplacedPos {
     },
 }
 
+/// What differs of an inode, as far as its items were compared.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    ino: u64,
+    data: bool,
+    xattr: bool,
+}
+
+/// Where the comparison of the attributes of an inode is: first those that are to be
+/// deleted, in the order of the parent, then those to be set, in that of the snapshot.
+#[derive(Clone, Copy, Debug, Default)]
+struct XattrPos {
+    set: bool,
+    /// Offset of the item, and the entry in it.
+    item: u64,
+    entry: usize,
+    /// How many the snapshot has before it.
+    count: u64,
+}
+
 /// Phase and key-only position of an in-progress resumable send.
 #[derive(Clone, Debug)]
 enum SendPhase {
@@ -102,6 +120,8 @@ enum SendPhase {
     LinkReplaced(ReplacedPos),
     DataScan {
         min_key: Key,
+        /// The inode at `min_key`, if a part of its items was seen.
+        seen: Option<Seen>,
     },
     FileData {
         ino: u64,
@@ -113,8 +133,7 @@ enum SendPhase {
     },
     XattrDiff {
         ino: u64,
-        set_phase: bool,
-        after_name: Option<Vec<u8>>,
+        pos: XattrPos,
         next_scan: Option<Key>,
     },
     FinalInodes {
@@ -156,6 +175,23 @@ fn heap_block() -> Box<[u8; BLOCK]> {
         .into_boxed_slice()
         .try_into()
         .expect("fixed block allocation length")
+}
+
+/// `what` and then `n`, without the machinery of `format!`: a kernel has no stack for that.
+pub(crate) fn with_number(what: &str, mut n: u64) -> String {
+    let mut digits = [b'0'; 20];
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let mut out = String::from(what);
+    out.extend(digits[at..].iter().map(|&d| char::from(d)));
+    out
 }
 
 /// True when two live inode items share the same lineage (creation generation
@@ -273,29 +309,71 @@ impl TreeCursor {
     }
 }
 
+/// Blocks and items that one step may look at: most of them can be without a difference,
+/// and a mounted volume is locked for the step. Tests use a small number, so that those
+/// that compare whole streams also resume at every place.
+const MAX_WORK_PER_STEP: u32 = if cfg!(test) { 3 } else { 4096 };
+
+/// What is left of `MAX_WORK_PER_STEP`. Each place that ends a step because of it must have
+/// come further than where the step began.
+struct Work {
+    left: Cell<u32>,
+    limited: bool,
+}
+
+impl Work {
+    fn new(limited: bool) -> Self {
+        Self {
+            left: Cell::new(MAX_WORK_PER_STEP),
+            limited,
+        }
+    }
+
+    fn add(&self, n: u32) {
+        self.left.set(self.left.get().saturating_sub(n));
+    }
+
+    fn is_enough(&self) -> bool {
+        self.limited && self.left.get() == 0
+    }
+}
+
+/// How a `walk_diff` ended.
+enum Walk {
+    /// At the end, or where `on_diff` wanted it.
+    Done,
+    /// It was enough work: everything before this key was compared.
+    Later(Key),
+}
+
 /// Walk `parent_root` (if any) and `snap_root` in ascending key order starting
 /// at `min_key`, skipping identical `(block, generation)` subtrees and subtrees
 /// strictly below `min_key` without reading them. Calls
 /// `on_diff(key, parent_val, snap_val)` for every key present in only one tree
 /// or with differing values; stops early when `on_diff` returns `Ok(false)`.
-/// Changed items one send step may visit without emitting a record before it
-/// yields, so a mounted send never holds the volume lock for a whole-tree walk.
-/// Tests use a small cap so the byte-identity tests also resume mid-walk.
-const MAX_SILENT_VISITS_PER_STEP: u32 = if cfg!(test) { 3 } else { 65_536 };
-
 fn walk_diff<D: BlockDevice>(
     store: &Store<D>,
     parent_root: Option<(u64, TreePtr)>,
     snap_root: (u64, TreePtr),
     min_key: Key,
+    work: &Work,
     mut on_diff: impl FnMut(Key, Option<&[u8]>, Option<&[u8]>) -> Result<bool>,
-) -> Result<()> {
+) -> Result<Walk> {
     let mut p = match parent_root {
         Some((t, r)) => TreeCursor::new(t, r),
         None => TreeCursor::empty(),
     };
     let mut s = TreeCursor::new(snap_root.0, snap_root.1);
+    let open = |c: &mut TreeCursor| {
+        work.add(1);
+        c.expand_node(store)
+    };
+    // Everything before it was compared.
+    let mut at = min_key;
     loop {
+        if at > min_key && work.is_enough() {
+            return Ok(Walk::Later(at));
+        }
         let ph = match p.peek()? {
             CursorHead::Node(ep) if ep.high.is_some_and(|h| h <= min_key) => {
                 p.skip_node();
@@ -318,90 +396,84 @@ fn walk_diff<D: BlockDevice>(
             }
             h => h,
         };
-        match (ph, sh) {
-            (CursorHead::Done, CursorHead::Done) => break,
-            (CursorHead::Done, CursorHead::Node(_)) => s.expand_node(store)?,
-            (CursorHead::Node(_), CursorHead::Done) => p.expand_node(store)?,
-            (CursorHead::Done, CursorHead::Item(ks)) => {
-                if !on_diff(ks, None, Some(s.current_val()))? {
-                    break;
-                }
-                s.advance_item();
+        // The next item: which of the trees have it?
+        let (key, in_p, in_s) = match (ph, sh) {
+            (CursorHead::Done, CursorHead::Done) => return Ok(Walk::Done),
+            (CursorHead::Done, CursorHead::Node(_)) => {
+                open(&mut s)?;
+                continue;
             }
-            (CursorHead::Item(kp), CursorHead::Done) => {
-                if !on_diff(kp, Some(p.current_val()), None)? {
-                    break;
-                }
-                p.advance_item();
+            (CursorHead::Node(_), CursorHead::Done) => {
+                open(&mut p)?;
+                continue;
             }
             (CursorHead::Node(ep), CursorHead::Node(es)) => {
                 if (ep.block, ep.generation, ep.crc) == (es.block, es.generation, es.crc) {
                     // Shared copy-on-write subtree: identical, skip without I/O.
                     p.skip_node();
                     s.skip_node();
+                    // (The next one can begin sooner in one of the trees.)
+                    if let Some(high) = [ep.high, es.high].into_iter().flatten().min() {
+                        at = at.max(high);
+                    }
                 } else if ep.high.is_some_and(|h| h <= es.low) {
-                    p.expand_node(store)?;
+                    open(&mut p)?;
                 } else if es.high.is_some_and(|h| h <= ep.low) {
-                    s.expand_node(store)?;
+                    open(&mut s)?;
                 } else if ep.level > es.level {
-                    p.expand_node(store)?;
+                    open(&mut p)?;
                 } else if es.level > ep.level {
-                    s.expand_node(store)?;
+                    open(&mut s)?;
                 } else if ep.low < es.low {
-                    p.expand_node(store)?;
+                    open(&mut p)?;
                 } else if es.low < ep.low {
-                    s.expand_node(store)?;
+                    open(&mut s)?;
                 } else {
-                    p.expand_node(store)?;
-                    s.expand_node(store)?;
+                    open(&mut p)?;
+                    open(&mut s)?;
                 }
+                continue;
             }
             (CursorHead::Item(kp), CursorHead::Node(es)) => {
-                if kp < es.low {
-                    if !on_diff(kp, Some(p.current_val()), None)? {
-                        break;
-                    }
-                    p.advance_item();
-                } else {
-                    s.expand_node(store)?;
+                if kp >= es.low {
+                    open(&mut s)?;
+                    continue;
                 }
+                (kp, true, false)
             }
             (CursorHead::Node(ep), CursorHead::Item(ks)) => {
-                if ks < ep.low {
-                    if !on_diff(ks, None, Some(s.current_val()))? {
-                        break;
-                    }
-                    s.advance_item();
-                } else {
-                    p.expand_node(store)?;
+                if ks >= ep.low {
+                    open(&mut p)?;
+                    continue;
                 }
+                (ks, false, true)
             }
+            (CursorHead::Done, CursorHead::Item(ks)) => (ks, false, true),
+            (CursorHead::Item(kp), CursorHead::Done) => (kp, true, false),
             (CursorHead::Item(kp), CursorHead::Item(ks)) => match kp.cmp(&ks) {
-                Ordering::Less => {
-                    if !on_diff(kp, Some(p.current_val()), None)? {
-                        break;
-                    }
-                    p.advance_item();
-                }
-                Ordering::Greater => {
-                    if !on_diff(ks, None, Some(s.current_val()))? {
-                        break;
-                    }
-                    s.advance_item();
-                }
-                Ordering::Equal => {
-                    let vp = p.current_val();
-                    let vs = s.current_val();
-                    if vp != vs && !on_diff(kp, Some(vp), Some(vs))? {
-                        break;
-                    }
-                    p.advance_item();
-                    s.advance_item();
-                }
+                Ordering::Less => (kp, true, false),
+                Ordering::Greater => (ks, false, true),
+                Ordering::Equal => (kp, true, true),
             },
+        };
+        let vp = in_p.then(|| p.current_val());
+        let vs = in_s.then(|| s.current_val());
+        if vp != vs {
+            work.add(1);
+            if !on_diff(key, vp, vs)? {
+                return Ok(Walk::Done);
+            }
+        }
+        if in_p {
+            p.advance_item();
+        }
+        if in_s {
+            s.advance_item();
+        }
+        if let Some(next) = next_key(key) {
+            at = next;
         }
     }
-    Ok(())
 }
 
 fn is_replaced_inode<D: BlockDevice>(
@@ -556,6 +628,9 @@ enum BlockCov {
     LostUntil(u64),
 }
 
+/// So many extents without data are looked at for one hole.
+const MAX_RESERVED_AT_ONCE: u32 = 1024;
+
 /// Find the `EXT_REGULAR` extent covering `fb`, or the start of the next
 /// `EXT_REGULAR` extent before `limit_blocks`.
 fn regular_cov<D: BlockDevice>(
@@ -564,7 +639,9 @@ fn regular_cov<D: BlockDevice>(
     ino: u64,
     fb: u64,
     limit_blocks: u64,
+    work: &Work,
 ) -> Result<BlockCov> {
+    work.add(1);
     let off = fb
         .checked_mul(BLOCK as u64)
         .ok_or(NxfsError::FileTooLarge)?;
@@ -593,7 +670,14 @@ fn regular_cov<D: BlockDevice>(
         }
     }
     let mut cursor = fb;
+    let mut others = 0;
     while cursor < limit_blocks {
+        // (The same for steps of each size, so that the stream is too.)
+        others += 1;
+        if others > MAX_RESERVED_AT_ONCE {
+            return Ok(BlockCov::HoleUntil(cursor));
+        }
+        work.add(1);
         let cur_off = cursor
             .checked_mul(BLOCK as u64)
             .ok_or(NxfsError::FileTooLarge)?;
@@ -669,6 +753,15 @@ fn push_write_bytes<W: StreamSink>(
     Ok(())
 }
 
+/// The step has written or compared enough.
+fn is_full<W: StreamSink>(
+    writer: &StreamWriter<'_, CountingSink<'_, W>>,
+    budget: usize,
+    work: &Work,
+) -> bool {
+    writer.sink().written >= budget || work.is_enough()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
     vol: &Volume<D>,
@@ -681,6 +774,7 @@ fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
     cur_size: &mut u64,
     inline_checked: &mut bool,
     budget: usize,
+    work: &Work,
     writer: &mut StreamWriter<'_, CountingSink<'_, W>>,
 ) -> Result<bool> {
     let s_size = s_inode.size;
@@ -711,18 +805,24 @@ fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
                 && p_size >= s_size
             {
                 let mut pblk = heap_block();
-                let known =
-                    match regular_cov(&vol.store, pid, ino, 0, p_size.div_ceil(BLOCK as u64))? {
-                        BlockCov::Ext { start, ext, .. } => {
-                            read_extent_block(vol, start, &ext, 0, &mut pblk)?;
-                            true
-                        }
-                        BlockCov::LostUntil(_) => false,
-                        BlockCov::Inline | BlockCov::HoleUntil(_) => {
-                            pblk.fill(0);
-                            true
-                        }
-                    };
+                let known = match regular_cov(
+                    &vol.store,
+                    pid,
+                    ino,
+                    0,
+                    p_size.div_ceil(BLOCK as u64),
+                    work,
+                )? {
+                    BlockCov::Ext { start, ext, .. } => {
+                        read_extent_block(vol, start, &ext, 0, &mut pblk)?;
+                        true
+                    }
+                    BlockCov::LostUntil(_) => false,
+                    BlockCov::Inline | BlockCov::HoleUntil(_) => {
+                        pblk.fill(0);
+                        true
+                    }
+                };
                 known && pblk[..s_inline.len()] == s_inline[..]
             } else {
                 false
@@ -761,18 +861,18 @@ fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
         } else if let Some(pid) = parent
             && fb < p_blocks
         {
-            regular_cov(&vol.store, pid, ino, fb, p_blocks)?
+            regular_cov(&vol.store, pid, ino, fb, p_blocks, work)?
         } else {
             BlockCov::HoleUntil(s_blocks)
         };
-        let s_cov = regular_cov(&vol.store, snapshot, ino, fb, s_blocks)?;
+        let s_cov = regular_cov(&vol.store, snapshot, ino, fb, s_blocks, work)?;
 
         match (p_cov, s_cov) {
             (_, BlockCov::LostUntil(_)) => return Err(NxfsError::Io),
             (BlockCov::HoleUntil(np), BlockCov::HoleUntil(ns)) => {
                 flush_write(writer, ino, &mut buf_off, &mut buf, cur_size)?;
                 fb = np.min(ns).min(s_blocks);
-                if writer.sink().written >= budget {
+                if is_full(writer, budget, work) {
                     *next_fb = fb;
                     return Ok(false);
                 }
@@ -785,7 +885,7 @@ fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
                     length: BLOCK as u64,
                 })?;
                 fb = 1;
-                if writer.sink().written >= budget {
+                if is_full(writer, budget, work) {
                     *next_fb = fb;
                     return Ok(false);
                 }
@@ -808,7 +908,7 @@ fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
                     length: ((end - fb) * BLOCK as u64).min(i64::MAX as u64 - offset),
                 })?;
                 fb = end;
-                if writer.sink().written >= budget {
+                if is_full(writer, budget, work) {
                     *next_fb = fb;
                     return Ok(false);
                 }
@@ -828,6 +928,7 @@ fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
                     None
                 };
                 for b in fb..end {
+                    work.add(1);
                     copy_extent_block(vol, ss, &se, s_decomp.as_deref(), b, &mut sblk)?;
                     let off = b * BLOCK as u64;
                     let take = (s_size - off).min(BLOCK as u64) as usize;
@@ -840,7 +941,7 @@ fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
                         &mut buf,
                         cur_size,
                     )?;
-                    if buf.is_empty() && writer.sink().written >= budget {
+                    if buf.is_empty() && is_full(writer, budget, work) {
                         *next_fb = b + 1;
                         return Ok(false);
                     }
@@ -900,7 +1001,7 @@ fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
                 if same_extent {
                     flush_write(writer, ino, &mut buf_off, &mut buf, cur_size)?;
                     fb = end;
-                    if writer.sink().written >= budget {
+                    if is_full(writer, budget, work) {
                         *next_fb = fb;
                         return Ok(false);
                     }
@@ -921,6 +1022,7 @@ fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
                     None
                 };
                 for b in fb..end {
+                    work.add(2);
                     let off = b * BLOCK as u64;
                     let take = (s_size - off).min(BLOCK as u64) as usize;
                     let equal = if pe.compression == 0 && se.compression == 0 {
@@ -949,7 +1051,7 @@ fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
                     };
                     if equal {
                         flush_write(writer, ino, &mut buf_off, &mut buf, cur_size)?;
-                        if writer.sink().written >= budget {
+                        if is_full(writer, budget, work) {
                             *next_fb = b + 1;
                             return Ok(false);
                         }
@@ -963,7 +1065,7 @@ fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
                             &mut buf,
                             cur_size,
                         )?;
-                        if buf.is_empty() && writer.sink().written >= budget {
+                        if buf.is_empty() && is_full(writer, budget, work) {
                             *next_fb = b + 1;
                             return Ok(false);
                         }
@@ -987,104 +1089,82 @@ fn step_file_data_diff<D: BlockDevice, W: StreamSink>(
     Ok(true)
 }
 
-fn collect_xattrs_in<D: BlockDevice>(
-    store: &Store<D>,
-    tree: u64,
-    ino: u64,
-) -> Result<BTreeMap<Vec<u8>, XValue>> {
-    let items = store.range_shared(
-        tree,
-        Key::new(ino, T_XATTR, 0),
-        Key::new(ino, T_XATTR + 1, 0),
-        usize::MAX,
-    )?;
-    let mut map = BTreeMap::new();
-    for (_, v) in items {
-        for e in decode_xattrs(&v)?.1 {
-            map.insert(e.name, e.value);
-        }
-    }
-    Ok(map)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn step_xattr_diff<D: BlockDevice, W: StreamSink>(
-    vol: &mut Volume<D>,
+    vol: &Volume<D>,
     parent: Option<u64>,
     snapshot: u64,
     ino: u64,
     s_inode: &InodeItem,
-    set_phase: &mut bool,
-    after_name: &mut Option<Vec<u8>>,
+    pos: &mut XattrPos,
     budget: usize,
+    work: &Work,
     writer: &mut StreamWriter<'_, CountingSink<'_, W>>,
 ) -> Result<bool> {
-    let p_map = match parent {
-        Some(pid) => collect_xattrs_in(&vol.store, pid, ino)?,
-        None => BTreeMap::new(),
+    let hi = Key::new(ino, T_XATTR + 1, 0);
+    let setting = XattrPos {
+        set: true,
+        ..XattrPos::default()
     };
-    let s_map = collect_xattrs_in(&vol.store, snapshot, ino)?;
-    // (The copy would lack one, an ACL for example, without a word.)
-    if s_map.len() as u64 != s_inode.xattr_count {
-        return Err(NxfsError::Corrupted);
-    }
-    if !*set_phase {
-        for name in p_map.keys() {
-            if after_name
-                .as_ref()
-                .is_some_and(|prev| name.as_slice() <= prev.as_slice())
-            {
+    loop {
+        let (tree, other) = match (pos.set, parent) {
+            (true, _) => (snapshot, parent),
+            (false, Some(pid)) => (pid, Some(snapshot)),
+            (false, None) => {
+                *pos = setting;
                 continue;
             }
-            if !s_map.contains_key(name) {
-                writer.write_record(&Record::XattrDel {
-                    ino,
-                    name: name.clone(),
-                })?;
-                if writer.sink().written >= budget {
-                    *after_name = Some(name.clone());
-                    return Ok(false);
+        };
+        work.add(1);
+        let lo = Key::new(ino, T_XATTR, pos.item);
+        let Some((k, item)) = vol.store.first_in_shared(tree, &lo, &hi)? else {
+            if !pos.set {
+                *pos = setting;
+                continue;
+            }
+            // (The copy would lack one, an ACL for example, without a word.)
+            return match pos.count == s_inode.xattr_count {
+                true => Ok(true),
+                false => Err(NxfsError::Corrupted),
+            };
+        };
+        if k.offset != pos.item {
+            pos.item = k.offset;
+            pos.entry = 0;
+        }
+        for e in decode_xattrs(&item)?.1.into_iter().skip(pos.entry) {
+            let there = match other {
+                Some(other) => {
+                    work.add(1);
+                    vol.xattr_value_in(other, ino, &e.name)?
                 }
+                None => None,
+            };
+            pos.entry += 1;
+            if pos.set {
+                pos.count += 1;
+                if there.as_ref() != Some(&e.value) {
+                    let value = vol.xattr_read_value(&e.value)?;
+                    let same = match &there {
+                        Some(there) => vol.xattr_read_value(there)? == value,
+                        None => false,
+                    };
+                    work.add(2 * (value.len() / BLOCK) as u32);
+                    if !same {
+                        let name = e.name;
+                        writer.write_record(&Record::XattrSet { ino, name, value })?;
+                    }
+                }
+            } else if there.is_none() {
+                writer.write_record(&Record::XattrDel { ino, name: e.name })?;
+            }
+            if is_full(writer, budget, work) {
+                return Ok(false);
             }
         }
-        *set_phase = true;
-        *after_name = None;
+        pos.item = k.offset.checked_add(1).ok_or(NxfsError::Corrupted)?;
+        pos.entry = 0;
     }
-    for (name, s_val) in s_map {
-        if after_name
-            .as_ref()
-            .is_some_and(|prev| name.as_slice() <= prev.as_slice())
-        {
-            continue;
-        }
-        if let Some(p_val) = p_map.get(&name) {
-            if *p_val == s_val {
-                continue;
-            }
-            let p_bytes = vol.xattr_read_value(p_val)?;
-            let s_bytes = vol.xattr_read_value(&s_val)?;
-            if p_bytes == s_bytes {
-                continue;
-            }
-            writer.write_record(&Record::XattrSet {
-                ino,
-                name: name.clone(),
-                value: s_bytes,
-            })?;
-        } else {
-            let s_bytes = vol.xattr_read_value(&s_val)?;
-            writer.write_record(&Record::XattrSet {
-                ino,
-                name: name.clone(),
-                value: s_bytes,
-            })?;
-        }
-        if writer.sink().written >= budget {
-            *after_name = Some(name);
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 fn inode_diff_context<D: BlockDevice>(
@@ -1112,7 +1192,10 @@ fn inode_diff_context<D: BlockDevice>(
 
 fn next_data_phase(next_scan: Option<Key>) -> SendPhase {
     match next_scan {
-        Some(min_key) => SendPhase::DataScan { min_key },
+        Some(min_key) => SendPhase::DataScan {
+            min_key,
+            seen: None,
+        },
         None => SendPhase::FinalInodes { min_key: Key::MIN },
     }
 }
@@ -1133,12 +1216,13 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// The file whose data or attributes the last `send` was reading when it failed: its
-    /// path in the snapshot, or "inode N" if that cannot be found. `None`: it was at none.
+    /// path in the snapshot (the end of a very long one, after "..."), or "inode N" if that
+    /// cannot be found. `None`: it was at none.
     pub fn send_failed_at(&mut self) -> Option<String> {
         let (snapshot, ino) = self.send_failed_at?;
-        Some(match self.path_of_inode(snapshot, ino) {
+        Some(match self.end_of_path_of_inode(snapshot, ino) {
             Some(p) => String::from_utf8_lossy(&p).into_owned(),
-            None => format!("inode {ino}"),
+            None => with_number("inode ", ino),
         })
     }
 
@@ -1225,7 +1309,7 @@ impl<D: BlockDevice> Volume<D> {
             // (The first one of a volume has no name, and a stream needs one.)
             name: match is_name(&snap_sv.name) {
                 true => snap_sv.name,
-                false => format!("subvolume-{snapshot}").into_bytes(),
+                false => with_number("subvolume-", snapshot).into_bytes(),
             },
             next_ino: snap_sv.next_ino,
             created: snap_sv.created,
@@ -1301,13 +1385,12 @@ impl<D: BlockDevice> Volume<D> {
         let snapshot = cur.snapshot;
         let parent = cur.parent;
         // An unbounded step (`send()`) never yields early.
-        let visit_cap = if budget == usize::MAX {
-            u32::MAX
-        } else {
-            MAX_SILENT_VISITS_PER_STEP
-        };
+        let work = Work::new(budget != usize::MAX);
 
         loop {
+            if is_full(writer, budget, &work) {
+                return Ok(false);
+            }
             let phase = core::mem::replace(&mut cur.phase, SendPhase::Done);
             match phase {
                 SendPhase::Header => {
@@ -1332,6 +1415,7 @@ impl<D: BlockDevice> Volume<D> {
                         false,
                         min_key,
                         budget,
+                        &work,
                         writer,
                     )? {
                         Some(resume) => {
@@ -1360,6 +1444,7 @@ impl<D: BlockDevice> Volume<D> {
                         false,
                         &mut pos,
                         budget,
+                        &work,
                         writer,
                     )? {
                         cur.phase = SendPhase::Delete { min_key: Key::MIN };
@@ -1371,43 +1456,44 @@ impl<D: BlockDevice> Volume<D> {
                 SendPhase::Delete { min_key } => {
                     let mut resume: Option<Key> = None;
                     let mut exhausted = false;
-                    let mut visits = 0u32;
-                    walk_diff(&self.store, parent_root, snap_root, min_key, |k, vp, vs| {
-                        if k.ty == T_INODE
-                            && k.objectid > ROOT_INO
-                            && let Some(vp) = vp
-                        {
-                            let p_item = InodeItem::decode(vp)?.understood()?;
-                            if p_item.nlink > 0 {
-                                let keep = match vs {
-                                    Some(b) => {
-                                        let s_item = InodeItem::decode(b)?.understood()?;
-                                        s_item.nlink > 0 && same_lineage(&p_item, &s_item)
-                                    }
-                                    None => false,
-                                };
-                                if !keep {
-                                    writer.write_record(&Record::Delete { ino: k.objectid })?;
-                                    if writer.sink().written >= budget {
-                                        match next_key(k) {
-                                            Some(nk) => resume = Some(nk),
-                                            None => exhausted = true,
+                    let walk = walk_diff(
+                        &self.store,
+                        parent_root,
+                        snap_root,
+                        min_key,
+                        &work,
+                        |k, vp, vs| {
+                            if k.ty == T_INODE
+                                && k.objectid > ROOT_INO
+                                && let Some(vp) = vp
+                            {
+                                let p_item = InodeItem::decode(vp)?.understood()?;
+                                if p_item.nlink > 0 {
+                                    let keep = match vs {
+                                        Some(b) => {
+                                            let s_item = InodeItem::decode(b)?.understood()?;
+                                            s_item.nlink > 0 && same_lineage(&p_item, &s_item)
                                         }
-                                        return Ok(false);
+                                        None => false,
+                                    };
+                                    if !keep {
+                                        writer.write_record(&Record::Delete { ino: k.objectid })?;
+                                        if writer.sink().written >= budget {
+                                            match next_key(k) {
+                                                Some(nk) => resume = Some(nk),
+                                                None => exhausted = true,
+                                            }
+                                            return Ok(false);
+                                        }
                                     }
                                 }
                             }
-                        }
-                        visits += 1;
-                        if visits >= visit_cap {
-                            match next_key(k) {
-                                Some(nk) => resume = Some(nk),
-                                None => exhausted = true,
-                            }
-                            return Ok(false);
-                        }
-                        Ok(true)
-                    })?;
+                            Ok(true)
+                        },
+                    )?;
+                    if let Walk::Later(at) = walk {
+                        resume = Some(at);
+                    }
                     if let Some(nk) = resume
                         && !exhausted
                     {
@@ -1419,56 +1505,57 @@ impl<D: BlockDevice> Volume<D> {
                 SendPhase::CreateInodes { min_key } => {
                     let mut resume: Option<Key> = None;
                     let mut exhausted = false;
-                    let mut visits = 0u32;
                     let next_ino = cur.next_ino;
-                    walk_diff(&self.store, parent_root, snap_root, min_key, |k, vp, vs| {
-                        if vs.is_some() {
-                            can_be_sent(k)?;
-                        }
-                        if k.ty == T_INODE
-                            && k.objectid > ROOT_INO
-                            && let Some(vs) = vs
-                        {
-                            // (No receiver would take it.)
-                            if k.objectid >= next_ino {
-                                return Err(NxfsError::Corrupted);
+                    let walk = walk_diff(
+                        &self.store,
+                        parent_root,
+                        snap_root,
+                        min_key,
+                        &work,
+                        |k, vp, vs| {
+                            if vs.is_some() {
+                                can_be_sent(k)?;
                             }
-                            let s_item = InodeItem::decode(vs)?.understood()?;
-                            if s_item.nlink > 0 {
-                                let same = match vp {
-                                    Some(b) => {
-                                        let p_item = InodeItem::decode(b)?.understood()?;
-                                        p_item.nlink > 0 && same_lineage(&p_item, &s_item)
-                                    }
-                                    None => false,
-                                };
-                                if !same {
-                                    let new = InodeRecord {
-                                        nlink: 0,
-                                        size: 0,
-                                        ..inode_record(k.objectid, &s_item)
-                                    };
-                                    writer.write_record(&Record::Inode(new))?;
-                                    if writer.sink().written >= budget {
-                                        match next_key(k) {
-                                            Some(nk) => resume = Some(nk),
-                                            None => exhausted = true,
+                            if k.ty == T_INODE
+                                && k.objectid > ROOT_INO
+                                && let Some(vs) = vs
+                            {
+                                // (No receiver would take it.)
+                                if k.objectid >= next_ino {
+                                    return Err(NxfsError::Corrupted);
+                                }
+                                let s_item = InodeItem::decode(vs)?.understood()?;
+                                if s_item.nlink > 0 {
+                                    let same = match vp {
+                                        Some(b) => {
+                                            let p_item = InodeItem::decode(b)?.understood()?;
+                                            p_item.nlink > 0 && same_lineage(&p_item, &s_item)
                                         }
-                                        return Ok(false);
+                                        None => false,
+                                    };
+                                    if !same {
+                                        let new = InodeRecord {
+                                            nlink: 0,
+                                            size: 0,
+                                            ..inode_record(k.objectid, &s_item)
+                                        };
+                                        writer.write_record(&Record::Inode(new))?;
+                                        if writer.sink().written >= budget {
+                                            match next_key(k) {
+                                                Some(nk) => resume = Some(nk),
+                                                None => exhausted = true,
+                                            }
+                                            return Ok(false);
+                                        }
                                     }
                                 }
                             }
-                        }
-                        visits += 1;
-                        if visits >= visit_cap {
-                            match next_key(k) {
-                                Some(nk) => resume = Some(nk),
-                                None => exhausted = true,
-                            }
-                            return Ok(false);
-                        }
-                        Ok(true)
-                    })?;
+                            Ok(true)
+                        },
+                    )?;
+                    if let Walk::Later(at) = walk {
+                        resume = Some(at);
+                    }
                     if let Some(nk) = resume
                         && !exhausted
                     {
@@ -1485,6 +1572,7 @@ impl<D: BlockDevice> Volume<D> {
                         true,
                         min_key,
                         budget,
+                        &work,
                         writer,
                     )? {
                         Some(resume) => {
@@ -1496,14 +1584,14 @@ impl<D: BlockDevice> Volume<D> {
                                 Some(_) => {
                                     SendPhase::LinkReplaced(ReplacedPos::Scan { min_key: Key::MIN })
                                 }
-                                None => SendPhase::DataScan { min_key: Key::MIN },
+                                None => next_data_phase(Some(Key::MIN)),
                             };
                         }
                     }
                 }
                 SendPhase::LinkReplaced(mut pos) => {
                     let Some(proot) = parent_root else {
-                        cur.phase = SendPhase::DataScan { min_key: Key::MIN };
+                        cur.phase = next_data_phase(Some(Key::MIN));
                         continue;
                     };
                     if step_replaced_dirs(
@@ -1513,52 +1601,50 @@ impl<D: BlockDevice> Volume<D> {
                         true,
                         &mut pos,
                         budget,
+                        &work,
                         writer,
                     )? {
-                        cur.phase = SendPhase::DataScan { min_key: Key::MIN };
+                        cur.phase = next_data_phase(Some(Key::MIN));
                     } else {
                         cur.phase = SendPhase::LinkReplaced(pos);
                         return Ok(false);
                     }
                 }
-                SendPhase::DataScan { min_key } => {
-                    let mut found: Option<(u64, bool, bool, Option<Key>)> = None;
-                    let mut cur_ino: Option<u64> = None;
-                    let mut cur_data = false;
-                    let mut cur_xattr = false;
-                    walk_diff(&self.store, parent_root, snap_root, min_key, |k, _, _| {
-                        if cur_ino != Some(k.objectid) {
-                            if let Some(prev) = cur_ino
-                                && (cur_data || cur_xattr)
-                            {
-                                found = Some((
-                                    prev,
-                                    cur_data,
-                                    cur_xattr,
-                                    Some(Key::new(k.objectid, 0, 0)),
-                                ));
-                                cur_ino = None;
-                                return Ok(false);
+                SendPhase::DataScan { min_key, mut seen } => {
+                    let differs = |s: &Seen| s.data || s.xattr;
+                    let mut next_scan: Option<Key> = None;
+                    let walk = walk_diff(
+                        &self.store,
+                        parent_root,
+                        snap_root,
+                        min_key,
+                        &work,
+                        |k, _, _| {
+                            if seen.is_some_and(|s| s.ino != k.objectid) {
+                                if seen.as_ref().is_some_and(differs) {
+                                    next_scan = Some(Key::new(k.objectid, 0, 0));
+                                    return Ok(false);
+                                }
+                                seen = None;
                             }
-                            cur_ino = Some(k.objectid);
-                            cur_data = false;
-                            cur_xattr = false;
-                        }
-                        match k.ty {
-                            T_INODE | T_EXTENT_DATA => cur_data = true,
-                            T_XATTR => cur_xattr = true,
-                            _ => {}
-                        }
-                        Ok(true)
-                    })?;
-                    if found.is_none()
-                        && let Some(prev) = cur_ino
-                        && (cur_data || cur_xattr)
-                    {
-                        found = Some((prev, cur_data, cur_xattr, None));
+                            let s = seen.get_or_insert(Seen {
+                                ino: k.objectid,
+                                data: false,
+                                xattr: false,
+                            });
+                            match k.ty {
+                                T_INODE | T_EXTENT_DATA => s.data = true,
+                                T_XATTR => s.xattr = true,
+                                _ => {}
+                            }
+                            Ok(true)
+                        },
+                    )?;
+                    if let Walk::Later(min_key) = walk {
+                        cur.phase = SendPhase::DataScan { min_key, seen };
+                        return Ok(false);
                     }
-
-                    let Some((ino, data_flag, xattr_flag, next_scan)) = found else {
+                    let Some(Seen { ino, data, xattr }) = seen.filter(differs) else {
                         cur.phase = SendPhase::FinalInodes { min_key: Key::MIN };
                         continue;
                     };
@@ -1581,8 +1667,8 @@ impl<D: BlockDevice> Volume<D> {
                             .is_none_or(|p| !same_lineage(p, &s_inode));
                     let eff_parent = if replaced { None } else { parent };
                     let p_inode = if replaced { None } else { raw_p_inode };
-                    let emit_data = data_flag || replaced;
-                    let emit_xattr = xattr_flag || replaced;
+                    let emit_data = data || replaced;
+                    let emit_xattr = xattr || replaced;
 
                     if emit_data {
                         match s_inode.mode & S_IFMT {
@@ -1609,8 +1695,7 @@ impl<D: BlockDevice> Volume<D> {
                                 cur.phase = if emit_xattr {
                                     SendPhase::XattrDiff {
                                         ino,
-                                        set_phase: false,
-                                        after_name: None,
+                                        pos: XattrPos::default(),
                                         next_scan,
                                     }
                                 } else {
@@ -1631,8 +1716,7 @@ impl<D: BlockDevice> Volume<D> {
                                 cur.phase = if emit_xattr {
                                     SendPhase::XattrDiff {
                                         ino,
-                                        set_phase: false,
-                                        after_name: None,
+                                        pos: XattrPos::default(),
                                         next_scan,
                                     }
                                 } else {
@@ -1643,8 +1727,7 @@ impl<D: BlockDevice> Volume<D> {
                     } else if emit_xattr {
                         cur.phase = SendPhase::XattrDiff {
                             ino,
-                            set_phase: false,
-                            after_name: None,
+                            pos: XattrPos::default(),
                             next_scan,
                         };
                     } else {
@@ -1672,6 +1755,7 @@ impl<D: BlockDevice> Volume<D> {
                         &mut cur_size,
                         &mut inline_checked,
                         budget,
+                        &work,
                         writer,
                     )
                     .inspect_err(|_| self.send_failed_at = Some((snapshot, ino)))?;
@@ -1689,8 +1773,7 @@ impl<D: BlockDevice> Volume<D> {
                     cur.phase = if emit_xattr {
                         SendPhase::XattrDiff {
                             ino,
-                            set_phase: false,
-                            after_name: None,
+                            pos: XattrPos::default(),
                             next_scan,
                         }
                     } else {
@@ -1699,29 +1782,19 @@ impl<D: BlockDevice> Volume<D> {
                 }
                 SendPhase::XattrDiff {
                     ino,
-                    mut set_phase,
-                    mut after_name,
+                    mut pos,
                     next_scan,
                 } => {
                     let (eff_parent, _, s_inode) =
                         inode_diff_context(&self.store, parent, snapshot, ino)?;
                     let done = step_xattr_diff(
-                        self,
-                        eff_parent,
-                        snapshot,
-                        ino,
-                        &s_inode,
-                        &mut set_phase,
-                        &mut after_name,
-                        budget,
-                        writer,
+                        self, eff_parent, snapshot, ino, &s_inode, &mut pos, budget, &work, writer,
                     )
                     .inspect_err(|_| self.send_failed_at = Some((snapshot, ino)))?;
                     if !done {
                         cur.phase = SendPhase::XattrDiff {
                             ino,
-                            set_phase,
-                            after_name,
+                            pos,
                             next_scan,
                         };
                         return Ok(false);
@@ -1732,25 +1805,42 @@ impl<D: BlockDevice> Volume<D> {
                     let mut last_emitted: Option<u64> = None;
                     let mut resume: Option<Key> = None;
                     let mut exhausted = false;
-                    walk_diff(&self.store, parent_root, snap_root, min_key, |k, _, _| {
-                        if last_emitted == Some(k.objectid) {
-                            return Ok(true);
-                        }
-                        last_emitted = Some(k.objectid);
-                        if let Some(s_inode) = get_inode_in(&self.store, snapshot, k.objectid)?
-                            && s_inode.nlink > 0
-                        {
-                            writer.write_inode_final(&inode_record(k.objectid, &s_inode))?;
-                            if writer.sink().written >= budget {
-                                match k.objectid.checked_add(1) {
-                                    Some(n) => resume = Some(Key::new(n, 0, 0)),
-                                    None => exhausted = true,
-                                }
-                                return Ok(false);
+                    let walk = walk_diff(
+                        &self.store,
+                        parent_root,
+                        snap_root,
+                        min_key,
+                        &work,
+                        |k, _, _| {
+                            if last_emitted == Some(k.objectid) {
+                                return Ok(true);
                             }
+                            last_emitted = Some(k.objectid);
+                            if let Some(s_inode) = get_inode_in(&self.store, snapshot, k.objectid)?
+                                && s_inode.nlink > 0
+                            {
+                                writer.write_inode_final(&inode_record(k.objectid, &s_inode))?;
+                                if writer.sink().written >= budget {
+                                    match k.objectid.checked_add(1) {
+                                        Some(n) => resume = Some(Key::new(n, 0, 0)),
+                                        None => exhausted = true,
+                                    }
+                                    return Ok(false);
+                                }
+                            }
+                            Ok(true)
+                        },
+                    )?;
+                    if let Walk::Later(at) = walk {
+                        // (Not the same inode again.)
+                        match last_emitted {
+                            Some(ino) if ino >= at.objectid => match ino.checked_add(1) {
+                                Some(n) => resume = Some(Key::new(n, 0, 0)),
+                                None => exhausted = true,
+                            },
+                            _ => resume = Some(at),
                         }
-                        Ok(true)
-                    })?;
+                    }
                     if let Some(nk) = resume
                         && !exhausted
                     {
@@ -1772,10 +1862,6 @@ impl<D: BlockDevice> Volume<D> {
                     cur.phase = SendPhase::Failed;
                     return Err(NxfsError::Invalid);
                 }
-            }
-
-            if writer.sink().written >= budget {
-                return Ok(false);
             }
         }
     }
@@ -1831,6 +1917,7 @@ fn step_dir_index<D: BlockDevice, W: StreamSink>(
     emit_links: bool,
     min_key: Key,
     budget: usize,
+    work: &Work,
     writer: &mut StreamWriter<'_, CountingSink<'_, W>>,
 ) -> Result<Option<Key>> {
     let parent_id = parent_root.map(|(id, _)| id);
@@ -1843,7 +1930,7 @@ fn step_dir_index<D: BlockDevice, W: StreamSink>(
     let mut last_dir: Option<(u64, bool)> = None;
     let mut resume: Option<Key> = None;
     let mut exhausted = false;
-    walk_diff(store, parent_root, snap_root, min_key, |k, vp, vs| {
+    let walk = walk_diff(store, parent_root, snap_root, min_key, work, |k, vp, vs| {
         if k.ty != T_DIR_INDEX {
             return Ok(true);
         }
@@ -1883,6 +1970,9 @@ fn step_dir_index<D: BlockDevice, W: StreamSink>(
         }
         Ok(true)
     })?;
+    if let Walk::Later(at) = walk {
+        return Ok(Some(at));
+    }
     if exhausted { Ok(None) } else { Ok(resume) }
 }
 
@@ -1894,6 +1984,7 @@ fn step_replaced_dirs<D: BlockDevice, W: StreamSink>(
     emit_links: bool,
     pos: &mut ReplacedPos,
     budget: usize,
+    work: &Work,
     writer: &mut StreamWriter<'_, CountingSink<'_, W>>,
 ) -> Result<bool> {
     let pid = parent_root.0;
@@ -1904,22 +1995,34 @@ fn step_replaced_dirs<D: BlockDevice, W: StreamSink>(
         match *pos {
             ReplacedPos::Scan { min_key } => {
                 let mut found: Option<(u64, bool)> = None;
-                walk_diff(store, Some(parent_root), snap_root, min_key, |k, vp, vs| {
-                    if k.ty != T_INODE || k.objectid <= ROOT_INO {
-                        return Ok(true);
-                    }
-                    let (Some(vp), Some(vs)) = (vp, vs) else {
-                        return Ok(true);
-                    };
-                    let p_item = InodeItem::decode(vp)?.understood()?;
-                    let s_item = InodeItem::decode(vs)?.understood()?;
-                    if p_item.nlink == 0 || s_item.nlink == 0 || same_lineage(&p_item, &s_item) {
-                        return Ok(true);
-                    }
-                    let dir_item = if emit_links { &s_item } else { &p_item };
-                    found = Some((k.objectid, dir_item.is_dir()));
-                    Ok(false)
-                })?;
+                let walk = walk_diff(
+                    store,
+                    Some(parent_root),
+                    snap_root,
+                    min_key,
+                    work,
+                    |k, vp, vs| {
+                        if k.ty != T_INODE || k.objectid <= ROOT_INO {
+                            return Ok(true);
+                        }
+                        let (Some(vp), Some(vs)) = (vp, vs) else {
+                            return Ok(true);
+                        };
+                        let p_item = InodeItem::decode(vp)?.understood()?;
+                        let s_item = InodeItem::decode(vs)?.understood()?;
+                        if p_item.nlink == 0 || s_item.nlink == 0 || same_lineage(&p_item, &s_item)
+                        {
+                            return Ok(true);
+                        }
+                        let dir_item = if emit_links { &s_item } else { &p_item };
+                        found = Some((k.objectid, dir_item.is_dir()));
+                        Ok(false)
+                    },
+                )?;
+                if let Walk::Later(min_key) = walk {
+                    *pos = ReplacedPos::Scan { min_key };
+                    return Ok(false);
+                }
                 let Some((ino, is_dir)) = found else {
                     return Ok(true);
                 };
@@ -1983,7 +2086,8 @@ fn step_replaced_dirs<D: BlockDevice, W: StreamSink>(
                         let emitted = emit_if_identical_link(
                             store, pid, snap_id, emit_links, ino, k.offset, idx, name, writer,
                         )?;
-                        if emitted && writer.sink().written >= budget {
+                        work.add(1);
+                        if (emitted && writer.sink().written >= budget) || work.is_enough() {
                             *pos = ReplacedPos::InodeRef {
                                 ino,
                                 item_key: k,
@@ -2021,7 +2125,8 @@ fn step_replaced_dirs<D: BlockDevice, W: StreamSink>(
                         let emitted = emit_if_identical_link(
                             store, pid, snap_id, emit_links, ino, parent_dir, idx, name, writer,
                         )?;
-                        if emitted && writer.sink().written >= budget {
+                        work.add(1);
+                        if (emitted && writer.sink().written >= budget) || work.is_enough() {
                             *pos = ReplacedPos::InodeExtref {
                                 ino,
                                 item_key: k,

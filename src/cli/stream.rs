@@ -64,15 +64,20 @@ pub(super) fn send_to_file(
     res
 }
 
-pub(super) fn receive_mounted_send_to_file<R: Read>(
-    stream: &mut R,
+/// Where the pieces of a stream come from: it calls the function for each one, and returns
+/// how it ended (an error number, 0 for none, and a message).
+type Pieces<'a> =
+    &'a mut dyn FnMut(&mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(u32, String), String>;
+
+pub(super) fn receive_mounted_send_to_file(
+    pieces: Pieces<'_>,
     path: &str,
 ) -> Result<(u64, u64), String> {
     let partial = format!("{path}.partial");
     let mut out: Option<BufWriter<File>> = None;
     let mut created = false;
     let mut tracker = FrameTracker::default();
-    let res = ctl::read_stream_chunks(stream, |chunk| {
+    let res = pieces(&mut |chunk| {
         let w = match out.as_mut() {
             Some(w) => w,
             None => {
@@ -96,7 +101,7 @@ pub(super) fn receive_mounted_send_to_file<R: Read>(
             });
         }
         let Some(writer) = out.take() else {
-            return Err("send: control daemon returned an empty stream".into());
+            return Err("send: the stream is empty".into());
         };
         let file = writer
             .into_inner()
@@ -126,13 +131,11 @@ pub(super) fn receive_mounted_send_to_file<R: Read>(
     res
 }
 
-pub(super) fn receive_mounted_send_to_stdout<R: Read>(
-    stream: &mut R,
-) -> Result<(u64, u64), String> {
+pub(super) fn receive_mounted_send_to_stdout(pieces: Pieces<'_>) -> Result<(u64, u64), String> {
     let stdout = io::stdout();
     let mut writer = BufWriter::with_capacity(STREAM_BUF_BYTES, stdout.lock());
     let mut tracker = FrameTracker::default();
-    let (errno, msg) = ctl::read_stream_chunks(stream, |chunk| {
+    let (errno, msg) = pieces(&mut |chunk| {
         writer
             .write_all(chunk)
             .map_err(|e| format!("send: write stdout: {e}"))?;
@@ -147,7 +150,7 @@ pub(super) fn receive_mounted_send_to_stdout<R: Read>(
         });
     }
     if tracker.bytes == 0 {
-        return Err("send: control daemon returned an empty stream".into());
+        return Err("send: the stream is empty".into());
     }
     writer
         .flush()
@@ -262,14 +265,36 @@ pub(super) fn cmd_send(args: &[String]) -> Result<(), String> {
             if lz4 {
                 req.push("--lz4");
             }
+            let save = |pieces: Pieces<'_>| match target_file {
+                None => receive_mounted_send_to_stdout(pieces),
+                Some(path) => receive_mounted_send_to_file(pieces, path),
+            };
             #[cfg(target_os = "linux")]
-            module::refuse(dir, "send")?;
-            let mut stream = ctl::connect(dir)?;
-            ctl::write_request(&mut stream, &req)
-                .map_err(|e| format!("send: write control request: {e}"))?;
-            let (records, bytes) = match target_file {
-                None => receive_mounted_send_to_stdout(&mut stream)?,
-                Some(path) => receive_mounted_send_to_file(&mut stream, path)?,
+            let on = module::open(dir);
+            #[cfg(not(target_os = "linux"))]
+            let on: Option<File> = None;
+            let (records, bytes) = match on {
+                #[cfg(target_os = "linux")]
+                Some(on) => {
+                    let mut stream = module_stream(&on, snap_spec, parent_spec, lz4)?;
+                    save(&mut |each| {
+                        let mut buf = vec![0; 64 * 1024];
+                        loop {
+                            match stream.read(&mut buf) {
+                                Ok(0) => return Ok((0, String::new())),
+                                Ok(n) => each(&buf[..n])?,
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                                Err(e) => return Err(format!("send: {e} (see the kernel log)")),
+                            }
+                        }
+                    })?
+                }
+                _ => {
+                    let mut stream = ctl::connect(dir)?;
+                    ctl::write_request(&mut stream, &req)
+                        .map_err(|e| format!("send: write control request: {e}"))?;
+                    save(&mut |each| ctl::read_stream_chunks(&mut stream, each))?
+                }
             };
             let kind = if parent_spec.is_some() {
                 "incremental"
@@ -280,6 +305,18 @@ pub(super) fn cmd_send(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The stream of a snapshot of a volume that the kernel module has mounted.
+#[cfg(target_os = "linux")]
+fn module_stream(on: &File, snap: &str, parent: Option<&str>, lz4: bool) -> Result<File, String> {
+    let (subs, _) = module::list(on).map_err(|e| format!("send: {e}"))?;
+    let id = resolve_subvol(&subs, snap, "snapshot")?.id;
+    let parent = match parent {
+        Some(p) => Some(resolve_subvol(&subs, p, "parent snapshot")?.id),
+        None => None,
+    };
+    module::send(on, id, parent, lz4).map_err(|e| format!("send: {e}"))
 }
 
 /// What a stream has that this version does not know: names of features, for a message,

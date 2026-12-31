@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2026 Vishal Bagade
 #
-# Runs in a VM of run-xfstests.sh, as root, in the root folder of vm-xfstests-init.sh.
+# Runs in a VM of run-xfstests.sh, as root, in the root folder of vm-host-init.sh.
 export PATH=/nx/bin:/nx/gnu:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 export HOME=/root TERM=dumb LC_ALL=C.UTF-8 SYSTEMD_IGNORE_CHROOT=1
 . /out/env

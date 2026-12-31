@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Copyright (C) 2026 Vishal Bagade
 #
-# The first program of a VM of run-xfstests.sh: a root folder in memory with the
+# The first program of a VM of host-vm.sh: a root folder in memory with the
 # programs of the host.
 export PATH=/bin
 mount -t proc proc /proc

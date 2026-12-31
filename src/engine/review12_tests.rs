@@ -870,6 +870,30 @@ fn a_send_that_fails_names_the_file() {
     v.send_end(cur);
 }
 
+/// Of a very long path, only the end is shown, and little memory is used.
+#[test]
+fn a_send_that_fails_far_down_names_the_end_of_the_path() {
+    let mut v = vol(8192, 1024);
+    let mut d = v.root().unwrap();
+    for i in 0..60 {
+        let name = format!("{i:03}{}", "d".repeat(200));
+        d = v.mkdir(d, name.as_bytes(), 0o755).unwrap();
+    }
+    let f = v.create(d, b"bad", 0o644).unwrap();
+    v.write_at(f, 0, &[1; 9 * BLOCK]).unwrap();
+    let at = v.extent_at(f.ino, 0).unwrap().unwrap().1.disk_start;
+    let id = v.snapshot(b"s", true).unwrap();
+    let mut v = without(v, &[at + 3]);
+    assert!(
+        v.send(id, None, &SendOptions::new(), &mut Vec::new())
+            .is_err()
+    );
+    let path = v.send_failed_at().unwrap();
+    assert!(path.starts_with(".../0"), "{path}");
+    assert!(path.ends_with(&format!("/059{}/bad", "d".repeat(200))));
+    assert!((4096..4400).contains(&path.len()), "{}", path.len());
+}
+
 /// Two volumes with the same random calls, one with room for the bitmaps of three groups
 /// only: every block of them is the same in the end, and the limit holds.
 #[test]

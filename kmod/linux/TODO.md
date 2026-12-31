@@ -33,10 +33,10 @@ or programs and devices that the virtual machine does not have.
 | Item | Notes |
 |---|---|
 | Several subvolumes of one volume at the same time | A volume has one superblock, which shows one subvolume (`subvol=NAME`, `subvolid=N`). A second one needs an anonymous device number of its own, and inodes that are found by subvolume and number. |
-| `send` and `fsck --online` on a mounted volume | Available through the control socket of FUSE only. With the module, the volume has to be unmounted for them. |
+| `receive` and `fsck --online` on a mounted volume | `fsck --online` is available through the control socket of FUSE only. `receive` always requires an unmounted volume. |
 | Pools | The module opens a single device. Pools require the member set, degraded reads, and repair. |
 | Encrypted subvolumes | Require a mechanism for passing the key, and the kernel ciphers. |
-| NFS export | File handles are there and tested with `open_by_handle_at`. The server of NFS itself has not been tested with a volume. |
+| NFS export | It has been tested with one client on the same machine (`test/run-nfs.sh`). A network, several clients and long use have not. |
 | `O_DIRECT` without a copy | Such reads and writes pass through the page cache. A read could go directly into the memory of the program where the file is not compressed. |
 | A failed write of file data | It ends the mount, like a failed commit: the core has mapped the new blocks before the device has written them. Other filesystems lose only the data of that file. |
 | Writeback of control groups | Writes to the device are not charged to the control group that has written the data, so `io.max` and `io.weight` do not limit them exactly. |

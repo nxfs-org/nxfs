@@ -22,6 +22,8 @@ pub mod stream;
 pub(crate) use receive::{TEST_LOST_COMMIT, TEST_RECEIVE_STEPS};
 
 pub use diff::SendCursor;
+#[cfg(test)]
+pub(crate) use diff::with_number;
 pub use stream::{
     EndRecord, FLAG_FINAL, FLAG_LZ4, FLAG_OPTIONAL, HeaderRecord, InodeRecord, MAX_DATA_LEN,
     MAX_RECORD_LEN, REC_DELETE, REC_END, REC_HEADER, REC_HOLE, REC_INODE, REC_LINK, REC_SUBVOL,

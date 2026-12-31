@@ -19,12 +19,14 @@ use nxfs::engine::fs::{
     MountOptions, Piece, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT, S_IFDIR, S_IFMT,
     S_IFREG, SetAttr, XATTR_VALUE_MAX,
 };
+use nxfs::engine::send::{SendCursor, SendOptions};
 use nxfs::{BlockDevice, InodeRef, NxfsError, Volume};
 
 const _: () = assert!(INODE_COMPRESS == 1 << 4 && INODE_IMMUTABLE == 1 && INODE_APPEND == 2);
 
 const EIO: i32 = 5;
 const E2BIG: i32 = 7;
+const EAGAIN: i32 = 11;
 const ENOMEM: i32 = 12;
 const EBUSY: i32 = 16;
 const EINVAL: i32 = 22;
@@ -1282,6 +1284,151 @@ pub unsafe extern "C" fn nxfs_k_subvols(
         }
         *count = n;
         0
+    })
+}
+
+/// A stream that is being sent (`nxfs_k_send_begin`).
+pub struct NxfsKSend {
+    cursor: SendCursor,
+    /// What the last step has made, and how much of it was fetched.
+    made: Vec<u8>,
+    fetched: usize,
+}
+
+/// The volume is locked for a step: about so many bytes, and at most one record more.
+const SEND_STEP: usize = 128 * 1024;
+
+#[unsafe(no_mangle)]
+/// Begin the stream of the read-only snapshot `id`, or of what has changed since the
+/// snapshot `parent` (0: none). Neither can be deleted until `nxfs_k_send_end`.
+///
+/// # Safety
+/// `fs` and `out` must be valid. Each stream that `out` receives must be given to
+/// `nxfs_k_send_end` once, and be used with this `fs` only.
+pub unsafe extern "C" fn nxfs_k_send_begin(
+    fs: *mut NxfsK,
+    id: u64,
+    parent: u64,
+    lz4: bool,
+    out: *mut *mut NxfsKSend,
+) -> i32 {
+    guarded(fs, -EIO, move || {
+        // Nothing changes, but this code needs its memory.
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(errno) => return errno,
+        };
+        let (fs, out) = match (checked_mut(fs), checked_mut(out)) {
+            (Ok(fs), Ok(out)) => (fs, out),
+            _ => return -EINVAL,
+        };
+        let opts = SendOptions::new().with_lz4(lz4);
+        match fs
+            .volume
+            .send_begin(id, (parent != 0).then_some(parent), &opts)
+        {
+            Ok(cursor) => {
+                *out = Box::into_raw(Box::new(NxfsKSend {
+                    cursor,
+                    made: Vec::new(),
+                    fetched: 0,
+                }));
+                0
+            }
+            Err(err) => linux_errno(err),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+/// The next bytes of the stream: up to `*len`, which receives how many there are. 0: the
+/// stream is complete. `-EAGAIN`: nothing yet, call again. After any other error there is
+/// no more of it, and `out` receives the path of the file that could not be read, if it is
+/// one (of a long path the end).
+///
+/// # Safety
+/// `fs`, `send` and `len` must be valid, and `out` writable for `*len` bytes.
+pub unsafe extern "C" fn nxfs_k_send_read(
+    fs: *mut NxfsK,
+    send: *mut NxfsKSend,
+    out: *mut u8,
+    len: *mut usize,
+) -> i32 {
+    // (Nothing is in `out` either if the core cannot be used any more.)
+    let room = match checked_mut(len) {
+        Ok(len) => core::mem::take(len),
+        Err(_) => return -EINVAL,
+    };
+    guarded(fs, -EIO, move || {
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(errno) => return errno,
+        };
+        let (fs, send, len) = match (checked_mut(fs), checked_mut(send), checked_mut(len)) {
+            (Ok(fs), Ok(send), Ok(len)) => (fs, send, len),
+            _ => return -EINVAL,
+        };
+        if out.is_null() {
+            return -EINVAL;
+        }
+        if send.fetched == send.made.len() {
+            send.made.clear();
+            send.fetched = 0;
+            let done = fs
+                .volume
+                .send_step(&mut send.cursor, &mut send.made, SEND_STEP);
+            match done {
+                Ok(done) if done || !send.made.is_empty() => {}
+                // (Many items without a difference: the others get the volume in between.)
+                Ok(_) => return -EAGAIN,
+                Err(err) => {
+                    // A part of a record is of no use.
+                    send.made.clear();
+                    let path = fs.volume.send_failed_at().unwrap_or_default();
+                    // SAFETY: as below.
+                    *len = unsafe { give(end_of(path.as_bytes()), out, room) };
+                    return linux_errno(err);
+                }
+            }
+        }
+        // SAFETY: `out` has room for `*len` bytes, and is not memory of the core.
+        *len = unsafe { give(&send.made[send.fetched..], out, room) };
+        send.fetched += *len;
+        0
+    })
+}
+
+/// The part of a path that a line of the kernel log has room for: its end, with the name.
+/// (A byte can take four characters there, and a line ends after about 1000.)
+fn end_of(path: &[u8]) -> &[u8] {
+    &path[path.len().saturating_sub(200)..]
+}
+
+/// As much of `from` as `room` allows. Returns how much that is.
+///
+/// # Safety
+/// `out` must be writable for `room` bytes that are not in `from`.
+unsafe fn give(from: &[u8], out: *mut u8, room: usize) -> usize {
+    let len = from.len().min(room);
+    // SAFETY: the caller promises it.
+    unsafe { ptr::copy_nonoverlapping(from.as_ptr(), out, len) };
+    len
+}
+
+#[unsafe(no_mangle)]
+/// End a stream, complete or not. (After an internal error, its memory stays.)
+///
+/// # Safety
+/// `fs` must be valid, and `send` a stream of it that was not ended.
+pub unsafe extern "C" fn nxfs_k_send_end(fs: *mut NxfsK, send: *mut NxfsKSend) {
+    guarded(fs, (), move || {
+        let _ctx = AllocCtxGuard::read_only();
+        let Ok(fs) = checked_mut(fs) else { return };
+        if !send.is_null() {
+            // SAFETY: it comes from `Box::into_raw`, and the caller gives it up.
+            let send = unsafe { Box::from_raw(send) };
+            fs.volume.send_end(send.cursor);
+        }
     })
 }
 

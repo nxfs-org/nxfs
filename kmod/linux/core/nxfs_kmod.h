@@ -37,6 +37,7 @@ extern "C" {
 #endif
 
 struct nxfs_k;
+struct nxfs_k_send;
 
 struct nxfs_k_attr {
 	nxfs_u64_t ino;
@@ -187,7 +188,7 @@ int nxfs_k_snapshot(struct nxfs_k *fs, const unsigned char *name,
 		    nxfs_u32_t nsec, nxfs_u64_t *id);
 /*
  * Delete a subvolume; nxfs_k_reclaim_step() frees its space. -EBUSY: it is
- * mounted. -EINVAL: it is the default one.
+ * mounted, or being sent. -EINVAL: it is the default one.
  */
 int nxfs_k_delete_subvol(struct nxfs_k *fs, nxfs_u64_t id, nxfs_s64_t sec,
 			 nxfs_u32_t nsec);
@@ -195,6 +196,20 @@ int nxfs_k_delete_subvol(struct nxfs_k *fs, nxfs_u64_t id, nxfs_s64_t sec,
 int nxfs_k_subvols(struct nxfs_k *fs, nxfs_u64_t after,
 		   struct nxfs_k_subvol_info *out, nxfs_u32_t *count,
 		   nxfs_u64_t *default_id);
+/*
+ * The stream of the read-only snapshot @id, or of the changes since @parent
+ * (0: none). Neither can be deleted (-EBUSY) until nxfs_k_send_end().
+ */
+int nxfs_k_send_begin(struct nxfs_k *fs, nxfs_u64_t id, nxfs_u64_t parent,
+		      _Bool lz4, struct nxfs_k_send **out);
+/*
+ * The next bytes: up to *@len, which receives how many; 0: complete. -EAGAIN:
+ * nothing yet, call again. With any other error, @out receives the path of the
+ * file that could not be read (*@len 0: there is none).
+ */
+int nxfs_k_send_read(struct nxfs_k *fs, struct nxfs_k_send *send,
+		     unsigned char *out, nxfs_size_t *len);
+void nxfs_k_send_end(struct nxfs_k *fs, struct nxfs_k_send *send);
 int nxfs_k_statfs(struct nxfs_k *fs, struct nxfs_k_statfs *out);
 /* The 16 bytes by which users and other programs know the volume. */
 int nxfs_k_public_uuid(struct nxfs_k *fs, unsigned char *out);

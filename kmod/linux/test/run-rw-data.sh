@@ -492,7 +492,6 @@ echo new > $N/f
 /nxfs subvols --mount $N | grep -q "read-only .*by-name" || fail "nxfs subvols"
 /nxfs snapshot --mount $N by-name 2>&1 | grep -q "File exists" || fail "a second by-name"
 /nxfs delete-subvol --mount $N 256 2>&1 | grep -q "is currently mounted" || fail "delete 256"
-/nxfs send --mount $N by-name -o - 2>&1 | grep -q "kernel module" || fail "nxfs send"
 /nxfs fsck --online $N 2>&1 | grep -q "kernel module" || fail "nxfs fsck --online"
 um; mount -t nxfs -o ro,subvol=by-name /dev/vda $N || fail "mount by-name"
 [ "$(cat $N/f)" = old ] || fail "by-name is not old"
@@ -717,6 +716,43 @@ um; [ "$(dmesg | grep -c "data lost")" -gt 0 ] || fail "nothing was lost: the te
   detail="the error once, then a snapshot"
 }
 
+# Backups of a mounted volume, while it is written: a whole one and one with the changes,
+# received on a second volume. Both must have what the snapshots have.
+send_mounted() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 65536 --force --lz4 > /dev/null
+  "$nxfs" mkfs "$1/b.img" 65536 --force --lz4 > /dev/null
+  GUEST_FILES="$(program_files)" VM_TIMEOUT=300 run_guest "$1" 'use_program
+look() { # DEVICE NAME: all but the blocks and the numbers of the files
+  mount -t nxfs -o ro,subvol=$2 $1 $N || fail "mount $2 of $1"
+  /listing.sh $N | sed "s/ [0-9]* [0-9]*|\([^|]*\)$/|\1/" > "/tmp/$2.${1##*/}" || fail listing; um
+}
+rw commit=1
+for i in $(seq 1 400); do mkdir -p $N/d$((i % 7)); head -c $((i * 311)) /dev/urandom > $N/d$((i % 7))/f$i; done
+dd if=/dev/urandom of=$N/big bs=1M count=30 2> /dev/null
+ln $N/big $N/d1/hard; ln -s big $N/soft; mkfifo $N/fifo; chmod 640 $N/big; truncate -s 9M $N/holes
+/nxfs snapshot --mount $N one --read-only || fail one
+( i=0; while [ ! -e /tmp/stop ]; do i=$((i + 1)); dd if=/dev/urandom of=$N/w$((i % 5)) bs=64k count=40 2> /dev/null; rm -f $N/w$(((i + 2) % 5)); done; echo $i > /tmp/rounds ) &
+/nxfs send --mount $N one -o - > /tmp/one || fail "send one"
+rm -r $N/d3; mv $N/d1/f8 $N/d2/moved; echo more >> $N/big; chown 5 $N/d2; rm $N/fifo; echo x > $N/fifo
+/nxfs snapshot --mount $N two --read-only || fail two
+/nxfs send --mount $N two --parent one --lz4 -o /tmp/two || fail "send two"
+/nxfs send --mount $N two -o - 2> /tmp/err | { head -c 100000 > /dev/null; /nxfs delete-subvol --mount $N two 2>&1 | grep -q "being sent" || echo BAD > /tmp/bad; }
+[ ! -e /tmp/bad ] || fail "a snapshot that is being sent was deleted"
+/nxfs send --mount $N 256 -o - > /dev/null 2>&1 && fail "a writable subvolume was sent"
+touch /tmp/stop; wait; um
+/nxfs receive /dev/vdb -i /tmp/one || fail "receive one"
+/nxfs receive /dev/vdb -i /tmp/two || fail "receive two"
+for s in one two; do
+  look /dev/vda $s; look /dev/vdb $s
+  [ $(wc -l < /tmp/$s.vda) -gt 300 ] || fail "the list of $s is short"
+  cmp /tmp/$s.vda /tmp/$s.vdb || { diff /tmp/$s.vda /tmp/$s.vdb | head -5; fail "$s differs"; }
+done
+echo "SENT-OK $(stat -c %s /tmp/one) and $(stat -c %s /tmp/two) bytes, $(cat /tmp/rounds) rounds of writes"' "$1/a.img" "$1/b.img"
+  want "$1" "SENT-OK"
+  fsck_clean "$1" "$1/a.img"; fsck_clean "$1" "$1/b.img"
+  detail="$(found "$1/vm.log" 'SENT-OK.*')"
+}
+
 # A flag of a file says that only a later version knows what is in it (NAMESPACE 1).
 # Then no write may be accepted: nothing of it could ever reach the disk.
 later_flag() { # CASEDIR
@@ -782,6 +818,7 @@ run_case 36-handles-race handles_race
 run_case 37-flags file_flags
 run_case 38-snapshots snapshots
 run_case 39-snapshot-lost snapshot_lost
+run_case 40-send send_mounted
 if have_fsx; then # with mappings: run-rw-mmap.sh
   run_case 10-fsx fsx 1 "-W -l 400000 -o 60000"
   run_case 12-fsx-busy fsx 3 "-W -l 300000 -o 50000" busy

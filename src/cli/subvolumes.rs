@@ -209,7 +209,7 @@ pub(super) fn cmd_delete_subvol(args: &[String]) -> Result<(), String> {
             let id = sv.id;
             module::delete(&on, id).map_err(|e| {
                 let why = match e.raw_os_error() {
-                    Some(libc::EBUSY) => "is currently mounted".to_string(),
+                    Some(libc::EBUSY) => "is currently mounted or being sent".to_string(),
                     Some(libc::EINVAL) if id == def => "is the default subvolume".to_string(),
                     Some(libc::ENOENT) => "is already being deleted".to_string(),
                     _ => format!("cannot be deleted: {e}"),
