@@ -13,10 +13,26 @@
 # needs `rustup component add rust-src`), so every indirect branch goes
 # through __x86_indirect_thunk_* and no GOT-relative relocation remains.
 # Only the members the nxfs_k_* entry points need are linked.
+#
+# NXFS_KASAN=SHADOW_OFFSET builds an object for a kernel with KASAN (the Kbuild file
+# sets it from the configuration): each access to memory is checked, with the flags of
+# the kernel's scripts/Makefile.kasan. Its stack is larger, and so are the frames:
+# the limits for the stack are not checked then.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$(realpath -m "${1:?usage: build-kernel-obj.sh OUT.o}")
 export CARGO_TARGET_DIR="$here/target/kernel"
+kasan=()
+if [ -n "${NXFS_KASAN:-}" ]; then
+  CARGO_TARGET_DIR+=-kasan
+  # (The variables on the stack and the static ones have no zones around them: the
+  # former would need more stack than there is, the latter need constructors.)
+  kasan=(-Zsanitizer=kernel-address -Zsanitizer-recover=kernel-address
+    -Cllvm-args=-asan-mapping-offset="$NXFS_KASAN"
+    -Cllvm-args=-asan-instrumentation-with-call-threshold=10000
+    -Cllvm-args=-asan-stack=0 -Cllvm-args=-asan-globals=0
+    -Cllvm-args=-asan-kernel-mem-intrinsic-prefix=1)
+fi
 # rustup and cargo look for their settings from the working directory, and the
 # kernel's make starts this script in its own.
 cd "$here"
@@ -36,7 +52,7 @@ RUSTFLAGS="--cfg aes_force_soft --cfg polyval_force_soft \
   -Zretpoline-external-thunk -Zretpoline -Zfunction-return=thunk-extern \
   -Zcf-protection=branch -Cjump-tables=no \
   -Cforce-frame-pointers=y -Cforce-unwind-tables=n -Zpatchable-function-entry=16,16 \
-  -Csymbol-mangling-version=v0" \
+  -Csymbol-mangling-version=v0 ${kasan[*]}" \
 cargo build --manifest-path "$here/Cargo.toml" --release --target x86_64-unknown-none \
   -Zbuild-std=core,alloc,compiler_builtins
 syms=(mount mount_ex remount trim discard_some umount umount_clean root same_subvol snapshot delete_subvol subvols send_begin send_read send_end statfs lookup getattr getattr_changing \
@@ -84,6 +100,14 @@ ret=$(objdump -d --no-show-raw-insn "$out" | grep -cE '\sret[ql]?(\s|$)' || true
 if [ "$got$ind$simd$abs32$ret" != "00000" ]; then
   echo "kernel object check failed: GOTPCREL=$got plain-indirect=$ind simd=$simd abs32=$abs32 ret=$ret" >&2
   exit 1
+fi
+if [ -n "${NXFS_KASAN:-}" ]; then
+  if ! nm -u "$out" | grep -q __asan_report_load8_noabort; then
+    echo "kernel object check failed: no checks of KASAN" >&2
+    exit 1
+  fi
+  echo "ok, with KASAN: $out ($(stat -c %s "$out") bytes)"
+  exit 0
 fi
 # No function may take more of the stack than this (the kernel's own limit is a
 # warning at 2048; the stack has 16 KiB). Larger frames are probed page by page, so

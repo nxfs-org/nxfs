@@ -19,8 +19,14 @@ CORE_SOURCES := $(wildcard $(CORE_DIR)/src/*.rs) \
 	$(CORE_DIR)/.cargo/config.toml \
 	$(CORE_DIR)/build-kernel-obj.sh
 
-$(obj)/nxfs_core.o_shipped: $(CORE_SOURCES)
+# A kernel with KASAN gets a core that checks its accesses to memory too. if_changed
+# builds it again when the same tree is built for a kernel of the other kind.
+quiet_cmd_nxfs_rust = RUST    $@
+      cmd_nxfs_rust = $(if $(CONFIG_KASAN_GENERIC),NXFS_KASAN=$(CONFIG_KASAN_SHADOW_OFFSET)) \
 	$(CORE_DIR)/build-kernel-obj.sh $@
+
+$(obj)/nxfs_core.o_shipped: $(CORE_SOURCES) FORCE
+	$(call if_changed,nxfs_rust)
 
 # objtool lists the returns and calls that the kernel patches at load time
 # (retbleed, call depth). Kernels with delay-objtool run it on the whole
@@ -33,7 +39,7 @@ quiet_cmd_nxfs_core = OBJTOOL $@
 $(obj)/nxfs_core.o: $(obj)/nxfs_core.o_shipped FORCE
 	$(call if_changed,nxfs_core)
 
-targets += nxfs_core.o
+targets += nxfs_core.o nxfs_core.o_shipped
 
 clean-files += nxfs_core.o nxfs_core.o_shipped
 

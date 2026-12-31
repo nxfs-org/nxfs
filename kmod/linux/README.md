@@ -112,6 +112,11 @@ built for it as `NXFS_KO` (`run-tests.sh` always builds its own module).
 verify that lockdep is still active at the end. Tests with failing allocations
 require a kernel with `failslab`; without it, that part reports `skipped`.
 
+A module built for a kernel with `CONFIG_KASAN_GENERIC` contains a Rust core that is
+instrumented as well: each access to memory is checked, except for variables on the
+stack and static ones. The build selects this from the configuration of the kernel.
+A report of KASAN makes the test fail.
+
 ## Supported features
 
 - Single-device volumes. The module mounts the default subvolume, or another subvolume or
