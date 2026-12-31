@@ -455,21 +455,21 @@ rw; flags check $N; list; um' "$1/a.img"
   same_through_fuse "$1" "$1/a.img"
   # The FUSE program as root: it obeys them by itself, on this volume and on a new one.
   "$nxfs" mkfs "$1/b.img" 16384 --force --lz4 > /dev/null
-  GUEST_FILES="$nxfs $(ldd "$nxfs" | grep -o '/[^ ]*' | tr '\n' ' ')" run_guest "$1" '
-mkdir -p /lib64 /lib/x86_64-linux-gnu; mv /ld-linux* /lib64; mv /lib*.so.* /lib/x86_64-linux-gnu
+  GUEST_FILES="$(program_files)" run_guest "$1" 'use_program
 export THROUGH_FUSE=1
-through_fuse() { # DEVICE COMMAND...: as root
-  dev=$1; shift
-  /nxfs mount $dev $N > /tmp/fuse.log 2>&1 & pid=$!
+through_fuse() { # DEVICE OPTIONS COMMAND...: as root
+  dev=$1; opts=$2; shift 2
+  /nxfs mount $dev $N -o $opts > /tmp/fuse.log 2>&1 & pid=$!
   i=0; until grep -q " $N fuse" /proc/mounts; do
     i=$((i + 1)); [ $i -lt 100 ] || { cat /tmp/fuse.log; fail "mount through FUSE"; }; sleep 0.1
   done
   for c; do flags $c $N; done
   umount $N && wait $pid || { cat /tmp/fuse.log; fail "umount of FUSE"; }
 }
-through_fuse /dev/vda check
-through_fuse /dev/vdb make check
-through_fuse /dev/vdb check clear' "$1/a.img" "$1/b.img"
+through_fuse /dev/vda rw check
+through_fuse /dev/vdb rw make check
+through_fuse /dev/vdb writeback check
+through_fuse /dev/vdb rw check clear' "$1/a.img" "$1/b.img"
   want "$1" "FLAGS-OK check (FUSE)"
   want "$1" "FLAGS-OK make (FUSE)"
   want "$1" "FLAGS-OK clear (FUSE)"
@@ -479,6 +479,42 @@ through_fuse /dev/vdb check clear' "$1/a.img" "$1/b.img"
   [ "$(grep -c 'FLAGS-OK clear' "$1/vm.log" || true)" = 2 ] || reasons+=("clear is missing")
   fsck_clean "$1" "$1/a.img"
   detail=$(grep -a -o 'FLAGS-OK.*' "$1/vm.log" | head -1)
+}
+
+# Snapshots of the mounted volume, taken and deleted by the program and while files are
+# written; then each one that is left, and what stays free when all are gone.
+snapshots() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 65536 --force --lz4 > /dev/null
+  GUEST_FILES="$(program_files)" VM_TIMEOUT=300 run_guest "$1" 'use_program
+rw commit=1; snap calls $N; echo old > $N/f
+/nxfs snapshot --mount $N by-name --read-only || fail "nxfs snapshot"
+echo new > $N/f
+/nxfs subvols --mount $N | grep -q "read-only .*by-name" || fail "nxfs subvols"
+/nxfs snapshot --mount $N by-name 2>&1 | grep -q "File exists" || fail "a second by-name"
+/nxfs delete-subvol --mount $N 256 2>&1 | grep -q "is currently mounted" || fail "delete 256"
+/nxfs send --mount $N by-name -o - 2>&1 | grep -q "kernel module" || fail "nxfs send"
+/nxfs fsck --online $N 2>&1 | grep -q "kernel module" || fail "nxfs fsck --online"
+um; mount -t nxfs -o ro,subvol=by-name /dev/vda $N || fail "mount by-name"
+[ "$(cat $N/f)" = old ] || fail "by-name is not old"
+/nxfs snapshot --mount $N no 2>&1 | grep -q "Read-only" || fail "snapshot of a read-only mount"
+/nxfs subvols --mount $N > /dev/null || fail "list on a read-only mount"
+um; rw commit=1
+/nxfs delete-subvol --mount $N by-name || fail "nxfs delete-subvol"
+snap load $N 40 /tmp/names
+um; for s in $(cat /tmp/names); do
+  mount -t nxfs -o ro,subvol=$s /dev/vda $N || fail "mount $s"; snap check $N $s; um
+done
+rw commit=1; rm -r $N/w
+/nxfs subvols --mount $N | sed "s/.* //" > /tmp/all
+for s in $(grep "^s[0-9]" /tmp/all); do /nxfs delete-subvol --mount $N $s || fail "delete $s"; done
+i=0; until [ $(($(stat -f -c "%b - %f" $N))) -lt 3000 ]; do
+  i=$((i + 1)); [ $i -lt 60 ] || fail "the space does not come back: $(stat -f $N)"; sleep 1
+done; echo "SPACE-OK after $i s"
+um' "$1/a.img"
+  want "$1" "SNAP-OK calls"; want "$1" "SNAP-OK load"; want "$1" "SPACE-OK"
+  [ "$(grep -c 'SNAP-OK check' "$1/vm.log" || true)" = 12 ] || reasons+=("a check is missing")
+  fsck_clean "$1" "$1/a.img"
+  detail=$(grep -a -o 'load: .*' "$1/vm.log" | head -1)
 }
 
 # With POSIX ACLs the VFS leaves the umask to the file system.
@@ -650,6 +686,37 @@ echo "LOST-WRITE-OK lost=$lost"' "$1/b.img"
   detail="$(found "$1/vm.log" 'lost=.*')"
 }
 
+# Data that is lost while a snapshot is made: it says so once, and creates nothing. (Here
+# a leaf with the extents of one file is damaged, which no commit needs.)
+snapshot_lost() { # CASEDIR
+  local leaf
+  "$nxfs" mkfs "$1/a.img" 16384 --force > /dev/null
+  fuse_mount "$1/a.img"
+  python3 -c '
+import os, sys
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_WRONLY)
+for i in range(3000):
+    os.pwrite(fd, b"a" * 4096, i * 8192)' "$w/mnt/f"
+  fuse_umount
+  leaf=$(python3 "$here/corrupt.py" list "$1/a.img" --json < /dev/null | python3 -c '
+import json, sys
+nodes = json.load(sys.stdin)["nodes"]
+leaves = [n["block"] for n in nodes if n["tree_name"] == "fs" and n["level"] == 0]
+print(leaves[len(leaves) // 2])')
+  python3 "$here/corrupt.py" target "$1/a.img" "$1/b.img" --tree fs --role leaf --block "$leaf" \
+    --damage crc --no-fallback > "$1/host.log" < /dev/null || reasons+=("corrupt.py")
+  GUEST_FILES="$(program_files)" run_guest "$1" 'use_program; rw commit=60
+dd if=/dev/zero of=$N/f bs=1M count=23 conv=notrunc 2> /dev/null || fail "the write"
+/nxfs snapshot --mount $N s > /tmp/err 2>&1 && fail "a snapshot without the lost data"
+grep -q "Input/output.*since the last snapshot" /tmp/err || { cat /tmp/err; fail "the wrong error"; }
+/nxfs subvols --mount $N | grep -q " s$" && fail "there is a snapshot"
+grep -q " $N nxfs rw" /proc/mounts || fail "the mount has ended"
+/nxfs snapshot --mount $N s || fail "the second snapshot"
+/nxfs subvols --mount $N | grep -q " s$" || fail "no second snapshot"
+um; [ "$(dmesg | grep -c "data lost")" -gt 0 ] || fail "nothing was lost: the test is wrong"' "$1/b.img"
+  detail="the error once, then a snapshot"
+}
+
 # A flag of a file says that only a later version knows what is in it (NAMESPACE 1).
 # Then no write may be accepted: nothing of it could ever reach the disk.
 later_flag() { # CASEDIR
@@ -713,6 +780,8 @@ run_case 34-subvol subvol
 run_case 35-handles handles
 run_case 36-handles-race handles_race
 run_case 37-flags file_flags
+run_case 38-snapshots snapshots
+run_case 39-snapshot-lost snapshot_lost
 if have_fsx; then # with mappings: run-rw-mmap.sh
   run_case 10-fsx fsx 1 "-W -l 400000 -o 60000"
   run_case 12-fsx-busy fsx 3 "-W -l 300000 -o 50000" busy

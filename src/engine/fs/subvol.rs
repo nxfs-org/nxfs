@@ -258,16 +258,23 @@ impl<D: BlockDevice> Volume<D> {
     /// items at a time: there can be many snapshots, and a kernel has no memory for a list.
     /// (One that a receive has not finished is not there, as in the list.)
     pub fn subvol_by_name(&self, name: &[u8]) -> Result<u64> {
+        self.find_name(name, false)
+    }
+
+    /// `receiving`: look only for one that a receive has not finished, not for the others.
+    fn find_name(&self, name: &[u8], receiving: bool) -> Result<u64> {
         const STEP: usize = 32;
         let mut from = Key::new(FIRST_SUBVOL, T_SUBVOL, 0);
         loop {
             let items = self.store.range_shared(ROOT_TREE, from, Key::MAX, STEP)?;
             for (k, v) in items.iter().filter(|(k, _)| is_subvol_key(k)) {
-                let receiving = || {
+                let is_receiving = || {
                     SubvolItem::validate(v, k.objectid, self.store.later())
                         .is_ok_and(|(_, flags)| flags & SUBVOL_RECEIVING != 0)
                 };
-                if SubvolRef::parse(v).is_ok_and(|item| item.name() == name) && !receiving() {
+                if SubvolRef::parse(v).is_ok_and(|item| item.name() == name)
+                    && is_receiving() == receiving
+                {
                     return Ok(k.objectid);
                 }
             }
@@ -278,14 +285,33 @@ impl<D: BlockDevice> Volume<D> {
         }
     }
 
+    /// All subvolumes, in the order of their numbers.
     pub fn list_subvols(&mut self) -> Result<Vec<SubvolInfo>> {
+        self.list_subvols_after(0, usize::MAX)
+    }
+
+    /// `list_subvols`, but only up to `limit` of those with numbers above `after`.
+    pub fn list_subvols_after(&mut self, after: u64, limit: usize) -> Result<Vec<SubvolInfo>> {
         let mut out = Vec::new();
-        for (k, v) in self.store.range(
-            ROOT_TREE,
-            Key::new(FIRST_SUBVOL, T_SUBVOL, 0),
-            Key::MAX,
-            usize::MAX,
-        )? {
+        let mut from = Key::new(after.saturating_add(1).max(FIRST_SUBVOL), T_SUBVOL, 0);
+        while out.len() < limit {
+            // (Some of them are not for the list: look for more until there are enough.)
+            let want = limit - out.len();
+            let items = self.store.range(ROOT_TREE, from, Key::MAX, want)?;
+            let last = items.last().map(|(k, _)| *k);
+            let end = items.len() < want;
+            out.try_reserve(items.len()).map_err(|_| no_mem())?;
+            self.add_to_list(items, &mut out)?;
+            match last.and_then(Key::next) {
+                Some(next) if !end => from = next,
+                _ => break,
+            }
+        }
+        Ok(out)
+    }
+
+    fn add_to_list(&self, items: Vec<(Key, Vec<u8>)>, out: &mut Vec<SubvolInfo>) -> Result<()> {
+        for (k, v) in items {
             if !is_subvol_key(&k) {
                 continue;
             }
@@ -302,9 +328,13 @@ impl<D: BlockDevice> Volume<D> {
             if sound && has(SUBVOL_RECEIVING) {
                 continue;
             }
+            let from = it.as_ref().map_or(&[][..], |i| i.name());
+            let mut name = Vec::new();
+            name.try_reserve_exact(from.len()).map_err(|_| no_mem())?;
+            name.extend_from_slice(from);
             out.push(SubvolInfo {
                 id: k.objectid,
-                name: it.as_ref().map_or(&[][..], |i| i.name()).to_vec(),
+                name,
                 parent: it.as_ref().map_or(0, |i| i.parent()),
                 read_only: has(SUBVOL_READ_ONLY),
                 deleting: sound && has(SUBVOL_DELETING),
@@ -319,22 +349,22 @@ impl<D: BlockDevice> Volume<D> {
                 damaged,
             });
         }
-        Ok(out)
+        Ok(())
     }
 
     /// `Exist` if a subvolume has the name, also one that is being deleted (FORMAT 7.1). A
     /// receive that broke off has it as well, but nobody can see that one: it goes now.
     pub(crate) fn name_is_free(&mut self, name: &[u8]) -> Result<()> {
-        if self.list_subvols()?.iter().any(|s| s.name == name) {
-            return Err(NxfsError::Exist);
+        match self.find_name(name, false) {
+            Ok(_) => return Err(NxfsError::Exist),
+            Err(NxfsError::NotFound) => {}
+            Err(e) => return Err(e),
         }
-        for (id, flags) in self.sound_subvols()? {
-            if flags & SUBVOL_RECEIVING != 0 && self.subvol_item(id)?.name == name {
-                self.cleanup_receiving_subvols()?;
-                break;
-            }
+        match self.find_name(name, true) {
+            Ok(_) => self.cleanup_receiving_subvols().map(|_| ()),
+            Err(NxfsError::NotFound) => Ok(()),
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
     /// One administrative transaction, committed before returning in any

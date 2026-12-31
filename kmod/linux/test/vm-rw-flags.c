@@ -133,6 +133,7 @@ static int copy_into(const char *path, int flags)
 static void neither(const char *path)
 {
 	struct timespec old[2] = { { 1000, 0 }, { 1000, 0 } };
+	struct timespec mtime[2] = { { 0, UTIME_OMIT }, { 1000, 0 } };
 
 	REFUSED(opened(path, O_WRONLY));
 	REFUSED(opened(path, O_RDWR));
@@ -141,6 +142,7 @@ static void neither(const char *path)
 	REFUSED(chmod(path, 0600));
 	REFUSED(chown(path, 1, 1));
 	REFUSED(utimensat(AT_FDCWD, path, old, 0));
+	REFUSED(utimensat(AT_FDCWD, path, mtime, 0));
 	REFUSED(setxattr(path, "user.x", "1", 1, 0));
 	REFUSED(removexattr(path, "user.there"));
 	REFUSED(unlink(path));
@@ -171,6 +173,8 @@ static void check(void)
 
 	REFUSED(opened("i", O_WRONLY | O_APPEND));
 	REFUSED(utimensat(AT_FDCWD, "i", NULL, 0));
+	REFUSED(chown("i", -1, -1));
+	OK(chown("a", -1, -1));
 	OK(utimensat(AT_FDCWD, "a", NULL, 0));
 	OK(fd = open("a", O_RDWR | O_APPEND));
 	OK(write(fd, "+", 1));
@@ -272,6 +276,29 @@ static void open_before(void)
 	OK(unlink("late"));
 }
 
+/* A write still takes the setuid bit away from a file that can only grow. */
+static void setuid_file(void)
+{
+	struct stat st;
+	int fd;
+
+	put("su");
+	OK(chown("su", 1000, 1000));
+	OK(chmod("su", 04755));
+	OK(set("su", A));
+	OK(seteuid(1000));
+	OK(fd = open("su", O_WRONLY | O_APPEND));
+	OK(write(fd, "+", 1));
+	OK(fallocate(fd, 0, 0, 8192));
+	OK(fstat(fd, &st));
+	if (st.st_mode & 06000)
+		die("setuid bit after a write");
+	close(fd);
+	OK(seteuid(0));
+	OK(set("su", 0));
+	OK(unlink("su"));
+}
+
 /* FS_IOC_FSSETXATTR, which does not know about compression. */
 static void other_call(void)
 {
@@ -343,6 +370,7 @@ int main(int argc, char **argv)
 		if (!fuse)
 			open_before();
 		other_call();
+		setuid_file();
 		other_user();
 	} else {
 		OK(chdir("p"));

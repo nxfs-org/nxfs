@@ -33,7 +33,7 @@ or programs and devices that the virtual machine does not have.
 | Item | Notes |
 |---|---|
 | Several subvolumes of one volume at the same time | A volume has one superblock, which shows one subvolume (`subvol=NAME`, `subvolid=N`). A second one needs an anonymous device number of its own, and inodes that are found by subvolume and number. |
-| Snapshots of a mounted volume | Available through the control socket of FUSE; the module has no call for them yet. |
+| `send` and `fsck --online` on a mounted volume | Available through the control socket of FUSE only. With the module, the volume has to be unmounted for them. |
 | Pools | The module opens a single device. Pools require the member set, degraded reads, and repair. |
 | Encrypted subvolumes | Require a mechanism for passing the key, and the kernel ciphers. |
 | NFS export | File handles are there and tested with `open_by_handle_at`. The server of NFS itself has not been tested with a volume. |

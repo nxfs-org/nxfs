@@ -2734,6 +2734,11 @@ fn protected_immutable_and_append_enforce_vfs_rules() {
         None
     ));
 
+    let at = |s| UNIX_EPOCH + Duration::from_secs(s);
+    let is_now = |m, c| matches!(super::calls::asked_mtime(m, c), Some(TimeOrNow::Now));
+    assert!(is_now(t, Some(at(5))) && is_now(now, None));
+    assert!(!is_now(t, Some(at(6))) && !is_now(t, None) && !is_now(None, Some(at(5))));
+
     // xattrs / copy_file_range target
     for r in [imm_file, imm_dir, app_file, app_dir] {
         assert_eq!(check_immutable_or_append(&v, r), Err(libc::EPERM));

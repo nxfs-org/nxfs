@@ -81,7 +81,7 @@ else
     --manifest-path "$repo/Cargo.toml" --target-dir "$w/target"
   nxfs="$w/target/release/nxfs"
 fi
-for prog in vm-rw-meta vm-rw-data vm-rw-mmap vm-rw-faults vm-rw-range vm-rw-model vm-rw-handles vm-rw-flags; do
+for prog in vm-rw-meta vm-rw-data vm-rw-mmap vm-rw-faults vm-rw-range vm-rw-model vm-rw-handles vm-rw-flags vm-rw-snap; do
   "${CC:-gcc}" -O2 -Wall -Wextra -Werror -Wno-error=format-truncation \
     -Wno-error=unused-result -static "$here/$prog.c" -o "$w/$prog"
 done
@@ -105,6 +105,12 @@ mapped() { /vm-rw-mmap "$@" || fail "vm-rw-mmap $*"; }
 range() { /vm-rw-range "$@" || fail "vm-rw-range $*"; }
 handles() { /vm-rw-handles "$@" || fail "vm-rw-handles $*"; }
 flags() { /vm-rw-flags "$@" || fail "vm-rw-flags $*"; }
+snap() { /vm-rw-snap "$@" || fail "vm-rw-snap $*"; }
+# With GUEST_FILES="$(program_files)": the program /nxfs and its libraries.
+use_program() {
+  mkdir -p /lib64 /lib/x86_64-linux-gnu
+  mv /ld-linux* /lib64; mv /lib*.so.* /lib/x86_64-linux-gnu
+}
 model() { /vm-rw-model "$@" || fail "vm-rw-model $*"; }
 list() { drop; echo "=== LISTING BEGIN"; /listing.sh $N || fail listing; echo "=== LISTING END"; }
 end() {
@@ -121,9 +127,11 @@ initrd() {
   local out=$1 script=$2
   shift 2
   printf '%s\n%s\nend\n' "$guest_head" "$script" > "$out.sh"
-  EXTRA="$w/vm-rw-meta $w/vm-rw-data $w/vm-rw-mmap $w/vm-rw-faults $w/vm-rw-range $w/vm-rw-model $w/vm-rw-handles $w/vm-rw-flags $here/listing.sh $*" \
+  EXTRA="$w/vm-rw-meta $w/vm-rw-data $w/vm-rw-mmap $w/vm-rw-faults $w/vm-rw-range $w/vm-rw-model $w/vm-rw-handles $w/vm-rw-flags $w/vm-rw-snap $here/listing.sh $*" \
     "$here/mkinitrd.sh" "$out" "$out.sh" "$ko" < /dev/null
 }
+
+program_files() { echo "$nxfs" "$(ldd "$nxfs" | grep -o '/[^ ]*' | tr '\n' ' ')"; }
 
 # run_guest CASEDIR SCRIPT IMG [IMG2]: boot, run, and check for a clean end.
 # Adds what went wrong to $reasons; the console is in CASEDIR/vm.log.

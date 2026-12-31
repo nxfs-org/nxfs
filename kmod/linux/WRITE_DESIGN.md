@@ -33,6 +33,7 @@ Per mount (`struct nxfs_sb_info`):
 | `wq`, `commit_work` | One worker with a fresh stack; the periodic commit. |
 | `discard_work` | With the option `discard`: reports blocks that commits have freed to the device, eight ranges at a time, after the commit and outside of it. |
 | `call_wq`, `stack_wq` | For tasks that have little stack left: reading calls; I/O and allocations of the core (section 8). |
+| `snapshot_lock` | One snapshot at a time (section 13). |
 | `gone`, `gone_work` | The device was removed: every call fails, and the core is shut down. |
 | `shrinker`, `cache_nodes` | Per-mount shrinker for clean tree nodes, and their last count. |
 
@@ -43,7 +44,7 @@ open), `blocks_shrinking` (the core still frees the end of a truncated file),
 
 ## 3. Locks
 
-From the outside to the inside:
+From the outside to the inside (`snapshot_lock` is taken before all of them):
 
 1. `s_umount`
 2. `sb_start_write()` or `sb_start_pagefault()`
@@ -426,3 +427,32 @@ Implemented in `nxfs_fallocate()`, `nxfs_llseek()`, and
   `nxfs_close_last_folio()` if needed, and evicts the destination pages with
   `nxfs_drop_cached()`, also after an error. A folio that cannot be
   invalidated is removed from the mapping as a whole.
+
+## 13. Snapshots of the mounted volume
+
+`nxfs_snapshot()` writes back what is dirty, freezes the file system
+(`freeze_super()`, as `fsfreeze` does), calls `nxfs_k_snapshot()`, and thaws it.
+
+- **Why it is frozen.** A page that is dirty has been promised space on the
+  state before the snapshot. A block reserved with `fallocate` belongs to the
+  file alone until then, and the page is written into it without needing space
+  (section 5). After the snapshot the block is shared, and the same write needs
+  a new one. While the volume is frozen no page is dirty and none becomes so, so
+  the promise and the snapshot cannot meet. It also makes the snapshot contain
+  every write that had returned, and every store through a mapping.
+- **Most of the data is written before the freeze**, while the other programs
+  continue. They wait only for what became dirty since, and for the commit.
+- **Lost data:** if the data or the times of some file could not be written, the
+  call fails with `EIO` and creates nothing (`s_wb_err`, as for `syncfs`). This is
+  reported once.
+- **Pinned pages** (section 4.5) can become dirty after the thaw without a promise, as
+  after any other writeback. The snapshot does not have what a device stores there
+  later, and that write needs new blocks.
+- **`ENOSPC`:** one more attempt, after a commit and reclaim outside of the
+  freeze.
+- **`fsfreeze`:** the call waits until the volume is thawed, as any write does.
+- **Deletion** (`nxfs_ioc_delete()`) is an ordinary changing call. The space comes
+  back in steps with the next commits. The mounted and the default subvolume are
+  refused by the core.
+- **The list** is read in groups of 32 with the lock released in between, so
+  that a volume with many snapshots does not block others.

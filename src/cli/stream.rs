@@ -262,6 +262,8 @@ pub(super) fn cmd_send(args: &[String]) -> Result<(), String> {
             if lz4 {
                 req.push("--lz4");
             }
+            #[cfg(target_os = "linux")]
+            module::refuse(dir, "send")?;
             let mut stream = ctl::connect(dir)?;
             ctl::write_request(&mut stream, &req)
                 .map_err(|e| format!("send: write control request: {e}"))?;

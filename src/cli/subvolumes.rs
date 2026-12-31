@@ -135,6 +135,17 @@ pub(super) fn cmd_snapshot(args: &[String]) -> Result<(), String> {
             close(vol)?;
             println!("nxfs: snapshot {name} is subvolume {id}");
         }
+        #[cfg(target_os = "linux")]
+        Target::Mount(dir) if let Some(on) = module::open(dir) => {
+            let id = module::snapshot(&on, name, ro).map_err(|e| match e.raw_os_error() {
+                Some(libc::EIO) => format!(
+                    "snapshot: {e}: data of a file could not be written since the last snapshot \
+                     (see the kernel log). No snapshot was created"
+                ),
+                _ => format!("snapshot: {e}"),
+            })?;
+            println!("nxfs: snapshot {name} is subvolume {id}");
+        }
         Target::Mount(dir) => {
             // The daemon has the kernel write its page cache back first, so
             // the snapshot holds every write that already returned.
@@ -161,6 +172,11 @@ pub(super) fn cmd_subvols(args: &[String]) -> Result<(), String> {
             let def = def.map_err(err)?;
             print!("{}", format_subvols(&list.map_err(err)?, def));
         }
+        #[cfg(target_os = "linux")]
+        Target::Mount(dir) if let Some(on) = module::open(dir) => {
+            let (list, def) = module::list(&on).map_err(|e| format!("subvols: {e}"))?;
+            print!("{}", format_subvols(&list, def));
+        }
         Target::Mount(dir) => {
             let out = ctl::call_simple(dir, &["subvols"])?;
             print!("{out}");
@@ -184,6 +200,22 @@ pub(super) fn cmd_delete_subvol(args: &[String]) -> Result<(), String> {
                 .id;
             with_vol!(vol, v => v.delete_subvol(id)).map_err(err)?;
             close(vol)?;
+        }
+        #[cfg(target_os = "linux")]
+        Target::Mount(dir) if let Some(on) = module::open(dir) => {
+            let (subs, def) = module::list(&on).map_err(|e| format!("delete-subvol: {e}"))?;
+            let sv =
+                resolve_subvol_any(&subs, spec).map_err(|(_, m)| format!("delete-subvol: {m}"))?;
+            let id = sv.id;
+            module::delete(&on, id).map_err(|e| {
+                let why = match e.raw_os_error() {
+                    Some(libc::EBUSY) => "is currently mounted".to_string(),
+                    Some(libc::EINVAL) if id == def => "is the default subvolume".to_string(),
+                    Some(libc::ENOENT) => "is already being deleted".to_string(),
+                    _ => format!("cannot be deleted: {e}"),
+                };
+                format!("delete-subvol: subvolume '{spec}' (id {id}) {why}")
+            })?;
         }
         Target::Mount(dir) => {
             let out = ctl::call_simple(dir, &["delete-subvol", spec.as_str()])?;

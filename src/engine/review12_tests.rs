@@ -1101,3 +1101,41 @@ fn discards_on_request_do_not_keep_a_commit_waiting() {
     assert!(most > 16384 / 2, "{most}");
     clean(&mut v);
 }
+
+/// The list in pieces is the whole list, also beside an item that has no business there,
+/// and a name is free or not whatever else has it.
+#[test]
+fn the_list_of_subvolumes_in_pieces() {
+    let mut v = vol(8192, 1024);
+    for i in 0..40 {
+        v.snapshot(format!("s{i}").as_bytes(), true).unwrap();
+    }
+    let part = v.snapshot(b"part", false).unwrap();
+    let ids: Vec<u64> = v.list_subvols().unwrap().iter().map(|s| s.id).collect();
+    assert_eq!(ids.len(), 42);
+    tamper(&mut v, |v| {
+        for id in [ids[3], ids[20]] {
+            let k = Key::new(id, T_SUBVOL - 1, 0);
+            v.store.insert(ROOT_TREE, k, b"junk").unwrap();
+        }
+        v.edit_subvol(part, |sv| sv.flags = SUBVOL_RECEIVING)
+            .unwrap();
+    });
+    for step in [1, 2, 3, 7, 41, 42, 1000] {
+        let mut got: Vec<u64> = Vec::new();
+        loop {
+            let after = got.last().copied().unwrap_or(0);
+            let l = v.list_subvols_after(after, step).unwrap();
+            got.extend(l.iter().map(|s| s.id));
+            if l.len() < step {
+                break;
+            }
+        }
+        assert_eq!(got, ids[..41], "{step}");
+    }
+    assert_eq!(v.snapshot(b"s39", true), Err(NxfsError::Exist));
+    assert_eq!(v.subvol_by_name(b"part"), Err(NxfsError::NotFound));
+    let new = v.snapshot(b"part", true).unwrap();
+    assert_eq!(v.subvol_by_name(b"part"), Ok(new));
+    assert_eq!(v.subvol_item(part), Err(NxfsError::NotFound));
+}

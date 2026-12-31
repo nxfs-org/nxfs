@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 Vishal Bagade
 
-//! Mounting another subvolume than the default one: by name and by number.
+//! Mounting another subvolume than the default one: by name and by number. Snapshots of the
+//! one that is mounted, the list, and deleting.
 
 use super::*;
 use nxfs::engine::format::FIRST_SUBVOL;
 
 const ENOENT: i32 = 2;
+const EEXIST: i32 = 17;
 /// More than `Volume::subvol_by_name` reads at a time.
 const SNAPSHOTS: u64 = 70;
 
@@ -235,5 +237,231 @@ fn a_mount_by_name_without_memory_says_so() {
         }
         assert!(r.is_ok() || r == Err(-ENOMEM), "{r:?} at {fail_at}");
         assert!(fail_at < 2000, "unexpectedly many allocations");
+    }
+}
+
+fn take(fs: *mut NxfsK, name: &[u8], read_only: bool, at: i64) -> Result<u64, i32> {
+    let mut id = 0;
+    match unsafe { nxfs_k_snapshot(fs, name.as_ptr(), name.len(), read_only, at, 7, &mut id) } {
+        0 => Ok(id),
+        rc => Err(rc),
+    }
+}
+
+fn list_after(fs: *mut NxfsK, after: u64, room: u32) -> Result<(Vec<NxfsKSubvolInfo>, u64), i32> {
+    let (mut count, mut default_id) = (room, 0);
+    let mut out: Vec<NxfsKSubvolInfo> = Vec::with_capacity(room as usize);
+    let rc = unsafe { nxfs_k_subvols(fs, after, out.as_mut_ptr(), &mut count, &mut default_id) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    assert!(count <= room);
+    // SAFETY: the call has written `count` entries.
+    unsafe { out.set_len(count as usize) };
+    Ok((out, default_id))
+}
+
+fn make(fs: *mut NxfsK, name: &[u8], at: i64) -> u64 {
+    let (mut root, mut a) = (NxfsKAttr::default(), NxfsKAttr::default());
+    assert_eq!(unsafe { nxfs_k_root(fs, &mut root) }, 0);
+    let (dir, len) = (root.ino, name.len());
+    let rc = unsafe { nxfs_k_create(fs, dir, name.as_ptr(), len, 0o600, 0, 0, at, 0, &mut a) };
+    assert_eq!(rc, 0);
+    a.ino
+}
+
+/// A snapshot has what was there, is on the device when the call returns, and is listed;
+/// the mount goes on with its own subvolume.
+#[test]
+fn a_snapshot_of_the_mounted_subvolume() {
+    reset_write_hook();
+    let (mut img, ids) = volume_with_snapshots();
+    let fs = try_mount(&mut img, NXFS_K_MNT_DEFER_RECLAIM, ptr::null()).unwrap();
+    make(fs, b"before", 4000);
+    let ro = take(fs, b"mounted-ro", true, 4001).unwrap();
+    // Nothing more is needed for it: this is the device at the moment of the return.
+    let at_once = img.disk.lock().unwrap().clone();
+    make(fs, b"after", 4002);
+    let rw = take(fs, b"mounted-rw", false, 4003).unwrap();
+    assert!(ro > ids[SNAPSHOTS as usize - 1] && rw > ro);
+    assert_eq!(same(fs, ptr::null()), (0, FIRST_SUBVOL));
+    for (name, errno) in [
+        (&b"mounted-ro"[..], EEXIST),
+        (b"s3", EEXIST),
+        (b"", EINVAL),
+        (b"a/b", EINVAL),
+    ] {
+        assert_eq!(take(fs, name, true, 4004), Err(-errno), "{name:?}");
+    }
+
+    // The whole list, in one step and in many.
+    let (all, default_id) = list_after(fs, 0, 1000).unwrap();
+    assert_eq!(
+        (all.len() as u64, default_id),
+        (SNAPSHOTS + 3, FIRST_SUBVOL)
+    );
+    let mut again = Vec::new();
+    loop {
+        let after = again.last().map_or(0, |s: &NxfsKSubvolInfo| s.id);
+        let (some, _) = list_after(fs, after, 7).unwrap();
+        let end = some.len() < 7;
+        again.extend(some);
+        if end {
+            break;
+        }
+    }
+    assert!(again == all);
+    assert_eq!(list_after(fs, 0, 0).unwrap().0.len(), 0);
+    assert_eq!(list_after(fs, rw, 9).unwrap().0.len(), 0);
+    let find = |id| *all.iter().find(|s| s.id == id).unwrap();
+    let (a, b) = (find(ro), find(rw));
+    assert_eq!(&a.name[..a.name_len as usize], b"mounted-ro");
+    assert_eq!((a.flags, b.flags), (SUBVOL_INFO_READ_ONLY, 0));
+    assert_eq!(
+        (a.parent, a.created_sec, a.created_nsec),
+        (FIRST_SUBVOL, 4001, 7)
+    );
+    assert_eq!(unsafe { nxfs_k_umount_clean(fs, 4005, 0) }, 0);
+
+    for (disk, n) in [(at_once, 1), (img.disk.lock().unwrap().clone(), 2)] {
+        let mut v = Volume::mount(disk, false, (4006, 0)).unwrap();
+        let rep = v.check();
+        assert!(rep.ok(), "{:?}", rep.problems);
+        for (id, after) in [(ro, false), (rw, true)].into_iter().take(n) {
+            v.select_subvol(id).unwrap();
+            let root = v.root().unwrap();
+            assert!(v.lookup(root, b"before").is_ok());
+            assert_eq!(v.lookup(root, b"after").is_ok(), after);
+        }
+    }
+}
+
+/// Data that a file had when the snapshot was taken stays as it was, also in blocks that
+/// `fallocate` had reserved, and the check finds every block where it belongs.
+#[test]
+fn writes_after_a_snapshot_do_not_reach_it() {
+    reset_write_hook();
+    let (mut img, _) = volume_with_snapshots();
+    let fs = try_mount(&mut img, NXFS_K_MNT_DEFER_RECLAIM, ptr::null()).unwrap();
+    let f = make(fs, b"data", 4000);
+    let page = nxfs::BLOCK_SIZE;
+    let write = |off: usize, byte: u8, at| {
+        let data = alloc::vec![byte; page];
+        let times = NxfsKSetAttr::default();
+        let none = ptr::null_mut();
+        let (p, len) = (data.as_ptr(), data.len());
+        unsafe { nxfs_k_write(fs, f, off as u64, p, len, &times, 0, at, 0, none) }
+    };
+    let mut a = NxfsKAttr::default();
+    let len = 8 * page as u64;
+    assert_eq!(
+        unsafe { nxfs_k_fallocate(fs, f, 0, 0, len, 4001, 0, &mut a) },
+        0
+    );
+    assert_eq!(write(0, 1, 4002), 0);
+    let reserved = |off| unsafe { nxfs_k_write_is_reserved(fs, f, off, page as u64) };
+    assert_eq!(reserved(page as u64), 1);
+    let snap = take(fs, b"snap", true, 4003).unwrap();
+    // They belong to the snapshot, too: a write needs new ones.
+    assert_eq!(reserved(page as u64), 0);
+    assert_eq!((write(0, 2, 4004), write(page, 3, 4005)), (0, 0));
+    assert_eq!(unsafe { nxfs_k_umount_clean(fs, 4006, 0) }, 0);
+
+    let mut v = Volume::mount(img.disk.lock().unwrap().clone(), false, (4007, 0)).unwrap();
+    let rep = v.check();
+    assert!(rep.ok(), "{:?}", rep.problems);
+    for (id, first, second) in [(FIRST_SUBVOL, 2, 3), (snap, 1, 0)] {
+        v.select_subvol(id).unwrap();
+        let root = v.root().unwrap();
+        let r = v.lookup(root, b"data").unwrap();
+        let mut buf = alloc::vec![9; 2 * page];
+        assert_eq!(v.read_at(r, 0, &mut buf).unwrap(), 2 * page);
+        assert!(buf[..page].iter().all(|&b| b == first), "{id}");
+        assert!(buf[page..].iter().all(|&b| b == second), "{id}");
+    }
+}
+
+/// What is mounted or the default stays; of the others the space comes back with
+/// `nxfs_k_reclaim_step`.
+#[test]
+fn a_subvolume_is_deleted_while_another_is_mounted() {
+    reset_write_hook();
+    let (mut img, ids) = volume_with_snapshots();
+    let which = named(b"s2");
+    let fs = try_mount(&mut img, NXFS_K_MNT_DEFER_RECLAIM, &which).unwrap();
+    let delete = |id, at| unsafe { nxfs_k_delete_subvol(fs, id, at, 0) };
+    assert_eq!(delete(ids[2], 4000), -EBUSY);
+    assert_eq!(delete(FIRST_SUBVOL, 4001), -EINVAL);
+    assert_eq!(delete(ids[SNAPSHOTS as usize - 1] + 9, 4002), -ENOENT);
+    for (i, &id) in ids.iter().enumerate().skip(3) {
+        assert_eq!(delete(id, 4003 + i as i64), 0);
+        assert_eq!(delete(id, 4003 + i as i64), -ENOENT);
+    }
+    let (mut more, mut steps) = (1, 0);
+    while more != 0 {
+        let rc = unsafe { nxfs_k_reclaim_step(fs, 1, 0, 5000, 0, &mut more) };
+        assert_eq!(rc, 0);
+        steps += 1;
+        assert!(steps < 10_000);
+    }
+    let left: Vec<u64> = list_after(fs, 0, 100)
+        .unwrap()
+        .0
+        .iter()
+        .map(|s| s.id)
+        .collect();
+    assert_eq!(left, [FIRST_SUBVOL, ids[0], ids[1], ids[2]]);
+    assert_eq!(unsafe { nxfs_k_umount_clean(fs, 5001, 0) }, 0);
+
+    let ro = try_mount(&mut img, NXFS_K_MNT_RDONLY, ptr::null()).unwrap();
+    assert_eq!(take(ro, b"x", true, 5002), Err(-EROFS));
+    assert_eq!(unsafe { nxfs_k_delete_subvol(ro, ids[0], 5003, 0) }, -EROFS);
+    assert_eq!(list_after(ro, 0, 100).unwrap().0.len(), 4);
+    unsafe { nxfs_k_umount(ro) };
+    let mut v = Volume::mount(img.disk.lock().unwrap().clone(), false, (5004, 0)).unwrap();
+    let rep = v.check();
+    assert!(rep.ok(), "{:?}", rep.problems);
+}
+
+/// Without memory each call says so. After that the volume is as before, or, if a commit
+/// has failed, over.
+#[test]
+fn snapshot_calls_without_memory_say_so() {
+    reset_write_hook();
+    let (img, ids) = volume_with_snapshots();
+    let disk = img.disk.lock().unwrap().clone();
+    for what in 0..3 {
+        for fail_at in 0.. {
+            let mut img = TestImage {
+                disk: Mutex::new(disk.clone()),
+            };
+            let fs = try_mount(&mut img, NXFS_K_MNT_DEFER_RECLAIM, ptr::null()).unwrap();
+            // (Its own memory is not what the test is about.)
+            let mut out: Vec<NxfsKSubvolInfo> = Vec::with_capacity(100);
+            let (mut count, mut def, mut id) = (100, 0, 0);
+            let session = fault_alloc::FaultSession::begin();
+            session.arm_once(fail_at);
+            let rc = match what {
+                0 => unsafe { nxfs_k_snapshot(fs, b"n".as_ptr(), 1, true, 4000, 0, &mut id) },
+                1 => unsafe { nxfs_k_delete_subvol(fs, ids[5], 4000, 0) },
+                _ => unsafe { nxfs_k_subvols(fs, 0, out.as_mut_ptr(), &mut count, &mut def) },
+            };
+            let failed = session.disarm();
+            let over = unsafe { nxfs_k_is_aborted(fs) } != 0;
+            unsafe { nxfs_k_umount(fs) };
+            session.finish();
+            let mut v = Volume::mount(img.disk.into_inner().unwrap(), false, (4001, 0)).unwrap();
+            let rep = v.check();
+            assert!(rep.ok(), "{what} at {fail_at}: {:?}", rep.problems);
+            if failed == 0 {
+                assert_eq!(rc, 0);
+                break;
+            }
+            assert!(
+                rc == 0 || rc == -ENOMEM || over && rc == -EIO,
+                "{what}: {rc} at {fail_at}"
+            );
+            assert!(fail_at < 5000, "unexpectedly many allocations");
+        }
     }
 }

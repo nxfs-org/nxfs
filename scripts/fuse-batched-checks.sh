@@ -2512,11 +2512,10 @@ PY
 
 case_immutable_append() {
     mount_fs "$MNT"
-    python3 -I - "$MNT" "${NXFS_CHECK_ENCRYPTED:-}" "${NXFS_CHECK_OPTS:-}" <<'PY'
+    python3 -I - "$MNT" "${NXFS_CHECK_ENCRYPTED:-}" <<'PY'
 import ctypes, errno, fcntl, os, shutil, stat, struct, subprocess, sys
 
-m, enc, opts = sys.argv[1], bool(sys.argv[2]), sys.argv[3]
-writeback = "writeback" in opts.split(",")
+m, enc = sys.argv[1], bool(sys.argv[2])
 
 GETFLAGS, SETFLAGS = 0x80086601, 0x40086602
 FSGETXATTR, FSSETXATTR = 0x801c581f, 0x401c5820
@@ -2731,8 +2730,7 @@ assert falloc_errno(afd2, 0, 0, 16) == 0
 assert falloc_errno(afd2, FALLOC_KEEP_SIZE, 16, 4096) == 0
 os.close(afd2)
 os.chown(app, -1, -1)
-if not writeback:
-    os.utime(app, None)
+os.utime(app, None)
 
 for fl in (os.O_WRONLY, os.O_RDWR, os.O_RDONLY | os.O_TRUNC, os.O_WRONLY | os.O_APPEND | os.O_TRUNC):
     assert call_errno(os.open, app, fl) == errno.EPERM, hex(fl)

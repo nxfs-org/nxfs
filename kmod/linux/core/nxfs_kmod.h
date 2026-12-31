@@ -167,6 +167,34 @@ int nxfs_k_root(struct nxfs_k *fs, struct nxfs_k_attr *out);
  */
 int nxfs_k_same_subvol(struct nxfs_k *fs, const struct nxfs_k_subvol *subvol,
 		       nxfs_u64_t *id);
+/* A subvolume, as nxfs_ioctl.h gives it to programs (struct nxfs_ioc_subvol). */
+struct nxfs_k_subvol_info {
+	nxfs_u64_t id;
+	nxfs_u64_t parent;
+	nxfs_s64_t created_sec;
+	nxfs_u32_t created_nsec;
+	nxfs_u32_t flags;
+	nxfs_u32_t name_len;
+	nxfs_u32_t reserved;
+	unsigned char name[256];
+};
+/*
+ * Snapshot of the mounted subvolume, committed; @id is its number. No page may
+ * be dirty: what was reserved for it may belong to the snapshot then, too.
+ */
+int nxfs_k_snapshot(struct nxfs_k *fs, const unsigned char *name,
+		    nxfs_size_t name_len, _Bool read_only, nxfs_s64_t sec,
+		    nxfs_u32_t nsec, nxfs_u64_t *id);
+/*
+ * Delete a subvolume; nxfs_k_reclaim_step() frees its space. -EBUSY: it is
+ * mounted. -EINVAL: it is the default one.
+ */
+int nxfs_k_delete_subvol(struct nxfs_k *fs, nxfs_u64_t id, nxfs_s64_t sec,
+			 nxfs_u32_t nsec);
+/* Up to @count subvolumes with numbers above @after; @count: how many. */
+int nxfs_k_subvols(struct nxfs_k *fs, nxfs_u64_t after,
+		   struct nxfs_k_subvol_info *out, nxfs_u32_t *count,
+		   nxfs_u64_t *default_id);
 int nxfs_k_statfs(struct nxfs_k *fs, struct nxfs_k_statfs *out);
 /* The 16 bytes by which users and other programs know the volume. */
 int nxfs_k_public_uuid(struct nxfs_k *fs, unsigned char *out);

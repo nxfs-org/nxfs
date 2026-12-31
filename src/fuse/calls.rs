@@ -37,6 +37,18 @@ pub(super) fn is_late_times(
         && (mtime.is_some() || ctime.is_some())
 }
 
+/// A kernel that keeps the times itself sends "now" for the mtime as a time, the same as
+/// the ctime that it sends with it.
+pub(super) fn asked_mtime(
+    mtime: Option<TimeOrNow>,
+    ctime: Option<SystemTime>,
+) -> Option<TimeOrNow> {
+    match (mtime, ctime) {
+        (Some(TimeOrNow::SpecificTime(m)), Some(c)) if m == c => Some(TimeOrNow::Now),
+        _ => mtime,
+    }
+}
+
 fn set_inode_flags<D: BlockDevice>(
     v: &mut Volume<D>,
     ino: u64,
@@ -229,7 +241,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
         atime: Option<TimeOrNow>,
         mtime: Option<TimeOrNow>,
         ctime: Option<SystemTime>,
-        _fh: Option<u64>,
+        fh: Option<u64>,
         _crtime: Option<SystemTime>,
         _chgtime: Option<SystemTime>,
         _bkuptime: Option<SystemTime>,
@@ -259,15 +271,20 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
             let privs = Arc::clone(&this.privs);
             let res = this.with_vol(Op::Setattr, |v| {
                 let r = inode_of(v, ino)?;
-                let checked = if !late_times {
-                    Some(protected::check_setattr(
-                        v,
-                        r,
-                        mode,
-                        (uid, gid),
-                        size,
-                        (req_atime, req_mtime),
-                    )?)
+                // The kernel sends both times that it kept, and with a new mtime also a
+                // descriptor, because the file was written. Without one it can be
+                // utimensat(2). With the ctime alone it is a chown(2) that changes nothing.
+                let kept = late_times
+                    && req_ctime.is_some()
+                    && match req_mtime {
+                        Some(_) if fh.is_some() => true,
+                        Some(m) => v.getattr_shared(r).map_err(e)?.mtime == stamp(m),
+                        None => false,
+                    };
+                let checked = if !kept {
+                    let times = (req_atime, asked_mtime(req_mtime, req_ctime));
+                    let ids = (uid, gid);
+                    Some(protected::check_setattr(v, r, mode, ids, size, times)?)
                 } else {
                     None
                 };

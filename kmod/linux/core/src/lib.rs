@@ -322,6 +322,26 @@ pub struct NxfsKSubvol {
     pub id: u64,
 }
 
+/// `struct nxfs_k_subvol_info`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NxfsKSubvolInfo {
+    pub id: u64,
+    pub parent: u64,
+    pub created_sec: i64,
+    pub created_nsec: u32,
+    pub flags: u32,
+    pub name_len: u32,
+    pub reserved: u32,
+    pub name: [u8; 256],
+}
+
+const SUBVOL_INFO_READ_ONLY: u32 = 1 << 0;
+const SUBVOL_INFO_ENCRYPTED: u32 = 1 << 1;
+const SUBVOL_INFO_BASIC: u32 = 1 << 2;
+const SUBVOL_INFO_DELETING: u32 = 1 << 3;
+const SUBVOL_INFO_DAMAGED: u32 = 1 << 4;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NxfsKMountOpts {
@@ -364,6 +384,7 @@ pub struct NxfsKXattr {
 const _: () = assert!(core::mem::size_of::<NxfsKAttr>() == 120);
 const _: () = assert!(core::mem::size_of::<NxfsKMountOpts>() == 32);
 const _: () = assert!(core::mem::size_of::<NxfsKSubvol>() == 24);
+const _: () = assert!(core::mem::size_of::<NxfsKSubvolInfo>() == 296);
 const _: () = assert!(core::mem::size_of::<NxfsKSetAttr>() == 72);
 const _: () = assert!(core::mem::size_of::<NxfsKRun>() == 32);
 const _: () = assert!(core::mem::size_of::<Piece>() == 16);
@@ -1122,6 +1143,145 @@ pub unsafe extern "C" fn nxfs_k_same_subvol(
             },
             Err(errno) => errno,
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+/// Take a snapshot of the subvolume that is mounted, and commit it. `id` receives its number.
+/// No page may be dirty: it could count on blocks that belong to the snapshot, too.
+///
+/// # Safety
+/// `fs`, `id` and the `name_len`-byte `name` must be valid for the call.
+pub unsafe extern "C" fn nxfs_k_snapshot(
+    fs: *mut NxfsK,
+    name: *const u8,
+    name_len: usize,
+    read_only: bool,
+    sec: i64,
+    nsec: u32,
+    id: *mut u64,
+) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(errno) => return errno,
+        };
+        let fs = match checked_mut(fs) {
+            Ok(fs) => fs,
+            Err(errno) => return errno,
+        };
+        let id = match checked_mut(id) {
+            Ok(id) => id,
+            Err(errno) => return errno,
+        };
+        let name = match checked_bytes(name, name_len) {
+            Ok(name) => name,
+            Err(errno) => return errno,
+        };
+        if let Err(errno) = prepare_mutation(fs, sec, nsec) {
+            return errno;
+        }
+        let made = fs.volume.snapshot(name, read_only);
+        match made.and_then(|made| fs.volume.commit_batch().map(|()| made)) {
+            Ok(made) => {
+                *id = made;
+                0
+            }
+            Err(err) => linux_errno(err),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+/// Delete subvolume `id`. `nxfs_k_reclaim_step` frees its space. `-EBUSY` if it is mounted,
+/// `-EINVAL` if it is the default one.
+///
+/// # Safety
+/// `fs` must be valid.
+pub unsafe extern "C" fn nxfs_k_delete_subvol(fs: *mut NxfsK, id: u64, sec: i64, nsec: u32) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(errno) => return errno,
+        };
+        let fs = match checked_mut(fs) {
+            Ok(fs) => fs,
+            Err(errno) => return errno,
+        };
+        if let Err(errno) = prepare_mutation(fs, sec, nsec) {
+            return errno;
+        }
+        if id == fs.volume.selected_subvol() || fs.volume.is_subvol_pinned(id) {
+            return -EBUSY;
+        }
+        match fs.volume.delete_subvol_later(id) {
+            Ok(()) => 0,
+            Err(err) => linux_errno(err),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+/// The subvolumes with numbers above `after`, in order: up to `*count` of them. `*count`
+/// receives how many there are in `out`, and `default_id` the number of the default one.
+///
+/// # Safety
+/// `fs`, `count` and `default_id` must be valid, and `out` writable for `*count` entries.
+pub unsafe extern "C" fn nxfs_k_subvols(
+    fs: *mut NxfsK,
+    after: u64,
+    out: *mut NxfsKSubvolInfo,
+    count: *mut u32,
+    default_id: *mut u64,
+) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = AllocCtxGuard::read_only();
+        let fs = match checked_mut(fs) {
+            Ok(fs) => fs,
+            Err(errno) => return errno,
+        };
+        let (count, default_id) = match (checked_mut(count), checked_mut(default_id)) {
+            (Ok(count), Ok(default_id)) => (count, default_id),
+            _ => return -EINVAL,
+        };
+        if out.is_null() && *count != 0 {
+            return -EINVAL;
+        }
+        *default_id = match fs.volume.default_subvol() {
+            Ok(id) => id,
+            Err(err) => return linux_errno(err),
+        };
+        let list = match fs.volume.list_subvols_after(after, *count as usize) {
+            Ok(list) => list,
+            Err(err) => return linux_errno(err),
+        };
+        let mut n = 0;
+        for sv in list.iter().take(*count as usize) {
+            let bit = |on: bool, bit: u32| if on { bit } else { 0 };
+            let mut info = NxfsKSubvolInfo {
+                id: sv.id,
+                parent: sv.parent,
+                created_sec: sv.created.0 as i64,
+                created_nsec: sv.created.1,
+                flags: bit(sv.read_only, SUBVOL_INFO_READ_ONLY)
+                    | bit(sv.encrypted, SUBVOL_INFO_ENCRYPTED)
+                    | bit(sv.basic, SUBVOL_INFO_BASIC)
+                    | bit(sv.deleting, SUBVOL_INFO_DELETING)
+                    | bit(sv.damaged, SUBVOL_INFO_DAMAGED),
+                name_len: 0,
+                reserved: 0,
+                name: [0; 256],
+            };
+            // (The name of a damaged one can have any length.)
+            let len = sv.name.len().min(info.name.len());
+            info.name_len = len as u32;
+            info.name[..len].copy_from_slice(&sv.name[..len]);
+            // SAFETY: `out` has room for `*count` entries, and `n` is below that.
+            unsafe { out.add(n as usize).write(info) };
+            n += 1;
+        }
+        *count = n;
+        0
     })
 }
 

@@ -55,6 +55,7 @@
 #include <linux/writeback.h>
 #include <linux/xattr.h>
 
+#include "nxfs_ioctl.h"
 #include "nxfs_kmod.h"
 #include "nxfs_io.h"
 #include "nxfs_space.h"
@@ -62,6 +63,10 @@
 static_assert(sizeof(struct nxfs_k_attr) == 120);
 static_assert(sizeof(struct nxfs_k_mount_opts) == 32);
 static_assert(sizeof(struct nxfs_k_subvol) == 24);
+static_assert(sizeof(struct nxfs_k_subvol_info) == 296);
+static_assert(sizeof(struct nxfs_ioc_subvol) == 296);
+static_assert(offsetof(struct nxfs_k_subvol_info, name) ==
+	      offsetof(struct nxfs_ioc_subvol, name));
 static_assert(sizeof(struct nxfs_k_setattr) == 72);
 static_assert(sizeof(struct nxfs_k_run) == 32);
 static_assert(sizeof(struct nxfs_k_piece) == 16);
@@ -272,6 +277,8 @@ struct nxfs_sb_info {
 
 	/* Writeback goes on with this run when memory is short. */
 	struct mutex wb_reserve_lock;
+	/* One snapshot at a time: each one freezes the volume. */
+	struct mutex snapshot_lock;
 	struct nxfs_wb_run *wb_reserve;
 
 	/* Single-threaded worker for changing calls & periodic commit/reclaim. */
@@ -4127,7 +4134,8 @@ static vm_fault_t nxfs_page_mkwrite(struct vm_fault *vmf)
 again:
 	filemap_invalidate_lock_shared(mapping);
 	folio_lock(folio);
-	ret = nxfs_check_writable(sb);
+	/* (Again, under the lock: see nxfs_fileattr_set().) */
+	ret = IS_IMMUTABLE(inode) ? -EPERM : nxfs_check_writable(sb);
 	if (ret)
 		goto out_unlock;
 	size = i_size_read(inode);
@@ -5141,11 +5149,13 @@ static int nxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	ret = nxfs_check_writable(sb);
 	if (ret)
 		return ret;
-	/* (The size: with ftruncate(2), of a file that was open before.) */
-	if (IS_IMMUTABLE(inode) ||
-	    (IS_APPEND(inode) &&
-	     (iattr->ia_valid & (ATTR_MODE | ATTR_UID | ATTR_GID |
-				 ATTR_TIMES_SET))))
+	/*
+	 * The VFS lets ftruncate(2) through, of a file that was open before,
+	 * and chown(2) that changes nothing. It has refused all that S_APPEND
+	 * forbids. (ATTR_MODE can still be there: a write to such a file takes
+	 * its setuid bit away.)
+	 */
+	if (IS_IMMUTABLE(inode))
 		return -EPERM;
 	ret = setattr_prepare(idmap, dentry, iattr);
 	if (ret)
@@ -5406,10 +5416,22 @@ static int nxfs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
 		if (ret)
 			return ret;
 	}
-	ret = nxfs_run_using_space(sbi, nxfs_do_set_flags, &args, false);
-	if (!ret)
-		nxfs_arm_after_mutation(sbi);
-	return ret;
+	/* Taking a protection away can be the first step to free space. */
+	ret = nxfs_run_using_space(sbi, nxfs_do_set_flags, &args, !args.set);
+	if (ret)
+		return ret;
+	nxfs_arm_after_mutation(sbi);
+	/*
+	 * A mapping can have stored something meanwhile. Wait for the faults
+	 * that have not seen the flag, and write it back: that makes the pages
+	 * read-only, and the next store fails. (fsync() reports an error.)
+	 */
+	if ((args.set & NXFS_K_INODE_IMMUTABLE) && S_ISREG(inode->i_mode)) {
+		filemap_invalidate_lock(inode->i_mapping);
+		filemap_invalidate_unlock(inode->i_mapping);
+		nxfs_flush_inode(inode);
+	}
+	return 0;
 }
 
 static const struct inode_operations nxfs_dir_iops = {
@@ -5700,6 +5722,196 @@ static int nxfs_trim(struct super_block *sb, struct fstrim_range __user *arg)
 	return copy_to_user(arg, &r, sizeof(r)) ? -EFAULT : 0;
 }
 
+/*
+ * More blocks than a snapshot can need: it copies some hundred leaves of the
+ * extent tree and the nodes above them (Cost::SNAPSHOT in the engine).
+ */
+#define NXFS_SNAPSHOT_ROOM	2048
+
+struct nxfs_snapshot_args {
+	struct nxfs_ioc_snapshot *req;
+	struct timespec64 ts;
+};
+
+static int nxfs_do_snapshot(struct nxfs_sb_info *sbi, void *opaque)
+{
+	struct nxfs_snapshot_args *a = opaque;
+
+	return nxfs_k_snapshot(sbi->core, a->req->name, a->req->name_len,
+			       a->req->flags & NXFS_IOC_READ_ONLY,
+			       a->ts.tv_sec, a->ts.tv_nsec, &a->req->id);
+}
+
+/*
+ * Snapshot of the mounted subvolume, with all that was written before. The
+ * volume is frozen for it. So no page is dirty, and none becomes so: it could
+ * count on blocks that are reserved for its file only until the snapshot is
+ * there (nxfs_write_reserved()), or have less space promised than it needs.
+ */
+static int nxfs_snapshot(struct super_block *sb, struct nxfs_ioc_snapshot *req)
+{
+	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
+	struct nxfs_snapshot_args args = { .req = req };
+	errseq_t since;
+	int ret, err, round;
+
+	if (mutex_lock_interruptible(&sbi->snapshot_lock))
+		return -EINTR;
+	since = errseq_sample(&sb->s_wb_err);
+	for (round = 0;; round++) {
+		/* Most of it while the others go on. */
+		nxfs_flush_all(sb);
+		ret = freeze_super(sb, FREEZE_HOLDER_KERNEL, NULL);
+		if (ret)
+			break;
+		ret = nxfs_check_writable(sb);
+		/*
+		 * Data was lost, now or before, and nobody has asked for the
+		 * error with syncfs() or here: say it once. (-ENOSPC would be
+		 * taken for that of the snapshot.)
+		 */
+		if (!ret && errseq_check_and_advance(&sb->s_wb_err, &since))
+			ret = -EIO;
+		if (!ret) {
+			ktime_get_coarse_real_ts64(&args.ts);
+			ret = nxfs_run_changing(sbi, nxfs_do_snapshot, &args);
+		}
+		err = thaw_super(sb, FREEZE_HOLDER_KERNEL, NULL);
+		if (WARN_ON_ONCE(err) && !ret)
+			ret = err;
+		if (ret != -ENOSPC || round)
+			break;
+		sb_start_write(sb);
+		nxfs_make_room(sbi, NULL, true, NXFS_SNAPSHOT_ROOM);
+		sb_end_write(sb);
+	}
+	mutex_unlock(&sbi->snapshot_lock);
+	return ret;
+}
+
+static int nxfs_ioc_snapshot(struct file *file,
+			     struct nxfs_ioc_snapshot __user *arg)
+{
+	struct nxfs_ioc_snapshot *req;
+	int ret;
+
+	req = memdup_user(arg, sizeof(*req));
+	if (IS_ERR(req))
+		return PTR_ERR(req);
+	ret = -EINVAL;
+	if ((req->flags & ~NXFS_IOC_READ_ONLY) || !req->name_len)
+		goto out;
+	ret = -ENAMETOOLONG;
+	if (req->name_len > NXFS_IOC_NAME_MAX)
+		goto out;
+	/* Not on a mount that is read-only; and it waits for fsfreeze(8). */
+	ret = mnt_want_write_file(file);
+	if (ret)
+		goto out;
+	mnt_drop_write_file(file);
+	ret = nxfs_snapshot(file_inode(file)->i_sb, req);
+	if (!ret && put_user(req->id, &arg->id))
+		ret = -EFAULT;
+out:
+	kfree(req);
+	return ret;
+}
+
+struct nxfs_delete_args {
+	u64 id;
+	struct timespec64 ts;
+};
+
+static int nxfs_do_delete_subvol(struct nxfs_sb_info *sbi, void *opaque)
+{
+	struct nxfs_delete_args *a = opaque;
+
+	return nxfs_k_delete_subvol(sbi->core, a->id, a->ts.tv_sec,
+				    a->ts.tv_nsec);
+}
+
+static int nxfs_ioc_delete(struct file *file,
+			   struct nxfs_ioc_delete __user *arg)
+{
+	struct super_block *sb = file_inode(file)->i_sb;
+	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
+	struct nxfs_delete_args args;
+	struct nxfs_ioc_delete req;
+	int ret;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (req.reserved)
+		return -EINVAL;
+	ret = mnt_want_write_file(file);
+	if (ret)
+		return ret;
+	ret = nxfs_check_writable(sb);
+	if (!ret) {
+		args.id = req.id;
+		ktime_get_coarse_real_ts64(&args.ts);
+		ret = nxfs_run_using_space(sbi, nxfs_do_delete_subvol, &args,
+					   true);
+	}
+	/* Also with "sync": the space does not come back by itself. */
+	if (!ret && sbi->wq)
+		mod_delayed_work(sbi->wq, &sbi->commit_work, 0);
+	mnt_drop_write_file(file);
+	return ret;
+}
+
+/* So many at a time: the core has the lock of the volume for them. */
+#define NXFS_LIST_MAX	32U
+
+static int nxfs_ioc_list(struct super_block *sb,
+			 struct nxfs_ioc_list __user *arg)
+{
+	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
+	struct nxfs_k_subvol_info *info;
+	struct nxfs_ioc_subvol __user *to;
+	struct nxfs_ioc_list req;
+	u32 done = 0, n, want;
+	int ret;
+
+	if (copy_from_user(&req, arg, sizeof(req)))
+		return -EFAULT;
+	if (req.reserved)
+		return -EINVAL;
+	info = kvcalloc(NXFS_LIST_MAX, sizeof(*info), GFP_KERNEL);
+	if (!info)
+		return -ENOMEM;
+	to = u64_to_user_ptr(req.subvols);
+	do {
+		want = min(req.count - done, NXFS_LIST_MAX);
+		n = want;
+		nxfs_lock(sbi);
+		ret = nxfs_k_subvols(sbi->core, req.after, info, &n,
+				     &req.default_id);
+		nxfs_unlock(sbi);
+		if (ret)
+			goto out;
+		if (n && copy_to_user(to + done, info, n * sizeof(*info))) {
+			ret = -EFAULT;
+			goto out;
+		}
+		if (n)
+			req.after = info[n - 1].id;
+		done += n;
+		if (fatal_signal_pending(current)) {
+			ret = -EINTR;
+			goto out;
+		}
+		cond_resched();
+	} while (n == want && done < req.count);
+	req.count = done;
+	req.mounted_id = sbi->subvol;
+	if (copy_to_user(arg, &req, sizeof(req)))
+		ret = -EFAULT;
+out:
+	kvfree(info);
+	return ret;
+}
+
 static long nxfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct super_block *sb = file_inode(file)->i_sb;
@@ -5716,6 +5928,18 @@ static long nxfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (!capable(CAP_SYS_ADMIN))
 			return -EPERM;
 		return nxfs_trim(sb, (struct fstrim_range __user *)arg);
+	case NXFS_IOC_SNAPSHOT:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		return nxfs_ioc_snapshot(file, (void __user *)arg);
+	case NXFS_IOC_DELETE:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		return nxfs_ioc_delete(file, (void __user *)arg);
+	case NXFS_IOC_LIST:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		return nxfs_ioc_list(sb, (void __user *)arg);
 	default:
 		return -ENOTTY;
 	}
@@ -6238,6 +6462,7 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	mutex_init(&sbi->lock);
 	spin_lock_init(&sbi->space.lock);
 	mutex_init(&sbi->wb_reserve_lock);
+	mutex_init(&sbi->snapshot_lock);
 	atomic_set(&sbi->aborted, 0);
 	atomic_set(&sbi->frozen, 0);
 	INIT_DELAYED_WORK(&sbi->commit_work, nxfs_commit_work_fn);

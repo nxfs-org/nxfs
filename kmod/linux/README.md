@@ -131,7 +131,13 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
   the device from then on is compressed. This includes data that is still in memory.
 - `chattr +i` and `chattr +a` (and `-i`, `-a`) for regular files and directories: the
   file cannot be changed, or data and names can only be added. Changing them requires
-  `CAP_LINUX_IMMUTABLE`.
+  `CAP_LINUX_IMMUTABLE`. As with ext4, a descriptor that was opened for writing before
+  `chattr +a` can still overwrite data.
+- Snapshots of the mounted subvolume, and the list and the deletion of subvolumes, with
+  `nxfs snapshot`, `subvols` and `delete-subvol --mount DIR` as root. A snapshot contains
+  every write that had completed before, including those through a mapping. Writers wait
+  while it is created. The calls (`ioctl`) are described in
+  [`shim/nxfs_ioctl.h`](shim/nxfs_ioctl.h) and require `CAP_SYS_ADMIN`.
 - `FIEMAP` (`filefrag`): the place of a file on the device, with the marks for
   compressed, shared, preallocated and inline data. "Shared" includes data that a
   snapshot could still refer to.
@@ -176,7 +182,7 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 | Pools (several devices) | mount: `EOPNOTSUPP` |
 | Encrypted subvolumes | mount: `ENOKEY` |
 | `rw` for a read-only snapshot | mount: `EROFS` (`mount` then mounts it read-only) |
-| Creating and deleting snapshots, send and receive | available only through FUSE and the `nxfs` program |
+| `send`, `receive` and `fsck --online` on a mounted volume | `nxfs` reports an error; they work on the unmounted volume |
 | `rw` on a volume whose newest commit is unusable, or that is read-only | mount: `EROFS` |
 | `fallocate` (`COLLAPSE_RANGE`, `INSERT_RANGE`, `UNSHARE_RANGE`, `NO_HIDE_STALE`, `PUNCH_HOLE` without `KEEP_SIZE`, `PUNCH_HOLE` with `ZERO_RANGE`) | `EOPNOTSUPP` |
 | `FIDEDUPERANGE` | `EOPNOTSUPP` |

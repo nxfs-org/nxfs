@@ -69,6 +69,9 @@ mod features;
 mod format;
 #[path = "cli/members.rs"]
 mod members;
+#[cfg(target_os = "linux")]
+#[path = "cli/module.rs"]
+mod module;
 #[path = "cli/old_data.rs"]
 mod old_data;
 #[path = "cli/output.rs"]
@@ -247,6 +250,8 @@ fn run() -> Result<(), String> {
                 let mount = rest.get(1).map(String::as_str).ok_or_else(|| {
                     format!("nxfs fsck --online requires a mountpoint or control socket\n{USAGE}")
                 })?;
+                #[cfg(target_os = "linux")]
+                module::refuse(mount, "fsck --online")?;
                 let mut stream = ctl::connect(mount)?;
                 ctl::write_request(&mut stream, &["fsck"])
                     .map_err(|e| format!("write control request: {e}"))?;

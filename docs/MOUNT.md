@@ -85,6 +85,9 @@ subvolume and includes every write that had completed beforehand. The space of d
 take some time after a large deletion; other programs are not blocked. `delete-subvol --mount` refuses to delete the
 currently mounted subvolume (`EBUSY`) or the default subvolume (`EINVAL`).
 
+If the kernel module has mounted the volume, `snapshot`, `subvols` and `delete-subvol` work in the same way, but require
+root. `send --mount` and `fsck --online` are not available there. Writers wait while a snapshot is created.
+
 `fsck --online <DIR>` runs a read-only metadata check of the last committed generation on a mounted volume (namespace
 and file data are not checked). It yields to writers and stops cleanly if the volume is unmounted or runs out of space.
 

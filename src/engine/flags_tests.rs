@@ -6,6 +6,7 @@
 
 use alloc::vec;
 
+use super::crypt_store_tests::enc_vol;
 use super::format::BLOCK;
 use super::fs::*;
 use super::fs_tests::{clean, vol};
@@ -98,5 +99,66 @@ fn the_engine_works_on_files_with_flags() {
     v.write_at(f, 0, &vec![7; 4 * BLOCK]).unwrap();
     v.unlink(root, b"f").unwrap();
     v.reclaim(1000).unwrap();
+    clean(&mut v);
+}
+
+/// Without this, a protected file on a full volume could never be deleted.
+#[test]
+fn flags_can_be_changed_on_a_full_volume() {
+    for batched in [false, true] {
+        let mut v = vol(4096, 1024);
+        if batched {
+            v.set_durability(Durability::Batched {
+                max_dirty_nodes: 500,
+            })
+            .unwrap();
+        }
+        let root = v.root().unwrap();
+        let f = v.create(root, b"f", 0o644).unwrap();
+        v.set_file_flags(f, INODE_IMMUTABLE, 0).unwrap();
+        let mut at = 0;
+        let g = v.create(root, b"g", 0o644).unwrap();
+        for len in [64 * BLOCK, BLOCK] {
+            while v.write_at(g, at, &vec![3; len]).is_ok() {
+                at += len as u64;
+            }
+        }
+        let mut n = 0;
+        while v
+            .create(root, &alloc::format!("n{n}").into_bytes(), 0o644)
+            .is_ok()
+        {
+            n += 1;
+        }
+        assert_eq!(v.create(root, b"no", 0o644), Err(NxfsError::NoSpace));
+        for _ in 0..20 {
+            v.set_file_flags(f, INODE_APPEND, INODE_IMMUTABLE).unwrap();
+            v.set_file_flags(f, INODE_IMMUTABLE, INODE_APPEND).unwrap();
+        }
+        v.set_file_flags(f, 0, INODE_IMMUTABLE).unwrap();
+        v.unlink(root, b"f").unwrap();
+        v.sync().unwrap();
+        clean(&mut v);
+    }
+}
+
+#[test]
+fn flags_work_in_an_encrypted_subvolume() {
+    let (mut v, enc, key) = enc_vol(0xd3);
+    let root = v.root().unwrap();
+    let f = v.create(root, b"f", 0o644).unwrap();
+    v.write_at(f, 0, &[5; 2 * BLOCK]).unwrap();
+    let set = INODE_IMMUTABLE | INODE_APPEND;
+    v.set_file_flags(f, set, 0).unwrap();
+    v.set_file_flags(root, INODE_APPEND, 0).unwrap();
+    v.sync().unwrap();
+    let mut v = Volume::mount(v.unmount().unwrap(), false, (9000, 0)).unwrap();
+    v.crypt_unlock(enc, &key).unwrap();
+    v.select_subvol(enc).unwrap();
+    assert_eq!(v.getattr(f).unwrap().flags, set);
+    assert_eq!(v.getattr(root).unwrap().flags, INODE_APPEND);
+    let mut got = [0; 2 * BLOCK];
+    v.read_at(f, 0, &mut got).unwrap();
+    assert_eq!(got, [5; 2 * BLOCK]);
     clean(&mut v);
 }

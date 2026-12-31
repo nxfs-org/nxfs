@@ -4,6 +4,9 @@
 snapshotted, sent and deleted. `nxfs … --mount DIR` is the client. This document is intended for developers of
 other clients. The protocol can change until version 1.0.0.
 
+A volume mounted by the Linux kernel module has no socket. It provides `ioctl` calls instead, see
+[`../kmod/linux/shim/nxfs_ioctl.h`](../kmod/linux/shim/nxfs_ioctl.h).
+
 ## Location
 
 `$XDG_RUNTIME_DIR/nxfs/<id>.sock`, or `/run/nxfs/<id>.sock` for root if the variable is not set. `<id>` is the
