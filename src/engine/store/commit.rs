@@ -87,7 +87,9 @@ impl<D: BlockDevice> Store<D> {
     /// The extent item whose range contains `block`, or the last one before it.
     pub fn extent_containing(&mut self, block: u64) -> Result<(Key, Vec<u8>)> {
         let k = Key::new(block, T_EXTENT, u64::MAX);
-        let (fk, fv) = self.seek_le(EXTENT_TREE, &k)?.ok_or(NxfsError::Corrupted)?;
+        let root = self.own_root(EXTENT_TREE)?;
+        let hit = self.seek_le_in(EXTENT_TREE, root, &k)?;
+        let (fk, fv) = hit.ok_or(NxfsError::Corrupted)?;
         if fk.ty != T_EXTENT {
             return Err(NxfsError::Corrupted);
         }
@@ -106,7 +108,7 @@ impl<D: BlockDevice> Store<D> {
             let allocs = core::mem::take(&mut self.txn()?.pending_alloc);
             self.txn()?.pending_alloc_index = PendingAllocIndex::default();
             let mut frees = core::mem::take(&mut self.txn()?.pending_free);
-            frees.sort_unstable();
+            sort::sort(&mut frees);
             let mut changed = !allocs.is_empty() || !frees.is_empty();
             #[cfg(test)]
             self.test_check_full("settle");
@@ -406,7 +408,7 @@ impl<D: BlockDevice> Store<D> {
     /// The commit after `settle`: the reserve check, node writes, flush,
     /// slot, then the discards and cache of a durable commit.
     #[inline(never)]
-    pub(super) fn commit_taken(&mut self, mut t: Txn, time: (u64, u32)) -> Result<()> {
+    pub(super) fn commit_taken(&mut self, mut t: Box<Txn>, time: (u64, u32)) -> Result<()> {
         self.commit_taken_inner(&mut t, time)?;
         let tgen = t.tgen;
         let root = *t.roots.get(&ROOT_TREE).unwrap_or(&self.committed.root_tree);
@@ -432,7 +434,7 @@ impl<D: BlockDevice> Store<D> {
         // Nodes just written are clean now.
         self.nc.get_mut().free_room();
         self.record_commit_for_pin(&t.allocated, &t.pinned);
-        let Txn { dirty, pinned, .. } = t;
+        let Txn { dirty, pinned, .. } = *t;
         for (b, dn) in dirty {
             let n = &dn.node;
             let origin = Origin {
@@ -518,7 +520,7 @@ impl<D: BlockDevice> Store<D> {
     /// removing each range from `undiscarded` and `deferred_all` only after
     /// the device discard call returns. Advisory discard: an error never
     /// fails anything.
-    pub(super) fn discard_some(&mut self, budget: &mut usize) {
+    fn discard_some(&mut self, budget: &mut usize) {
         self.let_go(budget, self.discards == Discards::InCommit);
     }
 
@@ -528,23 +530,27 @@ impl<D: BlockDevice> Store<D> {
             let Some((&a, &e)) = self.undiscarded.0.first_key_value() else {
                 break;
             };
-            let len = e - a;
             if tell {
                 self.discard_unused(a, e);
             }
-            self.undiscarded.0.remove(&a);
-            self.deferred_all.remove(a, len);
-            self.not_full(a, len);
-            for (_, r) in &self.deferred {
-                let mut s = a;
-                while let Some((oa, oe)) = r.first_overlap(s, e) {
-                    let lo = oa.max(a);
-                    let hi = oe.min(e);
-                    self.deferred_all.insert(lo, hi - lo);
-                    s = hi;
-                }
-            }
+            self.usable_again(a, e);
             *budget -= 1;
+        }
+    }
+
+    /// `[a, e)` of `undiscarded` waits no longer.
+    fn usable_again(&mut self, a: u64, e: u64) {
+        self.undiscarded.0.remove(&a);
+        self.deferred_all.remove(a, e - a);
+        self.not_full(a, e - a);
+        for (_, r) in &self.deferred {
+            let mut s = a;
+            while let Some((oa, oe)) = r.first_overlap(s, e) {
+                let lo = oa.max(a);
+                let hi = oe.min(e);
+                self.deferred_all.insert(lo, hi - lo);
+                s = hi;
+            }
         }
     }
 
@@ -563,11 +569,14 @@ impl<D: BlockDevice> Store<D> {
 
     #[inline(never)]
     fn discard_uncovered(&mut self, a: u64, e: u64) {
+        let Ok(root) = self.own_root(EXTENT_TREE) else {
+            return;
+        };
         let mut s = a;
         // An extent that starts before `a` may reach into the range.
         let mut k = Key::new(a, T_EXTENT, 0);
         loop {
-            match prev_key(k).map(|p| self.seek_le_shared(EXTENT_TREE, &p)) {
+            match prev_key(k).map(|p| self.seek_le_in(EXTENT_TREE, root, &p)) {
                 Some(Ok(Some((fk, _)))) if fk.ty == T_EXTENT => {
                     s = s.max(fk.objectid.saturating_add(fk.offset));
                     break;
@@ -579,7 +588,7 @@ impl<D: BlockDevice> Store<D> {
         }
         let mut k = Key::new(a, T_EXTENT, 0);
         while s < e {
-            let next = match self.first_in_shared(EXTENT_TREE, &k, &Key::new(e, 0, 0)) {
+            let next = match self.first_in_root(EXTENT_TREE, root, &k, &Key::new(e, 0, 0)) {
                 Ok(Some((fk, _))) => fk,
                 Ok(None) => break,
                 Err(_) => return,
@@ -635,11 +644,19 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
-    /// Discard every pending range in `undiscarded` without a cap (used under
-    /// space pressure before failing with `NoSpace`).
-    pub(super) fn drain_undiscarded(&mut self) {
-        let mut unlimited = usize::MAX;
-        self.discard_some(&mut unlimited);
+    /// Space is short, in the middle of a change: what waits for a discard can be used
+    /// again, and with `oldest`, what the oldest of the held-back commits has freed.
+    /// The device is not told: it soon gets new data there, and the walk that looks for
+    /// what is really free would need 2 KiB more of a stack that is nearly used up.
+    pub(super) fn use_held_back(&mut self, oldest: bool) {
+        for pop in [false, true] {
+            if pop && oldest {
+                self.pop_oldest_deferred();
+            }
+            while let Some((&a, &e)) = self.undiscarded.0.first_key_value() {
+                self.usable_again(a, e);
+            }
+        }
     }
 
     /// Release what commit `newest - 3` or one before it freed, now that `newest`
@@ -686,15 +703,19 @@ impl<D: BlockDevice> Store<D> {
     /// Move the oldest deferred frees out of the ring hold and discard up to
     /// `*budget` ranges. Excess ranges stay in `undiscarded` and
     /// `deferred_all` (unallocatable until discarded).
-    pub(super) fn release_oldest_deferred(&mut self, budget: &mut usize) {
+    fn release_oldest_deferred(&mut self, budget: &mut usize) {
         self.discard_some(budget);
+        self.pop_oldest_deferred();
+        self.discard_some(budget);
+    }
+
+    fn pop_oldest_deferred(&mut self) {
         let Some((_, set)) = self.deferred.pop_front() else {
             return;
         };
         for (&a, &e) in &set.0 {
             self.release_deferred_range(a, e);
         }
-        self.discard_some(budget);
     }
 
     /// Drop the deferred record without discarding: the end of a session,
@@ -740,6 +761,12 @@ impl<D: BlockDevice> Store<D> {
         let uuid = self.label.volume_uuid;
         let mut older: Vec<CommitSlot> = Vec::new();
         let mut buf = try_boxed_zero_block()?;
+        if but_no_mem(self.load_groups())?.is_none() {
+            // Nothing tells which of their blocks are free. Without the groups no change
+            // is possible; but they may be there again the next time they are read.
+            self.not_renewed();
+            return Ok(());
+        }
         for i in 0..RING_SLOTS {
             for ring in 0..self.rings() {
                 let read = self.read_ring(ring, i, &mut buf);
@@ -756,7 +783,7 @@ impl<D: BlockDevice> Store<D> {
         }
         // Newest first: a block a newer slot uses stays held as long as
         // that slot is in the ring.
-        older.sort_by_key(|sl| core::cmp::Reverse(sl.generation));
+        sort::sort_by_key(&mut older, |sl| core::cmp::Reverse(sl.generation));
         let mut all = RangeSet::default();
         let mut sets = VecDeque::new();
         // The walk's lookups need only a few nodes at a time: it adds at
@@ -997,7 +1024,7 @@ impl Part {
 /// The nodes of subvolume and tag trees that this commit wrote, with their CRCs:
 /// put these into their extent items, which are all new.
 fn put_node_crcs(t: &mut Txn, mut nodes: Vec<(u64, u32)>) -> Result<()> {
-    nodes.sort_unstable();
+    sort::sort(&mut nodes);
     let tgen = t.tgen;
     let mut done = 0;
     for (_, dn) in t

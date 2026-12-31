@@ -436,6 +436,12 @@ impl<D: BlockDevice> Store<D> {
         Ok(())
     }
 
+    /// The item of a group.
+    fn group_item(&self, key: &Key) -> Result<Vec<u8>> {
+        let item = self.get_in(GROUP_TREE, self.own_root(GROUP_TREE)?, key)?;
+        item.ok_or(NxfsError::Corrupted)
+    }
+
     /// `kind_used` from the groups: the blocks of each kind that nobody can get.
     /// These are also the free ones in a closed group and all of one whose item
     /// cannot be used.
@@ -504,9 +510,17 @@ impl<D: BlockDevice> Store<D> {
         Ok(end.filter(|end| group.is_some_and(|g| *end <= g)))
     }
 
-    /// The group that holds `block`, with its bits.
+    /// The groups are read when a transaction begins and before the older slots are
+    /// protected. What is called deep inside of these must not start another walk of a
+    /// tree: the stack of a kernel thread has no room for that.
+    fn need_groups(&self) -> Result<()> {
+        debug_assert!(self.groups.is_some());
+        self.groups.as_ref().map(|_| ()).ok_or(NxfsError::Invalid)
+    }
+
+    /// The group that holds `block`, with its bits (`need_groups`).
     pub(super) fn open_group(&mut self, block: u64) -> Result<&Group> {
-        self.load_groups()?;
+        self.need_groups()?;
         let g = self.group_at(block).ok_or(NxfsError::Corrupted)?;
         let start = g.start;
         if g.bits.is_empty() {
@@ -621,7 +635,7 @@ impl<D: BlockDevice> Store<D> {
         end: u64,
         steps: &mut u32,
     ) -> Result<Option<(u64, u64)>> {
-        self.load_groups()?;
+        self.need_groups()?;
         let mut at = at;
         while at < end {
             let next = |g: &Self| {
@@ -682,7 +696,7 @@ impl<D: BlockDevice> Store<D> {
                 out.extend(g.valid_bitmaps(size).filter(|x| (from..to).contains(&x.0)));
             }
         }
-        out.sort_unstable();
+        sort::sort(&mut out);
         Ok(out)
     }
 
@@ -871,7 +885,7 @@ impl<D: BlockDevice> Store<D> {
                 any = true;
                 let len = self.group_at(start).ok_or(NxfsError::Corrupted)?.len;
                 let key = Key::new(start, T_GROUP, len);
-                let v = self.get(GROUP_TREE, &key)?.ok_or(NxfsError::Corrupted)?;
+                let v = self.group_item(&key)?;
                 self.insert(GROUP_TREE, key, &v)?;
             }
         }
@@ -885,7 +899,7 @@ impl<D: BlockDevice> Store<D> {
         len: u64,
         out: &mut BTreeSet<u64>,
     ) -> Result<()> {
-        self.load_groups()?;
+        self.need_groups()?;
         let mut at = start;
         while at < start + len {
             let g = self.group_at(at).ok_or(NxfsError::Corrupted)?;
@@ -921,7 +935,7 @@ impl<D: BlockDevice> Store<D> {
             let (new, n) = self.new_group(start)?;
             uncounted += n;
             let key = Key::new(start, T_GROUP, len);
-            let mut v = self.get(GROUP_TREE, &key)?.ok_or(NxfsError::Corrupted)?;
+            let mut v = self.group_item(&key)?;
             GroupMut::over(&mut v)
                 .map_err(|_| NxfsError::Corrupted)?
                 .set_used(new.used)

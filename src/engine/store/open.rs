@@ -107,7 +107,7 @@ fn read_rings<D: BlockDevice>(dev: &D, label: &Label) -> Result<Rings> {
             try_push(&mut ends, s.total)?;
         }
     }
-    ends.sort_unstable();
+    sort::sort(&mut ends);
     ends.dedup();
     // (An end that this device does not have: the slot is refused later.)
     ends.retain(|end| (MIN_TOTAL_BLOCKS..=device).contains(end));
@@ -118,8 +118,7 @@ fn read_rings<D: BlockDevice>(dev: &D, label: &Label) -> Result<Rings> {
         read_ring(dev, uuid, from, Some(end), &mut r.slots, &mut unread)?;
         try_push(&mut in_b, (end, unread))?;
     }
-    r.slots
-        .sort_unstable_by_key(|s| core::cmp::Reverse((s.generation, s.id)));
+    sort::sort_by_key(&mut r.slots, |s| core::cmp::Reverse((s.generation, s.id)));
     // Where the next commits would stand (step 4). An older slot in one of the
     // rings, or a place that was never used, shows that no newer commit was
     // finished there, and then none after it either.

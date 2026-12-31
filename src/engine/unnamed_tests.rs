@@ -104,14 +104,59 @@ fn a_file_without_a_name_gets_one() {
     }
 }
 
+/// What is preallocated behind the end stays with the file when it gets a name.
+#[test]
+fn a_new_name_keeps_what_fallocate_has_reserved() {
+    for batched in [false, true] {
+        for tail in [false, true] {
+            let mut v = vol(16_384, 2048);
+            if batched {
+                v.set_durability(BATCHED).unwrap();
+            }
+            let root = v.root().unwrap();
+            let f = unnamed(&mut v, 3 * B);
+            if tail {
+                // Extents that a truncate leaves there, more than one step frees.
+                for fb in 0..1200 {
+                    v.write_at(f, (100 + 2 * fb) * B, &[9; BLOCK]).unwrap();
+                }
+                v.sync().unwrap();
+                v.truncate(f, 3 * B).unwrap();
+            }
+            v.fallocate(f, FALLOC_KEEP_SIZE, 10 * B, 8 * B).unwrap();
+            v.link_unnamed(f, root, b"f").unwrap();
+            v.release(f).unwrap();
+            for _ in 0..2 {
+                v.sync().unwrap();
+                v.reclaim(u64::MAX).unwrap();
+                clean(&mut v);
+                let mut at = 10 * B;
+                while let Some(run) = v.next_run(f, at.max(3 * B)).unwrap() {
+                    assert!(run.start == at && run.unwritten, "{run:?}");
+                    at += run.len;
+                }
+                assert_eq!(at, 18 * B, "the space is gone");
+                // Growing over it does not take it either.
+                v.truncate(f, 12 * B).unwrap();
+            }
+            let mut got = vec![1; 9 * BLOCK];
+            assert_eq!(v.read_at(f, 3 * B, &mut got), Ok(9 * BLOCK));
+            assert!(got.iter().all(|&x| x == 0));
+        }
+    }
+}
+
 /// What a truncate has left behind the end is still freed, and never read.
 #[test]
-fn a_new_name_keeps_the_mark_for_the_tail() {
-    let mut v = vol(4096, 1024);
+fn a_new_name_does_not_show_what_a_truncate_has_left() {
+    let mut v = vol(16_384, 2048);
     let root = v.root().unwrap();
     let before = v.statfs().1;
     let f = unnamed(&mut v, 3 * B);
-    v.fallocate(f, FALLOC_KEEP_SIZE, 10 * B, 8 * B).unwrap();
+    for fb in 0..1200 {
+        v.write_at(f, (3 + 2 * fb) * B, &[9; BLOCK]).unwrap();
+    }
+    v.truncate(f, 3 * B).unwrap();
     v.link_unnamed(f, root, b"f").unwrap();
     v.release(f).unwrap();
     clean(&mut v);

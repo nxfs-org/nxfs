@@ -27,9 +27,11 @@ impl<D: BlockDevice> Volume<D> {
                 if !unnamed || !v.open.contains_key(&r.ino) {
                     return Err(NxfsError::NotFound);
                 }
-                // From now on the mark means what is behind the end of the file.
-                let eof = i.size.div_ceil(BLOCK as u64);
-                if v.next_extent(r.ino, eof, u64::MAX)?.is_none() {
+                // From now on the mark means what a truncate has left behind the end. (What
+                // is preallocated there came after it: `fallocate` frees a tail first. Only a
+                // truncate that had more to free than one step may, all of it preallocated,
+                // leaves some of that: it stays with the file, as after KEEP_SIZE.)
+                if v.tail_items(r.ino, &i, u64::MAX)? == 0 {
                     v.store.mark_clear(v.store.selected(), r.ino)?;
                 }
             }

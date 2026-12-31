@@ -268,6 +268,38 @@ echo SHUTDOWN-OK' "$1/a.img"
   detail="with everything, with the names, with nothing"
 }
 
+# The device is taken away under the mount: reads and changes fail, also of what is in
+# the cache, and nothing hangs. The kernel writes everything before, as this removal is
+# an orderly one. With the device back, a new mount has it.
+device_gone() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 32768 --force --lz4 > /dev/null
+  run_guest "$1" 'head -c 3000000 /dev/urandom > /tmp/r
+dev=$(basename $(readlink -f /sys/block/vda/device))
+for how in ro rw; do
+  [ $how = ro ] || rw commit=60
+  [ $how = rw ] || { rw; cp /tmp/r $N/first; um; mount -t nxfs -o ro /dev/vda $N; }
+  [ $how = ro ] || { cp /tmp/r $N/new; mkdir $N/dir; }
+  exec 3< $N/first
+  head -c 5000 <&3 | cmp - /tmp/r -n 5000 || fail "$how: read before"
+  echo $dev > /sys/bus/virtio/drivers/virtio_blk/unbind || fail unbind
+  cat <&3 > /dev/null 2>&1 && fail "$how: an open file was read"
+  exec 3<&-
+  cat $N/first > /dev/null 2>&1 && fail "$how: a file was read"
+  sync $N/first 2> /dev/null && fail "$how: fsync after it"
+  mkdir $N/more 2> /dev/null && fail "$how: a change after it"
+  { echo x >> $N/first; } 2> /dev/null && fail "$how: a write after it"
+  sync; um
+  echo $dev > /sys/bus/virtio/drivers/virtio_blk/bind || fail bind
+  while [ ! -b /dev/vda ]; do usleep 100000; done
+done
+rw; for f in first new; do cmp /tmp/r $N/$f || fail "$f"; done
+[ -d $N/dir ] || fail "the new folder"
+um; echo GONE-OK' "$1/a.img"
+  want "$1" GONE-OK
+  fsck_clean "$1" "$1/a.img"
+  detail="read-only and read-write, then back again"
+}
+
 # With POSIX ACLs the VFS leaves the umask to the file system.
 umask_applied() { # CASEDIR
   "$nxfs" mkfs "$1/a.img" 4096 --force --lz4 > /dev/null
@@ -468,6 +500,8 @@ run_case 02-workload-discard workload 2 commit=5,discard
 # Memory too short for copies of the blocks: they are written from the caller's.
 run_case 02-workload-no-copy workload 3 commit=1 fail_copy_every=1
 run_case 02-workload-few-copies workload 4 commit=1 fail_copy_every=3
+# All I/O and all allocations of the core on a worker, as with little stack left.
+run_case 02-workload-low-stack workload 6 commit=1 low_stack=1
 run_case 02-workload-compressed workload 5 commit=1 compressed
 run_case 03-semantics semantics
 run_case 04-concurrent concurrent
@@ -491,6 +525,7 @@ run_case 27-odd-size odd_size
 run_case 28-lost-write lost_write
 run_case 29-later-flag later_flag
 run_case 30-shutdown shutdown
+run_case 31-device-gone device_gone
 if have_fsx; then # with mappings: run-rw-mmap.sh
   run_case 10-fsx fsx 1 "-W -l 400000 -o 60000"
   run_case 12-fsx-busy fsx 3 "-W -l 300000 -o 50000" busy

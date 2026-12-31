@@ -13,6 +13,7 @@ use super::fs_tests::{clean, vol};
 use super::pool::Pool;
 use super::pool_test_help::*;
 use super::store::{BackRef, EXT_META, ExtentItem, RangeSet};
+use crate::error::NxfsError;
 use crate::storage::{BlockDevice, MemoryDisk};
 
 const T: (u64, u32) = (5, 0);
@@ -206,6 +207,30 @@ fn the_nodes_of_the_older_slot_are_held_after_a_mount() {
         assert!(held.contains_any(n.0, n.0 + 1), "{n:?}");
     }
     clean(&mut v);
+}
+
+/// A leaf of the group tree is damaged: nothing tells which blocks of the older commits
+/// are free. They could not be held, so nothing is changed: the volume can only be read.
+#[test]
+fn a_mount_with_a_damaged_leaf_of_groups_can_only_be_read() {
+    let mut v = vol(256 * 120, 256);
+    fill(&mut v, 60);
+    let root = v.root().unwrap();
+    let f = v.lookup(root, b"f8").unwrap();
+    v.write_at(f, 0, &[0x77; 5 * BLOCK]).unwrap();
+    v.sync().unwrap();
+    let all = super::repair_lost_tests::leaves(&mut v, GROUP_TREE);
+    assert!(all.len() > 1);
+    let last = all.last().unwrap().0;
+    let mut dev = v.into_dev();
+    dev.write_block(last, &[0x33; BLOCK]).unwrap();
+    let mut v = Volume::mount(dev, false, T).unwrap();
+    assert!(v.is_read_only());
+    let mut got = [0; 5 * BLOCK];
+    assert_eq!(v.read_at(f, 0, &mut got).unwrap(), got.len());
+    assert!(got.iter().all(|&b| b == 0x77));
+    assert_eq!(v.create(root, b"new", 0o644).err(), Some(NxfsError::Io));
+    assert!(!v.check().ok());
 }
 
 /// Overwrite `block` on the first `copies` members that have it.

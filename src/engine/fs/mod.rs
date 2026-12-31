@@ -736,7 +736,7 @@ mod subvol;
 pub use subvol::SubvolInfo;
 mod xattr;
 use super::ncache::Cell;
-use super::store::{BackRef, COMMIT_MIN_FREES, CommitBudget, Mapping, RangeSet, Store};
+use super::store::{BackRef, COMMIT_MIN_FREES, CommitBudget, Mapping, RangeSet, SavePoint, Store};
 pub use super::store::{Class, Cost, Discards};
 pub use super::store::{Needs, WhyReadOnly, required_features};
 use crate::storage::{BlockDevice, crc32c};

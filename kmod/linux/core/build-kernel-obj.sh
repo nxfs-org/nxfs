@@ -105,4 +105,20 @@ if [ -n "$frames" ]; then
   echo "$frames" >&2
   exit 1
 fi
+# The sorts of the standard library recurse: with many items they use the stack up
+# (src/engine/sort.rs is there instead).
+sorts=$(nm "$out" | grep -E '4core5slice4sort.*(quicksort|driftsort|ipnsort)' || true)
+if [ -n "$sorts" ]; then
+  echo "kernel object check failed: sorts that recurse:" >&2
+  echo "$sorts" >&2
+  exit 1
+fi
+# And the deepest path of calls has to fit.
+if command -v python3 > /dev/null; then
+  if ! depth=$(python3 -I "$here/stack-depth.py" "$out"); then
+    echo "kernel object check failed: deep paths of calls:" >&2
+    echo "$depth" >&2
+    exit 1
+  fi
+fi
 echo "ok: $out ($(stat -c %s "$out") bytes); undefined: $(nm -u "$out" | awk '{print $2}' | tr '\n' ' ')"

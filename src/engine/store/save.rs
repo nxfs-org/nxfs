@@ -22,7 +22,7 @@ impl<D: BlockDevice> Store<D> {
     pub(crate) fn test_full_savepoint(&self) -> Option<TestFullSavePoint> {
         self.txn.as_ref().map(|txn| {
             debug_assert!(txn.undo.is_none());
-            TestFullSavePoint(txn.clone(), self.dev.txn_mark())
+            TestFullSavePoint((**txn).clone(), self.dev.txn_mark())
         })
     }
 
@@ -38,7 +38,7 @@ impl<D: BlockDevice> Store<D> {
             .map(|txn| txn.new_chunks)
             .unwrap_or_default();
         self.drop_new_chunks(&made, &sp.0.new_chunks);
-        self.txn = Some(sp.0);
+        self.txn = Some(Box::new(sp.0));
         self.dev.txn_rollback_to(sp.1);
         self.forget_full();
         self.rebuild_zones();

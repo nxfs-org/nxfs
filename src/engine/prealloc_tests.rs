@@ -8,6 +8,7 @@ use alloc::vec;
 use super::format::*;
 use super::fs::*;
 use super::fs_tests::{clean, vol};
+use super::store::{Class, Cost};
 use crate::error::NxfsError;
 use crate::storage::{BlockDevice, MemoryDisk};
 
@@ -588,6 +589,28 @@ fn next_run_tells_shared_blocks_from_others() {
     assert!(after[1..].iter().all(|r| r.shared));
     runs_hold_the_data(&mut v, f);
     clean(&mut v);
+}
+
+/// An extent that a truncate could not cut ends at the end of the file.
+#[test]
+fn next_run_ends_where_the_file_ends() {
+    let mut v = vol(4096, 1024);
+    let root = v.root().unwrap();
+    let f = v.create(root, b"f", 0o644).unwrap();
+    v.write_at(f, 0, &vec![3; 10 * BLOCK]).unwrap();
+    v.sync().unwrap();
+    // As `truncate_setattr` leaves it when there is no room to cut the extent.
+    v.grouped(Class::Adding, Cost::items(4, 1), |v| {
+        let mut i = v.inode(f.ino)?;
+        i.size = B + 5;
+        v.store.mark_set(v.store.selected(), f.ino)?;
+        v.put_inode(f.ino, &mut i)
+    })
+    .unwrap();
+    let all = runs(&mut v, f);
+    assert_eq!(all.len(), 1);
+    assert_eq!((all[0].start, all[0].len), (0, 2 * B));
+    assert_eq!(v.next_run(f, 2 * B).unwrap(), None);
 }
 
 #[test]

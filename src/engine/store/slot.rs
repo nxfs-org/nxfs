@@ -661,7 +661,7 @@ impl<D: BlockDevice> Store<D> {
                 }
             }
         }
-        gens.sort_unstable();
+        sort::sort(&mut gens);
         gens.dedup();
         gens
     }

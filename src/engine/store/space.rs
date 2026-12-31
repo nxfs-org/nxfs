@@ -37,14 +37,14 @@ impl<D: BlockDevice> Store<D> {
                         }
                     }
                 }
-                // Space is tight: first finish any pending discards whose
-                // ring hold has already ended, then give up the oldest
+                // Space is tight: first use what only waits for a discard,
+                // its ring hold has already ended, then give up the oldest
                 // deferred frees (and with them the deepest older-slot
                 // fallback) before failing.
                 // (Not for a run that must be in one piece: its caller has
                 // another way, and the space may be there in pieces.)
                 Err(NxfsError::NoSpace) if min == 1 && !self.undiscarded.is_empty() => {
-                    self.drain_undiscarded();
+                    self.use_held_back(false);
                 }
                 // Give up an online-check pin before dipping into the 4-commit
                 // crash recovery ring (`deferred`), so full-volume writes and
@@ -56,8 +56,7 @@ impl<D: BlockDevice> Store<D> {
                     self.revoke_check_pin(check_pin::CheckAbort::NoSpace);
                 }
                 Err(NxfsError::NoSpace) if min == 1 && !self.deferred.is_empty() => {
-                    let mut unlimited = usize::MAX;
-                    self.release_oldest_deferred(&mut unlimited);
+                    self.use_held_back(true);
                 }
                 r => return r,
             }
@@ -453,7 +452,7 @@ impl<D: BlockDevice> Store<D> {
     /// Repair: give the extent at `k` the fields of `item`.
     pub(crate) fn set_extent_item(&mut self, k: &Key, item: &ExtentItem) -> Result<()> {
         let mut v = item.encode();
-        if let Some(old) = self.get(EXTENT_TREE, k)?
+        if let Some(old) = self.get_in(EXTENT_TREE, self.own_root(EXTENT_TREE)?, k)?
             && old.len() == v.len()
         {
             v = old;

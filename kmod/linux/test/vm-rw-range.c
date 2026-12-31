@@ -943,13 +943,14 @@ static void test_full_space(const char *dir)
 /*
  * Single pages of a large reservation on a full volume, until the reserve for
  * tree nodes is used up. A page that write() has accepted is there, whoever else
- * calls fsync(); one that it has refused leaves nothing behind.
+ * calls fsync(); one that it has refused leaves nothing behind. Some of the writes
+ * are of two pages, with O_DIRECT: the first can be accepted without the second.
  */
 static void test_reserved(const char *dir)
 {
 	static unsigned char buf[8 * PAGE], got[PAGE], state[RESERVED];
 	char p[PATH_MAX], q[PATH_MAX];
-	int fd, fill, i, at = 0, accepted = 0, refused = 0;
+	int fd, dfd, fill, i, k, at = 0, accepted = 0, refused = 0, part = 0;
 	loff_t from = 0, to = 0;
 	volatile int *stop;
 	struct stat st;
@@ -963,6 +964,7 @@ static void test_reserved(const char *dir)
 	CHECK(!fallocate(fd, 0, 0, (off_t)RESERVED * PAGE), "reserve");
 	CHECK(!fallocate(fd, FALLOC_FL_KEEP_SIZE, (off_t)RESERVED * PAGE,
 			 64 * PAGE), "reserve behind the end");
+	dfd = open_ok(p, O_RDWR | O_DIRECT);
 	path_to(q, dir, "filler");
 	fill = open_ok(q, O_CREAT | O_TRUNC | O_RDWR);
 	for (i = 0; !fallocate(fill, 0, (off_t)i * 8 * PAGE, 8 * PAGE); i++)
@@ -985,17 +987,25 @@ static void test_reserved(const char *dir)
 	}
 	CHECK(child > 0, "fork");
 	for (i = 0; i < RESERVED / 2; i++) {
+		int pages = i % 2 ? 2 : 1;
 		ssize_t n;
 
 		/* (Every even page once: 3571 is a prime.) */
 		at = (int)((long)i * 3571 % (RESERVED / 2)) * 2;
-		memset(buf, 1 + at % 251, PAGE);
-		n = pwrite(fd, buf, PAGE, (off_t)at * PAGE);
-		CHECK(n == PAGE || (n < 0 && errno == ENOSPC), "write %d", at);
-		state[at] = n == PAGE ? 1 : 2;
-		accepted += n == PAGE;
-		refused += n != PAGE;
+		for (k = 0; k < pages; k++)
+			memset(buf + k * PAGE, 1 + (at + k) % 251, PAGE);
+		n = pwrite(pages == 2 ? dfd : fd, buf, pages * PAGE,
+			   (off_t)at * PAGE);
+		CHECK((n > 0 && n <= pages * PAGE && n % PAGE == 0) ||
+		      (n < 0 && errno == ENOSPC), "write %d", at);
+		for (k = 0; k < pages; k++) {
+			state[at + k] = n >= (k + 1) * PAGE ? 1 : 2;
+			accepted += state[at + k] == 1;
+			refused += state[at + k] == 2;
+		}
+		part += n == PAGE && pages == 2;
 	}
+	close(dfd);
 	*stop = 1;
 	wait_children(1, "reserved");
 	CHECK(accepted > 100, "only %d pages accepted", accepted);
@@ -1030,7 +1040,8 @@ static void test_reserved(const char *dir)
 	CHECK(copy_file_range(fd, &from, fill, &to, 8 * PAGE, 0) > 0, "clone");
 	close(fill);
 	close(fd);
-	printf("RESERVED-OK accepted=%d refused=%d\n", accepted, refused);
+	printf("RESERVED-OK accepted=%d refused=%d part=%d\n", accepted, refused,
+	       part);
 }
 
 /* --- abort-ro -------------------------------------------------------- */

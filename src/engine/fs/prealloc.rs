@@ -357,17 +357,21 @@ impl<D: BlockDevice> Volume<D> {
                 }
                 continue;
             };
-            let end = s + e.lblocks();
+            let mut end = s + e.lblocks();
             if !e.is_mapped() {
                 fb = end; // lost: it has no place
                 continue;
             }
             // Behind the end: what a truncate has not freed yet is not the file's.
-            if fb >= i.size.div_ceil(BLOCK as u64) {
-                if self.has_marked_tail(r.ino, &i)? {
+            let eof = i.size.div_ceil(BLOCK as u64);
+            if end > eof {
+                let named = self.has_marked_tail(r.ino, &i)?;
+                let left = named || (i.nlink == 0 && e.kind != EXT_PREALLOC);
+                if left && fb < eof {
+                    end = eof;
+                } else if named {
                     return Ok(None);
-                }
-                if i.nlink == 0 && e.kind != EXT_PREALLOC {
+                } else if left {
                     fb = end;
                     continue;
                 }

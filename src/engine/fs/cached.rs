@@ -59,20 +59,25 @@ impl<D: BlockDevice> Volume<D> {
         if b1 - b0 > WRITE_TXN_BLOCKS {
             return Err(NxfsError::Invalid);
         }
-        self.write_call(r, off, data.len() as u64, promised, |v, mut i| {
+        // (Not as the result of the transaction, as in `setattr_as`.)
+        let mut item = None;
+        self.write_call(r, off, data.len() as u64, promised, |v, i| {
+            let i = item.insert(i);
             let times = (i.mtime, i.ctime);
-            if let Some(old) = v.inline_write_data(r.ino, &i, end)? {
-                v.write_inline(r.ino, &mut i, off, data, old)?;
-            } else {
-                v.write_inner(r.ino, &mut i, off, data)?;
-            }
+            v.write_any(r.ino, i, off, data)?;
             (i.mtime, i.ctime) = times;
-            a.apply(&mut i);
-            v.strip_in(r.ino, &mut i)?;
-            i.ctime = a.ctime.unwrap_or(i.ctime);
-            v.put_inode(r.ino, &mut i)?;
-            Ok(i)
-        })
+            v.finish_cached(r.ino, i, a)
+        })?;
+        item.ok_or(NxfsError::Invalid)
+    }
+
+    /// The attributes that go with a write from the page cache.
+    #[inline(never)]
+    fn finish_cached(&mut self, ino: u64, i: &mut InodeItem, a: &SetAttr) -> Result<()> {
+        a.apply(i);
+        self.strip_in(ino, i)?;
+        i.ctime = a.ctime.unwrap_or(i.ctime);
+        self.put_inode(ino, i)
     }
 
     /// `write_cached` for several pieces of the file, whose data is in `data` one behind
@@ -88,38 +93,54 @@ impl<D: BlockDevice> Volume<D> {
         promised: bool,
     ) -> Result<(InodeItem, usize)> {
         let (first, rest) = pieces.split_first().ok_or(NxfsError::Invalid)?;
-        if !rest.is_empty() && a.times_valid() {
-            let class = match promised {
-                true => Class::Giving,
-                false => Class::Adding,
-            };
-            let (n, bytes, cost) = self.scattered(r, pieces, class)?;
-            if n > 1 {
-                let data = data.get(..bytes).ok_or(NxfsError::Invalid)?;
-                let done = self.txn(class, cost, |v| {
-                    let mut i = v.writable(r)?;
-                    v.write_scattered(r.ino, &mut i, &pieces[..n], data)?;
-                    a.apply(&mut i);
-                    v.strip_in(r.ino, &mut i)?;
-                    i.ctime = a.ctime.unwrap_or(i.ctime);
-                    v.put_inode(r.ino, &mut i)?;
-                    Ok(i)
-                });
-                match done {
-                    Ok(i) => return Ok((i, n)),
-                    // (The cost was a guess.)
-                    Err(NxfsError::NoSpace) => {}
-                    Err(e) => return Err(e),
-                }
-            }
+        if !rest.is_empty()
+            && a.times_valid()
+            && let Some(done) = self.write_together(r, pieces, data, a, promised)?
+        {
+            return Ok(done);
         }
         let len = usize::try_from(first.len).map_err(|_| NxfsError::Invalid)?;
         let data = data.get(..len).ok_or(NxfsError::Invalid)?;
         Ok((self.write_cached(r, first.off, data, a, promised)?, 1))
     }
 
+    /// `write_cached_pieces` for more than one piece; `None`: they cannot be written
+    /// together.
+    #[inline(never)]
+    fn write_together(
+        &mut self,
+        r: InodeRef,
+        pieces: &[Piece],
+        data: &[u8],
+        a: &SetAttr,
+        promised: bool,
+    ) -> Result<Option<(InodeItem, usize)>> {
+        let class = match promised {
+            true => Class::Giving,
+            false => Class::Adding,
+        };
+        let (n, bytes, cost) = self.scattered(r, pieces, class)?;
+        if n < 2 {
+            return Ok(None);
+        }
+        let data = data.get(..bytes).ok_or(NxfsError::Invalid)?;
+        let mut item = None;
+        let done = self.txn(class, cost, |v| {
+            let i = item.insert(v.writable(r)?);
+            v.write_scattered(r.ino, i, &pieces[..n], data)?;
+            v.finish_cached(r.ino, i, a)
+        });
+        match done {
+            Ok(()) => Ok(item.map(|i| (i, n))),
+            // (The cost was a guess. A group has nothing undone yet, so it has to fail.)
+            Err(NxfsError::NoSpace) if !self.grouped => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     /// How many of `pieces` `write_scattered` can take, from the first one on, their
     /// bytes, and what that costs. Not more than there is room for as it is.
+    #[inline(never)]
     fn scattered(
         &mut self,
         r: InodeRef,
@@ -173,6 +194,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Write the `pieces` that `scattered` has chosen: new blocks for all of them, next
     /// to each other as far as possible, then the mappings.
+    #[inline(never)]
     fn write_scattered(
         &mut self,
         ino: u64,

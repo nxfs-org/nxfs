@@ -79,16 +79,24 @@ static_assert(NXFS_K_FALLOC_ZERO_RANGE == FALLOC_FL_ZERO_RANGE);
 #define NXFS_DIR_BUF_SIZE		8192
 
 /*
- * Stack that a changing call of the core needs, with what allocations and the
- * block layer take below it. Measured with NXFS_STACK_USE on a virtual disk:
- * 10.5 KiB. The path to a real drive can be 2 KiB longer.
+ * Stack that a changing call of the core needs: core/stack-depth.py calculates
+ * its deepest path (at most CHANGING there, 14 KiB), and the rest is for the
+ * functions between the check and the core. Such a path is rare: the most that
+ * tests have used is 11.4 KiB, with the block layer.
  */
-#define NXFS_CALL_STACK \
-	((13 * 1024 + 512) * (IS_ENABLED(CONFIG_KASAN) ? 2 : 1))
+#define NXFS_STACK_KIB(quarters) \
+	((quarters) * 256 * (IS_ENABLED(CONFIG_KASAN) ? 2 : 1))
+#define NXFS_CALL_STACK		NXFS_STACK_KIB(58)	/* 14.5 KiB */
 
-/* The same for a reading call: 5.8 KiB. */
-#define NXFS_READ_STACK \
-	((10 * 1024 + 512) * (IS_ENABLED(CONFIG_KASAN) ? 2 : 1))
+/* The same for a reading call. */
+#define NXFS_READ_STACK		NXFS_STACK_KIB(42)	/* 10.5 KiB */
+
+/*
+ * Stack for what the core calls: the block layer with a driver, and memory
+ * reclaim, which nobody has bounded. With less, that goes to a worker, and the
+ * core waits for it; this takes up to 1.9 KiB (HAND_OVER in stack-depth.py).
+ */
+#define NXFS_IO_STACK		NXFS_STACK_KIB(20)	/* 5 KiB */
 
 /*
  * The largest folio of the page cache: 64 KiB. Larger ones gain little, and a
@@ -143,6 +151,10 @@ static bool nxfs_no_stack;
 NXFS_FAULT_PARAM(no_stack, nxfs_no_stack, bool,
 		 "Test hook: act as if the stack of the caller were too short");
 
+static bool nxfs_low_stack;
+NXFS_FAULT_PARAM(low_stack, nxfs_low_stack, bool,
+		 "Test hook: act as if the core had left too little stack for I/O and memory reclaim");
+
 static unsigned int nxfs_panic_after;
 NXFS_FAULT_PARAM(panic_after, nxfs_panic_after, uint,
 		 "Test hook: the core panics at its Nth allocation (0 = off)");
@@ -154,8 +166,6 @@ NXFS_FAULT_PARAM(panic_null, nxfs_panic_null, bool,
 static struct kmem_cache *nxfs_inode_cache;
 /* Checks what read-ahead has read. */
 static struct workqueue_struct *nxfs_read_wq;
-/* Runs calls of the core for tasks with too little stack left. */
-static struct workqueue_struct *nxfs_call_wq;
 
 /* nxfs_try.S */
 unsigned long nxfs_try_call(void (*f)(void *data), void *data, void **stack);
@@ -248,6 +258,13 @@ struct nxfs_sb_info {
 	/* Single-threaded worker for changing calls & periodic commit/reclaim. */
 	struct workqueue_struct *wq;
 	struct delayed_work commit_work;
+	struct work_struct gone_work;
+	/*
+	 * Reading calls, I/O and allocations for tasks with little stack left.
+	 * One for each mount: a mount on a loop device can wait for the mount
+	 * that has its file, and must not take the rescuer from it.
+	 */
+	struct workqueue_struct *stack_wq;
 
 	/* Shrinker for clean tree nodes in the core cache. */
 	struct shrinker *shrinker;
@@ -255,6 +272,7 @@ struct nxfs_sb_info {
 
 	/* Failure / freeze state. */
 	atomic_t aborted;
+	bool gone;		/* the device: reads fail, too */
 	atomic_t frozen;
 };
 
@@ -312,6 +330,17 @@ static struct {
 } nxfs_most_used[64];
 static unsigned long nxfs_least_left = THREAD_SIZE;
 
+/* How often a call, I/O or an allocation went to a worker for lack of stack. */
+static atomic_t nxfs_moved_calls, nxfs_moved_io, nxfs_moved_allocs;
+#define nxfs_count_moved(what)	atomic_inc(&nxfs_moved_##what)
+
+static void nxfs_tell_moved(void)
+{
+	pr_info("nxfs stack: moved %d calls, %d I/O, %d allocations\n",
+		atomic_read(&nxfs_moved_calls), atomic_read(&nxfs_moved_io),
+		atomic_read(&nxfs_moved_allocs));
+}
+
 static unsigned long *nxfs_stack_low(void)
 {
 	/* Not the STACK_END_MAGIC. */
@@ -325,6 +354,33 @@ static noinline void nxfs_stack_paint(struct nxfs_sb_info *sbi)
 	sbi->painted = p;
 	for (; p >= nxfs_stack_low(); p--)
 		WRITE_ONCE(*p, NXFS_PAINT);
+}
+
+/* The same for what a hand-over to a worker takes below the caller. */
+static unsigned long nxfs_most_below;
+
+static __always_inline unsigned long *nxfs_paint_below(void)
+{
+	unsigned long *top = (unsigned long *)(current_stack_pointer & ~7UL) - 1;
+	unsigned long *p;
+
+	for (p = top; p >= nxfs_stack_low(); p--)
+		WRITE_ONCE(*p, NXFS_PAINT);
+	return top;
+}
+
+static __always_inline void nxfs_look_below(unsigned long *top)
+{
+	unsigned long *p = nxfs_stack_low();
+	unsigned long used;
+
+	while (p < top && READ_ONCE(*p) == NXFS_PAINT)
+		p++;
+	used = (top - p) * sizeof(*p);
+	if (used > READ_ONCE(nxfs_most_below)) {
+		WRITE_ONCE(nxfs_most_below, used);
+		pr_info("nxfs stack: a hand-over took %lu\n", used);
+	}
 }
 
 static noinline void nxfs_stack_look(struct nxfs_sb_info *sbi,
@@ -355,6 +411,10 @@ static noinline void nxfs_stack_look(struct nxfs_sb_info *sbi,
 static inline void nxfs_stack_paint(struct nxfs_sb_info *sbi) { }
 static inline void nxfs_stack_look(struct nxfs_sb_info *sbi,
 				   unsigned long ip) { }
+static inline void nxfs_tell_moved(void) { }
+static inline unsigned long *nxfs_paint_below(void) { return NULL; }
+static inline void nxfs_look_below(unsigned long *top) { }
+#define nxfs_count_moved(what)	do { } while (0)
 #endif
 
 /* A program gets only an error for a bad block: say which one it was. */
@@ -435,11 +495,17 @@ static void nxfs_abort_sb(struct nxfs_sb_info *sbi, int err, const char *where)
 	}
 }
 
+/* No change can become durable any more, and every sync has to say so. */
+static bool nxfs_is_over(struct nxfs_sb_info *sbi)
+{
+	return atomic_read(&sbi->aborted) || READ_ONCE(sbi->gone);
+}
+
 static int nxfs_check_writable(struct super_block *sb)
 {
 	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
 
-	if (atomic_read(&sbi->aborted))
+	if (nxfs_is_over(sbi))
 		return -EIO;
 	/*
 	 * s_readonly_remount: a forced remount (sysrq-u) does not wait for
@@ -493,6 +559,7 @@ typedef int (*nxfs_worker_fn)(struct nxfs_sb_info *sbi, void *arg);
 struct nxfs_work_req {
 	struct work_struct work;
 	struct completion done;
+	unsigned int flags;
 	struct nxfs_sb_info *sbi;
 	nxfs_worker_fn fn;
 	void *arg;
@@ -515,13 +582,22 @@ static int nxfs_run_here(struct nxfs_sb_info *sbi, nxfs_worker_fn fn,
 	return ret;
 }
 
+/* What a worker must not do for the caller either: a loop device sets NOIO. */
+static unsigned int nxfs_task_limits(void)
+{
+	return current->flags & (PF_MEMALLOC_NOFS | PF_MEMALLOC_NOIO);
+}
+
 static void nxfs_worker_trampoline(struct work_struct *work)
 {
 	struct nxfs_work_req *req =
 		container_of(work, struct nxfs_work_req, work);
+	unsigned int flags;
 
+	flags = memalloc_flags_save(req->flags);
 	req->ret = nxfs_run_here(req->sbi, req->fn, req->arg, req->pages,
 				 req->calls);
+	memalloc_flags_restore(flags);
 	complete(&req->done);
 }
 
@@ -554,6 +630,7 @@ static int nxfs_run_on_worker(struct nxfs_sb_info *sbi, nxfs_worker_fn fn,
 	req.arg = arg;
 	req.pages = pages;
 	req.calls = calls;
+	req.flags = nxfs_task_limits();
 	req.ret = 0;
 
 	queue_work(sbi->wq, &req.work);
@@ -567,6 +644,7 @@ static int nxfs_run_work(struct nxfs_sb_info *sbi, nxfs_worker_fn fn,
 {
 	if (!(current->flags & PF_MEMALLOC) && nxfs_stack_has_room())
 		return nxfs_run_here(sbi, fn, arg, pages, calls);
+	nxfs_count_moved(calls);
 	return nxfs_run_on_worker(sbi, fn, arg, pages, calls);
 }
 
@@ -855,6 +933,7 @@ struct nxfs_core_call {
 	void *stack;		/* for nxfs_try_escape() */
 	void *prev;		/* journal_info of the caller */
 	bool changing;		/* it may write, and small allocations wait */
+	struct nxfs_sb_info *sbi;	/* NULL: always on this stack */
 };
 
 static struct nxfs_core_call *nxfs_core_call(void)
@@ -877,9 +956,13 @@ void nxfs_c_leave_ctx(void *prev)
 	nxfs_core_call()->changing = prev != NULL;
 }
 
-static bool nxfs_try_here(void (*f)(void *data), void *data)
+static bool nxfs_try_here(struct nxfs_sb_info *sbi, void (*f)(void *data),
+			  void *data)
 {
-	struct nxfs_core_call call = { .prev = current->journal_info };
+	struct nxfs_core_call call = {
+		.prev = current->journal_info,
+		.sbi = sbi,
+	};
 	unsigned long panicked;
 
 	current->journal_info = &call;
@@ -891,8 +974,10 @@ static bool nxfs_try_here(void (*f)(void *data), void *data)
 struct nxfs_try_work {
 	struct work_struct work;
 	struct completion done;
+	struct nxfs_sb_info *sbi;
 	void (*f)(void *data);
 	void *data;
+	unsigned int flags;
 	bool panicked;
 };
 
@@ -900,10 +985,10 @@ static void nxfs_try_work_fn(struct work_struct *work)
 {
 	struct nxfs_try_work *w = container_of(work, struct nxfs_try_work,
 					       work);
-	unsigned int nofs = memalloc_nofs_save();
+	unsigned int flags = memalloc_flags_save(w->flags);
 
-	w->panicked = nxfs_try_here(w->f, w->data);
-	memalloc_nofs_restore(nofs);
+	w->panicked = nxfs_try_here(w->sbi, w->f, w->data);
+	memalloc_flags_restore(flags);
 	complete(&w->done);
 }
 
@@ -912,28 +997,31 @@ static void nxfs_try_work_fn(struct work_struct *work)
  * their stack before (nxfs_run_work); this is for the reading ones, which can
  * come from a page fault deep inside something else.
  */
-bool nxfs_c_try(void (*f)(void *data), void *data)
+bool nxfs_c_try(void *dev, void (*f)(void *data), void *data)
 {
-	struct nxfs_try_work w = { .f = f, .data = data };
+	struct nxfs_sb_info *sbi = dev;
+	struct nxfs_try_work w = { .sbi = sbi, .f = f, .data = data };
 
-	if (likely(nxfs_stack_left() >= NXFS_READ_STACK))
-		return nxfs_try_here(f, data);
+	if (likely(nxfs_stack_left() >= NXFS_READ_STACK) || WARN_ON_ONCE(!sbi))
+		return nxfs_try_here(sbi, f, data);
 
+	nxfs_count_moved(calls);
 	INIT_WORK_ONSTACK(&w.work, nxfs_try_work_fn);
 	init_completion(&w.done);
-	queue_work(nxfs_call_wq, &w.work);
+	w.flags = nxfs_task_limits() | PF_MEMALLOC_NOFS;
+	queue_work(sbi->stack_wq, &w.work);
 	wait_for_completion(&w.done);
 	destroy_work_on_stack(&w.work);
 	return w.panicked;
 }
 
 /*
- * Runs f(data) on the caller's stack without queuing to nxfs_call_wq: used
+ * Runs f(data) on the caller's stack without queuing to a workqueue: used
  * by shrinker and cache-count calls, which allocate nothing and do no I/O.
  */
 bool nxfs_c_try_direct(void (*f)(void *data), void *data)
 {
-	return nxfs_try_here(f, data);
+	return nxfs_try_here(NULL, f, data);
 }
 
 static blk_opf_t nxfs_write_opf(unsigned int flags)
@@ -958,18 +1046,109 @@ static bool nxfs_maybe_fail(unsigned int *counter)
 	return true;
 }
 
+/* Has the core left too little stack for the block layer or for reclaim? */
+static bool nxfs_stack_is_low(void)
+{
+	return unlikely(nxfs_stack_left() < NXFS_IO_STACK ||
+			READ_ONCE(nxfs_low_stack));
+}
+
+enum nxfs_io_op {
+	NXFS_IO_READ_NODE,
+	NXFS_IO_READ,
+	NXFS_IO_WRITE,
+	NXFS_IO_FLUSH,
+	NXFS_IO_DISCARD,
+};
+
+struct nxfs_io_call {
+	struct work_struct work;
+	struct completion done;
+	struct nxfs_io *io;
+	enum nxfs_io_op op;
+	u64 start;
+	u64 count;
+	unsigned char *buf;
+	blk_opf_t opf;
+	unsigned int flags;
+	int ret;
+};
+
+static int nxfs_io_here(struct nxfs_io *io, enum nxfs_io_op op, u64 start,
+			u64 count, unsigned char *buf, blk_opf_t opf)
+{
+	switch (op) {
+	case NXFS_IO_READ_NODE:
+		return nxfs_io_read_node(io, start, buf);
+	case NXFS_IO_READ:
+		return nxfs_io_read(io, start, count, buf);
+	case NXFS_IO_WRITE:
+		return nxfs_io_write(io, start, count, buf, opf);
+	case NXFS_IO_FLUSH:
+		return nxfs_io_flush(io);
+	case NXFS_IO_DISCARD:
+		return nxfs_io_discard(io, start, count);
+	}
+	return -EINVAL;
+}
+
+static void nxfs_io_call_fn(struct work_struct *work)
+{
+	struct nxfs_io_call *c = container_of(work, struct nxfs_io_call, work);
+	unsigned int flags = memalloc_flags_save(c->flags);
+
+	c->ret = nxfs_io_here(c->io, c->op, c->start, c->count, c->buf, c->opf);
+	memalloc_flags_restore(flags);
+	complete(&c->done);
+}
+
+/* The caller holds sbi->lock for the worker, so there is one such call. */
+static noinline int nxfs_io_hand_over(struct nxfs_sb_info *sbi,
+				      enum nxfs_io_op op, u64 start, u64 count,
+				      unsigned char *buf, blk_opf_t opf)
+{
+	struct nxfs_io_call c = {
+		.io = &sbi->io,
+		.op = op,
+		.start = start,
+		.count = count,
+		.buf = buf,
+		.opf = opf,
+		.flags = nxfs_task_limits() | PF_MEMALLOC_NOFS,
+	};
+	unsigned long *low = nxfs_paint_below();
+
+	nxfs_count_moved(io);
+	INIT_WORK_ONSTACK(&c.work, nxfs_io_call_fn);
+	init_completion(&c.done);
+	queue_work(sbi->stack_wq, &c.work);
+	wait_for_completion(&c.done);
+	nxfs_look_below(low);
+	destroy_work_on_stack(&c.work);
+	return c.ret;
+}
+
+static int nxfs_do_io(struct nxfs_sb_info *sbi, enum nxfs_io_op op, u64 start,
+		      u64 count, unsigned char *buf, blk_opf_t opf)
+{
+	if (nxfs_stack_is_low())
+		return nxfs_io_hand_over(sbi, op, start, count, buf, opf);
+	return nxfs_io_here(&sbi->io, op, start, count, buf, opf);
+}
+
 int nxfs_c_read_block(void *dev, u64 block, unsigned char *buf)
 {
 	struct nxfs_sb_info *sbi = dev;
 
-	return nxfs_io_read_node(&sbi->io, block, buf);
+	return nxfs_do_io(sbi, NXFS_IO_READ_NODE, block, 1, buf, 0);
 }
 
 void nxfs_c_read_early(void *dev, u64 block)
 {
 	struct nxfs_sb_info *sbi = dev;
 
-	nxfs_io_read_early(&sbi->io, block);
+	if (!nxfs_stack_is_low())
+		nxfs_io_read_early(&sbi->io, block);
 }
 
 int nxfs_c_read_blocks(void *dev, u64 start, size_t count,
@@ -977,7 +1156,7 @@ int nxfs_c_read_blocks(void *dev, u64 start, size_t count,
 {
 	struct nxfs_sb_info *sbi = dev;
 
-	return nxfs_io_read(&sbi->io, start, count, buf);
+	return nxfs_do_io(sbi, NXFS_IO_READ, start, count, buf, 0);
 }
 
 int nxfs_c_write_block(void *dev, u64 block, const unsigned char *buf,
@@ -993,7 +1172,8 @@ int nxfs_c_write_block(void *dev, u64 block, const unsigned char *buf,
 		return -EINVAL;
 	if (unlikely(nxfs_maybe_fail(&nxfs_fail_write_after)))
 		return -EIO;
-	return nxfs_io_write(&sbi->io, block, 1, buf, nxfs_write_opf(flags));
+	return nxfs_do_io(sbi, NXFS_IO_WRITE, block, 1, (unsigned char *)buf,
+			  nxfs_write_opf(flags));
 }
 
 int nxfs_c_write_blocks(void *dev, u64 start, size_t count,
@@ -1009,8 +1189,8 @@ int nxfs_c_write_blocks(void *dev, u64 start, size_t count,
 		return -EINVAL;
 	if (unlikely(nxfs_maybe_fail(&nxfs_fail_write_after)))
 		return -EIO;
-	return nxfs_io_write(&sbi->io, start, count, buf,
-			     nxfs_write_opf(flags));
+	return nxfs_do_io(sbi, NXFS_IO_WRITE, start, count,
+			  (unsigned char *)buf, nxfs_write_opf(flags));
 }
 
 int nxfs_c_flush(void *dev)
@@ -1023,7 +1203,7 @@ int nxfs_c_flush(void *dev)
 		return -EINVAL;
 	if (unlikely(nxfs_maybe_fail(&nxfs_fail_flush_after)))
 		return -EIO;
-	return nxfs_io_flush(&sbi->io);
+	return nxfs_do_io(sbi, NXFS_IO_FLUSH, 0, 0, NULL, 0);
 }
 
 int nxfs_c_discard(void *dev, u64 start, u64 count)
@@ -1037,12 +1217,65 @@ int nxfs_c_discard(void *dev, u64 start, u64 count)
 	if (!count || !sbi->discard ||
 	    !bdev_max_discard_sectors(sbi->sb->s_bdev))
 		return 0;
-	return nxfs_io_discard(&sbi->io, start, count);
+	return nxfs_do_io(sbi, NXFS_IO_DISCARD, start, count, NULL, 0);
 }
 
 u32 nxfs_c_crc32c(u32 crc, const unsigned char *data, size_t len)
 {
 	return crc32c(crc, data, len);
+}
+
+static void *nxfs_alloc_here(size_t size, gfp_t gfp)
+{
+	unsigned int nofs;
+	void *p;
+
+	if (size <= PAGE_SIZE)
+		return kmalloc(size, gfp);
+	nofs = memalloc_nofs_save();
+	p = kvmalloc(size, gfp);
+	memalloc_nofs_restore(nofs);
+	return p;
+}
+
+struct nxfs_alloc_call {
+	struct work_struct work;
+	struct completion done;
+	size_t size;
+	gfp_t gfp;
+	unsigned int flags;
+	void *p;
+};
+
+static void nxfs_alloc_call_fn(struct work_struct *work)
+{
+	struct nxfs_alloc_call *c = container_of(work, struct nxfs_alloc_call,
+						 work);
+	unsigned int flags = memalloc_flags_save(c->flags);
+
+	c->p = nxfs_alloc_here(c->size, c->gfp);
+	memalloc_flags_restore(flags);
+	complete(&c->done);
+}
+
+static noinline void *nxfs_alloc_hand_over(struct nxfs_sb_info *sbi,
+					   size_t size, gfp_t gfp)
+{
+	struct nxfs_alloc_call c = {
+		.size = size,
+		.gfp = gfp,
+		.flags = nxfs_task_limits(),
+	};
+	unsigned long *low = nxfs_paint_below();
+
+	nxfs_count_moved(allocs);
+	INIT_WORK_ONSTACK(&c.work, nxfs_alloc_call_fn);
+	init_completion(&c.done);
+	queue_work(sbi->stack_wq, &c.work);
+	wait_for_completion(&c.done);
+	nxfs_look_below(low);
+	destroy_work_on_stack(&c.work);
+	return c.p;
 }
 
 /*
@@ -1054,7 +1287,7 @@ unsigned char *nxfs_c_alloc(size_t size, size_t align)
 {
 	bool nofail = nxfs_core_call()->changing;
 	size_t need, rounded;
-	void *p;
+	gfp_t gfp;
 
 	if (!size)
 		size = 1;
@@ -1097,22 +1330,18 @@ unsigned char *nxfs_c_alloc(size_t size, size_t align)
 	 * NXFS_NOFAIL_MAX_ALLOC so oversized requests stay fallible.
 	 */
 	if (rounded <= PAGE_SIZE) {
-		gfp_t gfp = GFP_NOFS |
-			(nofail ? __GFP_NOFAIL : __GFP_NOWARN);
-		p = kmalloc(rounded, gfp);
+		gfp = GFP_NOFS | (nofail ? __GFP_NOFAIL : __GFP_NOWARN);
 	} else {
 		bool must = nofail && rounded <= NXFS_NOFAIL_MAX_ALLOC;
-		unsigned int nofs;
-		gfp_t gfp = GFP_KERNEL | (must ? __GFP_NOFAIL : __GFP_NOWARN);
 
+		gfp = GFP_KERNEL | (must ? __GFP_NOFAIL : __GFP_NOWARN);
 		if (unlikely(READ_ONCE(nxfs_fail_large_alloc)) && nofail &&
 		    !must)
 			return NULL;
-		nofs = memalloc_nofs_save();
-		p = kvmalloc(rounded, gfp);
-		memalloc_nofs_restore(nofs);
 	}
-	return p;
+	if (nxfs_stack_is_low() && nxfs_core_call()->sbi)
+		return nxfs_alloc_hand_over(nxfs_core_call()->sbi, rounded, gfp);
+	return nxfs_alloc_here(rounded, gfp);
 }
 
 NOKPROBE_SYMBOL(nxfs_c_alloc);
@@ -1249,7 +1478,7 @@ static void nxfs_evict_inode(struct inode *inode)
 	 * Also on a read-only mount, after a forced remount: the core writes
 	 * nothing there, and would keep the space after a remount read-write.
 	 */
-	if (pinned && sbi && sbi->core && !atomic_read(&sbi->aborted)) {
+	if (pinned && sbi && sbi->core && !nxfs_is_over(sbi)) {
 		struct nxfs_release_pin_args args = {
 			.ino = inode->i_ino,
 		};
@@ -2606,7 +2835,7 @@ static int nxfs_submit_run(struct inode *inode, struct nxfs_write_args *args,
 	args->times.valid = 0;
 	ktime_get_coarse_real_ts64(&args->ts);
 	ret = nxfs_run_work(sbi, nxfs_do_write_run, args, run->admitted, 0);
-	if (atomic_read(&sbi->aborted))
+	if (nxfs_is_over(sbi))
 		ret = -EIO;
 	/*
 	 * The data of a failed run is lost, as on any other file system: the
@@ -2618,7 +2847,7 @@ static int nxfs_submit_run(struct inode *inode, struct nxfs_write_args *args,
 		WRITE_ONCE(nxfs_i(inode)->lost_error, ret);
 		atomic_inc_return(&nxfs_i(inode)->lost_runs);
 		/* The program may be gone: then the log is all that tells of it. */
-		if (!atomic_read(&sbi->aborted))
+		if (!nxfs_is_over(sbi))
 			pr_err_ratelimited("nxfs (%s): inode %lu: error %d writing %zu bytes at %lld, data lost\n",
 					   inode->i_sb->s_id, inode->i_ino, ret,
 					   (size_t)run->len,
@@ -2900,8 +3129,19 @@ static ssize_t nxfs_write_pieces(struct kiocb *iocb, struct iov_iter *from)
  */
 static ssize_t nxfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
+	if (unlikely(READ_ONCE(nxfs_sbi(file_inode(iocb->ki_filp)->i_sb)->gone)))
+		return -EIO;
 	iocb->ki_flags &= ~IOCB_DIRECT;
 	return generic_file_read_iter(iocb, to);
+}
+
+static ssize_t nxfs_splice_read(struct file *in, loff_t *ppos,
+				struct pipe_inode_info *pipe, size_t len,
+				unsigned int flags)
+{
+	if (unlikely(READ_ONCE(nxfs_sbi(file_inode(in)->i_sb)->gone)))
+		return -EIO;
+	return filemap_splice_read(in, ppos, pipe, len, flags);
 }
 
 /*
@@ -2923,6 +3163,9 @@ static int nxfs_write_through(struct kiocb *iocb, size_t len, int since)
 		sent = sbi->io.sent;
 		nxfs_unlock(sbi);
 		ret = nxfs_io_wait_sent(&sbi->io, sent);
+		/* Then it can have been dropped instead of sent. */
+		if (!ret && nxfs_is_over(sbi))
+			ret = -EIO;
 	}
 	/* Such a program has its own cache. */
 	if (!ret)
@@ -3021,6 +3264,9 @@ static void nxfs_drop_cached(struct inode *inode, loff_t start, loff_t end)
 {
 	loff_t lo, hi;
 
+	/* (The calls below would take it for all of the file.) */
+	if (end <= start)
+		return;
 	if (!invalidate_inode_pages2_range(inode->i_mapping,
 					   start >> PAGE_SHIFT,
 					   (end - 1) >> PAGE_SHIFT))
@@ -3052,6 +3298,8 @@ static int nxfs_settle_size(struct inode *inode, loff_t end)
  * Before a call that gives the core a file size of @end at once. The core has only
  * the size up to which data was written back. If cached data in front of @end has not
  * gone there, a crash would leave zeros in a file of the right size: write it first.
+ * (Data in front of the core's size can still be missing after a crash without fsync(),
+ * as on other file systems.)
  * The caller holds the inode lock.
  */
 static int nxfs_data_before_size(struct inode *inode, loff_t end)
@@ -3473,7 +3721,8 @@ static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
 				done += args.cloned;
 			}
 			/* (After an error, too: a part can be done.) */
-			nxfs_drop_cached(inode_out, cur_out, cur_out + step);
+			nxfs_drop_cached(inode_out, cur_out, cur_out +
+					 (ret ? step : args.cloned));
 			up_write(&ni_out->wb_sem);
 			filemap_invalidate_unlock_two(inode_in->i_mapping,
 						      inode_out->i_mapping);
@@ -3768,7 +4017,7 @@ static int nxfs_write_inode(struct inode *inode, struct writeback_control *wbc)
 	int ret;
 
 	(void)wbc;
-	if (atomic_read(&sbi->aborted))
+	if (nxfs_is_over(sbi))
 		return -EIO;
 	/* Nobody will ask for the times of a deleted file after a crash. */
 	if (!READ_ONCE(sbi->writable) || !inode->i_nlink)
@@ -3831,7 +4080,7 @@ static int nxfs_names_changed(struct nxfs_sb_info *sbi, struct inode *dir,
 	}
 	ktime_get_coarse_real_ts64(&args.ts);
 	ret = nxfs_run_changing(sbi, nxfs_do_commit_batch, &args);
-	if (atomic_read(&sbi->aborted))
+	if (nxfs_is_over(sbi))
 		return -EIO;
 	/* What a deletion has left to reclaim. */
 	nxfs_arm_after_mutation(sbi);
@@ -4714,7 +4963,7 @@ static int nxfs_fsync(struct file *file, loff_t start, loff_t end,
 	int ret, err;
 
 	/* After an abort, every fsync on every file returns -EIO. */
-	if (atomic_read(&sbi->aborted))
+	if (nxfs_is_over(sbi))
 		return -EIO;
 	/* Nothing to write, but data may have been lost before the remount. */
 	if (sb_rdonly(sb))
@@ -4732,7 +4981,7 @@ static int nxfs_fsync(struct file *file, loff_t start, loff_t end,
 	}
 	/* Also what write_inode recorded: it must not come a second time. */
 	err = file_check_and_advance_wb_err(file);
-	if (atomic_read(&sbi->aborted))
+	if (nxfs_is_over(sbi))
 		return -EIO;
 	return ret ? ret : err;
 }
@@ -4759,6 +5008,8 @@ static int nxfs_do_compress(struct nxfs_sb_info *sbi, void *opaque)
 	struct nxfs_compress_args *a = opaque;
 	int ret;
 
+	/* (Taken here: a store into a mapping can set a later time meanwhile.) */
+	ktime_get_coarse_real_ts64(&a->ts);
 	ret = nxfs_k_set_compression(sbi->core, a->inode->i_ino, a->on,
 				     a->ts.tv_sec, a->ts.tv_nsec, &a->out);
 	if (ret)
@@ -4793,7 +5044,6 @@ static int nxfs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
 	ret = nxfs_check_writable(inode->i_sb);
 	if (ret)
 		return ret;
-	ktime_get_coarse_real_ts64(&args.ts);
 	ret = nxfs_run_using_space(sbi, nxfs_do_compress, &args, false);
 	if (!ret)
 		nxfs_arm_after_mutation(sbi);
@@ -4877,6 +5127,18 @@ static int nxfs_fiemap(struct inode *inode, struct fiemap_extent_info *info,
 				      &next);
 		if (more < 0)
 			return more;
+		if (more == 1 && next.start < run.start + run.len) {
+			/* The file has changed between: go on where this run ends. */
+			u64 seen = run.start + run.len - next.start;
+
+			if (seen >= next.len)
+				return -EIO;
+			next.start += seen;
+			next.len -= seen;
+			if (!(next.flags & (FIEMAP_EXTENT_ENCODED |
+					    FIEMAP_EXTENT_DATA_INLINE)))
+				next.device += seen;
+		}
 		ret = fiemap_fill_next_extent(info, run.start, run.device,
 					      run.len, run.flags |
 					      (more ? 0 : FIEMAP_EXTENT_LAST));
@@ -4973,6 +5235,32 @@ static int nxfs_shutdown(struct super_block *sb, u32 how)
 	return ret;
 }
 
+static void nxfs_gone_work_fn(struct work_struct *work)
+{
+	struct nxfs_sb_info *sbi = container_of(work, struct nxfs_sb_info,
+						gone_work);
+	struct nxfs_shutdown_args args = { .commit = false };
+
+	if (!READ_ONCE(sbi->writable))
+		return;
+	ktime_get_coarse_real_ts64(&args.ts);
+	nxfs_run_here(sbi, nxfs_do_shutdown, &args, 0, 0);
+}
+
+/*
+ * The device is gone, for example unplugged: nothing more can reach it. This
+ * must not wait for sbi->lock: who holds it may be waiting for I/O that only
+ * ends when the driver, which has called this, goes on.
+ */
+static void nxfs_device_gone(struct super_block *sb)
+{
+	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
+
+	WRITE_ONCE(sbi->gone, true);
+	pr_err("nxfs (%s): the device is gone\n", sb->s_id);
+	queue_work(sbi->wq, &sbi->gone_work);
+}
+
 static long nxfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct super_block *sb = file_inode(file)->i_sb;
@@ -4995,7 +5283,7 @@ static const struct file_operations nxfs_file_fops = {
 	.llseek = nxfs_llseek,
 	.read_iter = nxfs_read_iter,
 	.write_iter = nxfs_write_iter,
-	.splice_read = filemap_splice_read,
+	.splice_read = nxfs_splice_read,
 	.splice_write = iter_file_splice_write,
 	.mmap_prepare = nxfs_file_mmap_prepare,
 	.open = nxfs_file_open,
@@ -5138,8 +5426,10 @@ static void nxfs_put_super(struct super_block *sb)
 		shrinker_free(sbi->shrinker);
 		sbi->shrinker = NULL;
 	}
-	if (sbi->wq)
+	if (sbi->wq) {
 		cancel_delayed_work_sync(&sbi->commit_work);
+		flush_work(&sbi->gone_work);
+	}
 
 	if (sbi->core) {
 		if (sbi->writable && !atomic_read(&sbi->aborted) && sbi->wq) {
@@ -5158,6 +5448,8 @@ static void nxfs_put_super(struct super_block *sb)
 	}
 	if (sbi->wq)
 		destroy_workqueue(sbi->wq);
+	if (sbi->stack_wq)
+		destroy_workqueue(sbi->stack_wq);
 	WARN_ON_ONCE(sbi->space.pages || sbi->space.calls);
 	if (atomic_read(&sbi->aborted))
 		nxfs_io_drop(&sbi->io);
@@ -5165,6 +5457,7 @@ static void nxfs_put_super(struct super_block *sb)
 	nxfs_wb_run_free(sbi->wb_reserve);
 	sb->s_fs_info = NULL;
 	kfree(sbi);
+	nxfs_tell_moved();
 }
 
 static int nxfs_sync_fs(struct super_block *sb, int wait)
@@ -5174,7 +5467,7 @@ static int nxfs_sync_fs(struct super_block *sb, int wait)
 	int ret;
 
 	/* After an abort, syncfs always returns -EIO. */
-	if (atomic_read(&sbi->aborted))
+	if (nxfs_is_over(sbi))
 		return -EIO;
 	if (sb_rdonly(sb))
 		return 0;
@@ -5185,7 +5478,7 @@ static int nxfs_sync_fs(struct super_block *sb, int wait)
 	}
 	ktime_get_coarse_real_ts64(&args.ts);
 	ret = nxfs_run_changing(sbi, nxfs_do_commit_batch, &args);
-	if (atomic_read(&sbi->aborted))
+	if (nxfs_is_over(sbi))
 		return -EIO;
 	return ret;
 }
@@ -5209,7 +5502,7 @@ static int nxfs_freeze_fs(struct super_block *sb)
 	struct nxfs_time_args args;
 	int ret;
 
-	if (atomic_read(&sbi->aborted))
+	if (nxfs_is_over(sbi))
 		return -EIO;
 	if (sb_rdonly(sb))
 		return 0;
@@ -5219,9 +5512,9 @@ static int nxfs_freeze_fs(struct super_block *sb)
 
 	ktime_get_coarse_real_ts64(&args.ts);
 	ret = nxfs_run_changing(sbi, nxfs_do_commit_batch, &args);
-	if (ret) {
+	if (ret || nxfs_is_over(sbi)) {
 		(void)nxfs_unfreeze_fs(sb);
-		return atomic_read(&sbi->aborted) ? -EIO : ret;
+		return nxfs_is_over(sbi) ? -EIO : ret;
 	}
 	return 0;
 }
@@ -5237,6 +5530,7 @@ static const struct super_operations nxfs_super_ops = {
 	.sync_fs = nxfs_sync_fs,
 	.freeze_fs = nxfs_freeze_fs,
 	.unfreeze_fs = nxfs_unfreeze_fs,
+	.shutdown = nxfs_device_gone,
 };
 
 /* --- Mount options & fs_context --- */
@@ -5445,6 +5739,7 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	atomic_set(&sbi->aborted, 0);
 	atomic_set(&sbi->frozen, 0);
 	INIT_DELAYED_WORK(&sbi->commit_work, nxfs_commit_work_fn);
+	INIT_WORK(&sbi->gone_work, nxfs_gone_work_fn);
 	sbi->writable = !rdonly;
 	sbi->discard = ctx->discard;
 	sbi->sync_mount = sync_mount;
@@ -5466,6 +5761,15 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sbi->wq = alloc_workqueue("nxfs-%s", WQ_MEM_RECLAIM | WQ_UNBOUND, 1,
 				  sb->s_id);
 	if (!sbi->wq) {
+		ret = -ENOMEM;
+		goto out_free;
+	}
+	/* (What runs on the other one waits for this one.) */
+	sbi->stack_wq = alloc_workqueue("nxfs-stack-%s", WQ_MEM_RECLAIM |
+					WQ_UNBOUND | WQ_HIGHPRI, 0, sb->s_id);
+	if (!sbi->stack_wq) {
+		destroy_workqueue(sbi->wq);
+		sbi->wq = NULL;
 		ret = -ENOMEM;
 		goto out_free;
 	}
@@ -5531,6 +5835,8 @@ out_core:
 	nxfs_io_drop(&sbi->io);
 	destroy_workqueue(sbi->wq);
 	sbi->wq = NULL;
+	destroy_workqueue(sbi->stack_wq);
+	sbi->stack_wq = NULL;
 out_free:
 	nxfs_io_exit(&sbi->io);
 	nxfs_wb_run_free(sbi->wb_reserve);
@@ -5590,7 +5896,7 @@ static int nxfs_reconfigure(struct fs_context *fc)
 	int ret;
 
 	if (!want_ro) {
-		if (atomic_read(&sbi->aborted))
+		if (nxfs_is_over(sbi))
 			return -EIO;
 		if (bdev_read_only(sb->s_bdev))
 			return -EACCES;
@@ -5602,7 +5908,7 @@ static int nxfs_reconfigure(struct fs_context *fc)
 	if (want_ro && !cur_ro) {
 		/* Not read-only with changes that could not be written. */
 		ret = sync_filesystem(sb);
-		if (ret && !atomic_read(&sbi->aborted))
+		if (ret && !nxfs_is_over(sbi))
 			return ret;
 		cancel_delayed_work_sync(&sbi->commit_work);
 	}
@@ -5694,19 +6000,11 @@ static int __init nxfs_init(void)
 		ret = -ENOMEM;
 		goto out_cache;
 	}
-	nxfs_call_wq = alloc_workqueue("nxfs-call", WQ_MEM_RECLAIM |
-				       WQ_UNBOUND | WQ_HIGHPRI, 0);
-	if (!nxfs_call_wq) {
-		ret = -ENOMEM;
-		goto out_read_wq;
-	}
 	ret = register_filesystem(&nxfs_fs_type);
 	if (ret)
-		goto out_call_wq;
+		goto out_read_wq;
 	return 0;
 
-out_call_wq:
-	destroy_workqueue(nxfs_call_wq);
 out_read_wq:
 	destroy_workqueue(nxfs_read_wq);
 out_cache:
@@ -5717,7 +6015,6 @@ out_cache:
 static void __exit nxfs_exit(void)
 {
 	unregister_filesystem(&nxfs_fs_type);
-	destroy_workqueue(nxfs_call_wq);
 	destroy_workqueue(nxfs_read_wq);
 	rcu_barrier();
 	kmem_cache_destroy(nxfs_inode_cache);

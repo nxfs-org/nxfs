@@ -124,14 +124,15 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
   reserved when a write succeeds: "no space left" is returned by `write`, not
   later by `fsync`. A store into a mapping for which no space is available
   receives `SIGBUS`.
-- `chattr +c`, `chattr -c` and `lsattr` for regular files: whether the data written from
-  then on is compressed.
+- `chattr +c`, `chattr -c` and `lsattr` for regular files: whether the data written to
+  the device from then on is compressed. This includes data that is still in memory.
 - `FIEMAP` (`filefrag`): the place of a file on the device, with the marks for
   compressed, shared, preallocated and inline data. "Shared" includes data that a
   snapshot could still refer to.
 - `O_DIRECT`, without any rule for the alignment: the data passes through the page
   cache, because copy-on-write and checksums require stable pages. A write returns
-  when the data is on the device, and removes it from the cache.
+  when the data is on the device, and removes it from the cache. The data of a small
+  file is stored with the metadata and reaches the device with the next commit.
 - `create`, `mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename`
   with `RENAME_NOREPLACE`, `RENAME_EXCHANGE` and `RENAME_WHITEOUT`, `chmod`, `chown`,
   `utimensat`.

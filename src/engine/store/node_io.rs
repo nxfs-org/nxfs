@@ -413,56 +413,94 @@ impl<D: BlockDevice> Store<D> {
     /// checksum tree that does not exist yet.
     pub(super) fn root_ptr(&self, tree: u64) -> Result<(TreePtr, bool)> {
         let tree = self.map_tree(tree);
+        if let Some(p) = self.root_at_hand(tree)? {
+            return Ok((p, false));
+        }
+        let ptr = if is_tag_tree_id(tree) {
+            let ptr = self.tag_tree_root(tag_tree_owner(tree))?;
+            ptr.ok_or(NxfsError::NotFound)?
+        } else {
+            self.root_in_item(tree)?
+        };
+        Ok((ptr, true))
+    }
+
+    /// The root pointer of the mapped tree `tree` if no item has to be read for it.
+    fn root_at_hand(&self, tree: u64) -> Result<Option<TreePtr>> {
         if let Some(t) = &self.txn
             && let Some(p) = t.roots.get(&tree)
         {
-            return Ok((*p, false));
+            return Ok(Some(*p));
         }
-        if tree == ROOT_TREE {
-            return Ok((self.committed.root_tree, false));
+        Ok(Some(match tree {
+            ROOT_TREE => self.committed.root_tree,
+            EXTENT_TREE => self.committed.extent_tree,
+            GROUP_TREE => self.committed.group_tree,
+            DEVICE_TREE if self.is_pool() => self.committed.device_tree,
+            DEVICE_TREE => return Err(NxfsError::Corrupted),
+            _ => return Ok(None),
+        }))
+    }
+
+    /// The root pointer of one of the four trees that a commit slot points to
+    /// (`SLOT_TREES`): it is at hand.
+    pub(super) fn own_root(&self, tree: u64) -> Result<TreePtr> {
+        self.root_at_hand(tree)?.ok_or(NxfsError::Corrupted)
+    }
+
+    /// The root pointer of a mapped tree that is not a tag tree.
+    pub(super) fn root_but_of_tags(&self, tree: u64) -> Result<TreePtr> {
+        match self.root_at_hand(tree)? {
+            Some(p) => Ok(p),
+            None => self.root_in_item(tree),
         }
-        if tree == EXTENT_TREE {
-            return Ok((self.committed.extent_tree, false));
-        }
-        if tree == GROUP_TREE {
-            return Ok((self.committed.group_tree, false));
-        }
-        if tree == DEVICE_TREE {
-            if !self.is_pool() {
-                return Err(NxfsError::Corrupted);
-            }
-            return Ok((self.committed.device_tree, false));
-        }
-        if is_tag_tree_id(tree) {
-            let ptr = self.tag_tree_root(tag_tree_owner(tree))?;
-            return Ok((ptr.ok_or(NxfsError::NotFound)?, true));
-        }
+    }
+
+    /// Run `f` on the value of `key` in the root tree. (Whose own pointer is at hand: so
+    /// a lookup of a root never leads to another one of the same kind.)
+    pub(super) fn with_root_item<R>(
+        &self,
+        key: &Key,
+        f: impl FnOnce(Option<&[u8]>) -> Result<R>,
+    ) -> Result<R> {
+        let root = self.own_root(ROOT_TREE)?;
+        self.with_item_in(ROOT_TREE, root, key, f)
+    }
+
+    /// The root pointer of a tree that has an item in the root tree. (Each kind of item
+    /// has a function of its own, so that their frames do not add up.)
+    fn root_in_item(&self, tree: u64) -> Result<TreePtr> {
         if is_new_tree_id(tree) {
             let new = self.new_tree(new_tree_owner(tree))?;
-            return Ok((new.ok_or(NxfsError::Corrupted)?.root, true));
+            Ok(new.ok_or(NxfsError::Corrupted)?.root)
+        } else if tree >= FIRST_SUBVOL {
+            self.root_of_subvol(tree)
+        } else {
+            self.root_of_volume_tree(tree)
         }
-        if tree >= FIRST_SUBVOL {
-            let (ptr, flags) =
-                self.get_with_shared(ROOT_TREE, &Key::new(tree, T_SUBVOL, 0), |v| {
-                    let v = v.ok_or(NxfsError::Corrupted)?;
-                    super::super::fs::SubvolItem::to_open(
-                        &self.subvol_view(tree, v)?,
-                        tree,
-                        self.later,
-                    )
-                })?;
-            let encrypted = flags & super::super::fs::SUBVOL_F_ENCRYPTED != 0;
-            return match (encrypted, self.is_root_unlocked(tree)) {
-                (true, false) => Err(NxfsError::Locked),
-                (false, true) => Err(NxfsError::Corrupted),
-                _ => Ok((ptr, true)),
-            };
+    }
+
+    #[inline(never)]
+    fn root_of_subvol(&self, tree: u64) -> Result<TreePtr> {
+        let (ptr, flags) = self.with_root_item(&Key::new(tree, T_SUBVOL, 0), |v| {
+            let v = v.ok_or(NxfsError::Corrupted)?;
+            super::super::fs::SubvolItem::to_open(&self.subvol_view(tree, v)?, tree, self.later)
+        })?;
+        let encrypted = flags & super::super::fs::SUBVOL_F_ENCRYPTED != 0;
+        match (encrypted, self.is_root_unlocked(tree)) {
+            (true, false) => Err(NxfsError::Locked),
+            (false, true) => Err(NxfsError::Corrupted),
+            _ => Ok(ptr),
         }
-        let ptr = self.get_with_shared(ROOT_TREE, &Key::new(tree, T_ROOT_ITEM, 0), |v| {
+    }
+
+    #[inline(never)]
+    fn root_of_volume_tree(&self, tree: u64) -> Result<TreePtr> {
+        let ptr = self.with_root_item(&Key::new(tree, T_ROOT_ITEM, 0), |v| {
             v.map(TreePtr::decode_tagged).transpose()
         })?;
         match ptr.filter(|p| !p.is_none()) {
-            Some(p) => Ok((p, true)),
+            Some(p) => Ok(p),
             None if tree == CSUM_TREE => Err(NxfsError::NotFound),
             None => Err(NxfsError::Corrupted),
         }

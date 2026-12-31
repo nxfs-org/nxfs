@@ -39,11 +39,11 @@ impl<D: BlockDevice> Volume<D> {
         {
             return Err(NxfsError::Invalid);
         }
+        let n = src_item.size.saturating_sub(src_off).min(len);
         dst_off
-            .checked_add(len.min(MAX_CLONE_BYTES))
+            .checked_add(n.min(MAX_CLONE_BYTES))
             .filter(|&n| n <= i64::MAX as u64)
             .ok_or(NxfsError::FileTooLarge)?;
-        let n = src_item.size.saturating_sub(src_off).min(len);
         if n == 0 {
             return Ok(0);
         }
@@ -92,8 +92,19 @@ impl<D: BlockDevice> Volume<D> {
         let to = dst_off.saturating_add(len).div_ceil(BLOCK as u64);
         self.shorten_tail(dst, to, u64::MAX, 0)?;
         let aligned = src_off.is_multiple_of(BLOCK as u64) && dst_off.is_multiple_of(BLOCK as u64);
-        // An inline destination is copied, not shared.
-        let copied = !aligned || self.inline_data(dst.ino)?.is_some();
+        // Data in the tree is in the way of extents. Behind it, it goes into a block of its
+        // own first; else the destination is copied, not shared.
+        let mut inline = self.inline_data(dst.ino)?.is_some();
+        if inline && aligned && dst_off != 0 {
+            let cost = self.write_cost(dst.ino, 0, 1)?.0;
+            self.txn(Class::Adding, cost.guessed(), |v| {
+                let mut i = v.checked(dst)?;
+                v.uninline(dst.ino, &mut i)?;
+                v.put_inode(dst.ino, &mut i)
+            })?;
+            inline = false;
+        }
+        let copied = !aligned || inline;
         let last = !copied && self.shares_last_block(src, src_off, dst, dst_off, len)?;
         let (n, cost) = if copied {
             let blocks = (WRITE_TXN_BLOCKS / self.reclaim_items_per_txn as u64).max(1) * most;

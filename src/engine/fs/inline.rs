@@ -45,15 +45,21 @@ impl<D: BlockDevice> Volume<D> {
     /// Enable or disable LZ4 compression of a regular file's future writes
     /// (existing data is not rewritten). The feature `lz4` is set by the commit with
     /// the first compressed extent. `NotSupported` in an encrypted subvolume that
-    /// was made without compression.
+    /// was made without compression. In a basic subvolume the flag is kept, and has its
+    /// effect when the subvolume is no longer basic (FORMAT 9).
     pub fn set_compression(&mut self, r: InodeRef, on: bool) -> Result<()> {
         if on && self.selected_is_encrypted() && !self.store.allow_lz4_for_selected() {
             return Err(NxfsError::NotSupported);
         }
-        self.txn(Class::Adding, Cost::INODE, |v| {
+        self.in_place(Class::Adding, Cost::INODE, Cost::INODE, |v| {
             let mut i = v.checked(r)?;
             if i.mode & S_IFMT != S_IFREG {
                 return Err(NxfsError::Invalid);
+            }
+            if v.store.class() == Class::Freeing
+                && !v.may_change_with_last(&[inode_key(r.ino)], &Cost::INODE)?
+            {
+                return Err(NxfsError::NoSpace);
             }
             if on {
                 i.flags |= INODE_COMPRESS;
@@ -207,6 +213,7 @@ impl<D: BlockDevice> Volume<D> {
     /// A write ending at `end` keeps the whole file inline: it is so already, or
     /// that is wanted, the file stays within `MAX_INLINE` bytes and it has no block
     /// extents (only, possibly, its inline item).
+    #[inline(never)]
     pub(crate) fn inline_write_data(
         &mut self,
         ino: u64,
@@ -233,6 +240,7 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Write into a file kept inline (`inline_write_data` returned data).
+    #[inline(never)]
     pub(crate) fn write_inline(
         &mut self,
         ino: u64,

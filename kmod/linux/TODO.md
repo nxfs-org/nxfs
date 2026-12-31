@@ -10,9 +10,23 @@ that must be met before the module can leave preview status.
 |---|---|---|
 | Long-term tests | The suites run for minutes. Races and leaks can take days to appear. `test/run-rw-soak.sh` runs for any time; no run of several days has been made. | Several days of mixed load with interspersed power loss; each volume passes `nxfs fsck` and matches the record of written data. |
 | Debugging kernels | All write suites pass on a kernel with lockdep, `DEBUG_VM`, slab debugging and `failslab`. With KASAN, all suites pass, but only the C part is instrumented, not the Rust core. KMSAN, UBSAN and kmemleak have not been used. | All suites run on such kernels without reports. |
-| xfstests | Only `fsx` is used so far. | The generic group runs; every excluded test is listed with its reason. |
+| xfstests | The generic group runs in a virtual machine: of 796 tests, 534 pass, 4 fail and 258 do not apply (see below). The setup is not part of this repository yet. | The setup is in the repository and runs with every change. |
 | Physical devices | All tests use a virtual disk. | Power loss and disconnection tests with a USB drive, an SSD and a hard disk. |
 | Review by a VFS expert | No review so far has been carried out by a kernel developer. | All findings are resolved. |
+
+### Failing tests of the generic group
+
+| Test | Reason |
+|---|---|
+| `generic/372` | `FIEMAP` marks an extent as shared as a whole. The test clones the middle of an extent and expects separate entries for its shared and unshared parts. |
+| `generic/441` | After a failed write of file data the mount is read-only, so the test cannot open its files for writing again. |
+| `generic/546` | On a full volume, a clone needs space for its metadata and fails with `ENOSPC`. |
+| `generic/563` | Writes to the device are not charged to the control group that has written the data. |
+
+The tests that do not apply require features that NXFS does not have, mainly quotas,
+encryption through `fscrypt`, `FIDEDUPERANGE`, `COLLAPSE_RANGE`, `INSERT_RANGE`, exchange
+of file ranges, `FITRIM`, NFS export, ID-mapped mounts, and other block sizes than 4 KiB,
+or programs and devices that the virtual machine does not have.
 
 ## Features
 
@@ -25,6 +39,7 @@ that must be met before the module can leave preview status.
 | NFS export | Inode numbers are never reused, which simplifies the implementation. Requires file handles and a lookup from an inode to its parent. |
 | `O_DIRECT` without a copy | Such reads and writes pass through the page cache. A read could go directly into the memory of the program where the file is not compressed. |
 | A failed write of file data | It ends the mount, like a failed commit: the core has mapped the new blocks before the device has written them. Other filesystems lose only the data of that file. |
+| Writeback of control groups | Writes to the device are not charged to the control group that has written the data, so `io.max` and `io.weight` do not limit them exactly. |
 | Names after a failed commit | Reads continue from the last commit, but names and attributes that the kernel has cached can still show the lost changes until the volume is mounted again. |
 
 ## Performance

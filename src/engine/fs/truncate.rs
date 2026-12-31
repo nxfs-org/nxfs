@@ -71,10 +71,17 @@ impl<D: BlockDevice> Volume<D> {
         long_tail: &mut bool,
     ) -> Result<(bool, u64, InodeItem)> {
         let (class, cost) = self.truncate_cost(r, size)?;
+        // (Not as the result of the transaction, as in `setattr_as`.)
+        let mut done = None;
+        let mut change = |v: &mut Self| {
+            done = Some(v.truncate_to(r, size, a, &cost, long_tail)?);
+            Ok(())
+        };
         match class {
-            Class::Freeing => self.removing(cost, |v| v.truncate_to(r, size, a, &cost, long_tail)),
-            _ => self.txn(class, cost, |v| v.truncate_to(r, size, a, &cost, long_tail)),
+            Class::Freeing => self.removing(cost, &mut change)?,
+            _ => self.txn(class, cost, &mut change)?,
         }
+        done.ok_or(NxfsError::Invalid)
     }
 
     #[inline(never)]

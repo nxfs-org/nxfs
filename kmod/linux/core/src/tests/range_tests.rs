@@ -773,3 +773,53 @@ fn scattered_pages_are_written_together() {
     let a = lookup(again.fs, again.root, b"f");
     assert!(again.read_all(a.ino) == file);
 }
+
+/// A mount that is refused has changed nothing on the device.
+#[test]
+fn a_refused_mount_writes_nothing() {
+    use nxfs::engine::format::{Key, ROOT_TREE, T_DEFAULT_SUBVOL};
+    let base = || {
+        let mut v = Volume::format(MemoryDisk::new(8192), UUID, HKEY, (4000, 0)).unwrap();
+        let root = v.root().unwrap();
+        v.create(root, b"f", 0o644).unwrap();
+        v
+    };
+    // The default subvolume is a read-only snapshot, or there is none.
+    for case in 0..2 {
+        let mut v = base();
+        let id = match case {
+            0 => v.snapshot(b"s", true).unwrap(),
+            _ => 0xdead,
+        };
+        v.sync().unwrap();
+        v.store.begin().unwrap();
+        v.store
+            .insert(
+                ROOT_TREE,
+                Key::new(0, T_DEFAULT_SUBVOL, 0),
+                &id.to_le_bytes(),
+            )
+            .unwrap();
+        v.store.commit((4001, 0)).unwrap();
+        let disk = v.unmount().unwrap();
+        let nblocks = disk.total_blocks();
+        let mut img = Box::new(TestImage {
+            disk: Mutex::new(disk),
+        });
+        let dev = (&mut *img as *mut TestImage).cast();
+        let mut fs = ptr::null_mut();
+        let opts = rw_opts(NXFS_K_MNT_DEFER_RECLAIM, 5000, 0);
+        reset_write_hook();
+        let rc = unsafe { nxfs_k_mount_ex(dev, nblocks, &opts, &mut fs) };
+        assert!(rc < 0 && fs.is_null(), "case {case}: {rc}");
+        if case == 0 {
+            assert_eq!(rc, -EROFS);
+        }
+        // (Also none that write what is there already.)
+        let calls = WRITE_HOOK.with(|s| {
+            let s = s.borrow();
+            s.write_block_calls + s.write_blocks_calls + s.flush_calls + s.discard_calls
+        });
+        assert_eq!(calls, 0, "case {case}");
+    }
+}

@@ -325,3 +325,39 @@ fn a_power_cut_during_a_change_on_a_full_volume() {
     }
     empty(&mut v, &full, "after the cuts");
 }
+
+/// Beside a snapshot, the flag does not take the room that is kept for deletions.
+#[test]
+fn the_flag_for_compression_leaves_room_to_delete_a_snapshot() {
+    let mut v = vol(4096, 1024);
+    let (full, snap) = fill(&mut v, true);
+    let mut refused = 0;
+    for round in 0..4 {
+        for &f in &full.files {
+            match v.set_compression(f, round % 2 == 0) {
+                Ok(()) => {}
+                Err(NxfsError::NoSpace) => refused += 1,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        v.sync().unwrap();
+    }
+    assert!(refused > 0);
+    check(&mut v, "flags beside a snapshot");
+    v.delete_subvol(snap.unwrap()).unwrap();
+    empty(&mut v, &full, "flags beside a snapshot");
+}
+
+/// The flag for compression can be taken away and given on a full volume.
+#[test]
+fn the_flag_for_compression_can_change_on_a_full_volume() {
+    let mut v = vol(4096, 1024);
+    let (full, _) = fill(&mut v, false);
+    for on in [true, false] {
+        for &f in &full.files {
+            v.set_compression(f, on).unwrap();
+        }
+        check(&mut v, "flags");
+    }
+    empty(&mut v, &full, "flags");
+}

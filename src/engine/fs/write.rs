@@ -123,15 +123,25 @@ impl<D: BlockDevice> Volume<D> {
 
     /// `write_once` inside the transaction.
     fn write_to(&mut self, ino: u64, mut i: InodeItem, off: u64, data: &[u8]) -> Result<usize> {
-        let end = off + data.len() as u64;
-        if let Some(old) = self.inline_write_data(ino, &i, end)? {
-            self.write_inline(ino, &mut i, off, data, old)?;
-        } else {
-            self.write_inner(ino, &mut i, off, data)?;
-        }
+        self.write_any(ino, &mut i, off, data)?;
         self.strip_in(ino, &mut i)?;
         self.put_inode(ino, &mut i)?;
         Ok(data.len())
+    }
+
+    /// Write `data` into the inode if the file stays that small, else into blocks.
+    #[inline(never)]
+    pub(super) fn write_any(
+        &mut self,
+        ino: u64,
+        i: &mut InodeItem,
+        off: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        match self.inline_write_data(ino, i, off + data.len() as u64)? {
+            Some(old) => self.write_inline(ino, i, off, data, old),
+            None => self.write_inner(ino, i, off, data),
+        }
     }
 
     /// Convert a preallocated extent range in place (`write_inner` helper,
@@ -260,11 +270,22 @@ impl<D: BlockDevice> Volume<D> {
         data: &[u8],
     ) -> Result<()> {
         if data.is_empty() {
-            return Ok(());
+            Ok(())
+        } else if self.selected_is_encrypted() {
+            self.write_inner_enc(ino, i, off, data)
+        } else {
+            self.write_inner_plain(ino, i, off, data)
         }
-        if self.selected_is_encrypted() {
-            return self.write_inner_enc(ino, i, off, data);
-        }
+    }
+
+    #[inline(never)]
+    fn write_inner_plain(
+        &mut self,
+        ino: u64,
+        i: &mut InodeItem,
+        off: u64,
+        data: &[u8],
+    ) -> Result<()> {
         let end = off
             .checked_add(data.len() as u64)
             .filter(|&e| e <= i64::MAX as u64)

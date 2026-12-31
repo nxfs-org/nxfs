@@ -14,6 +14,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::super::node::Expect;
+use super::super::sort;
 use super::super::store::ExtentItem;
 use super::repair::unless_damaged;
 use super::*;
@@ -171,7 +172,7 @@ impl<D: BlockDevice> Volume<D> {
                 e => stop = Some(e),
             },
         )?;
-        out.sort_unstable();
+        sort::sort(&mut out);
         stop.map_or(Ok(out), Err)
     }
 

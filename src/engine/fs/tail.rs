@@ -135,7 +135,7 @@ impl<D: BlockDevice> Volume<D> {
 
     /// How many extents a truncate has left behind the end, before block `to`. (Of
     /// more than one step may free, not all are counted.)
-    fn tail_items(&mut self, ino: u64, i: &InodeItem, to: u64) -> Result<usize> {
+    pub(super) fn tail_items(&mut self, ino: u64, i: &InodeItem, to: u64) -> Result<usize> {
         let deleted = i.nlink == 0;
         if !deleted && !self.has_marked_tail(ino, i)? {
             return Ok(0);

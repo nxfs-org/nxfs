@@ -596,3 +596,49 @@ fn a_clone_of_a_whole_file_shares_its_last_block() {
         clean(&mut v);
     }
 }
+
+/// A small file whose data is in the tree gets the hole and the shared blocks behind it,
+/// not a copy.
+#[test]
+fn a_clone_behind_the_data_of_a_small_file_copies_nothing() {
+    const B: u64 = BLOCK as u64;
+    let mut v = super::inline_tests::ivol();
+    let root = v.root().unwrap();
+    let src = v.create(root, b"src", 0o644).unwrap();
+    v.write_at(src, 2000 * B, &data()).unwrap();
+    let len = v.getattr(src).unwrap().size;
+    let dst = v.create(root, b"dst", 0o644).unwrap();
+    v.write_at(dst, 0, b"ten bytes!").unwrap();
+    v.sync().unwrap();
+    let before = v.statfs().1;
+    let mut done = B;
+    while done < len {
+        done += v.clone_range(src, done, dst, done, len - done).unwrap();
+    }
+    v.sync().unwrap();
+    let used = v.statfs().1 - before;
+    assert!(used < 32, "{used} blocks");
+    assert_eq!(v.getattr(dst).unwrap().blocks, 513);
+    let (a, b) = (read(&mut v, src), read(&mut v, dst));
+    assert!(b[..10] == *b"ten bytes!" && b[10..BLOCK].iter().all(|&x| x == 0));
+    assert!(a[BLOCK..] == b[BLOCK..]);
+    clean(&mut v);
+}
+
+/// The end is that of the source, not of the length that was asked for.
+#[test]
+fn a_clone_up_to_the_largest_size_of_a_file() {
+    let mut v = vol(4096, 1024);
+    let root = v.root().unwrap();
+    let src = v.create(root, b"src", 0o644).unwrap();
+    v.write_at(src, 0, &[7; 4095]).unwrap();
+    let dst = v.create(root, b"dst", 0o644).unwrap();
+    let at = i64::MAX as u64 - 4095;
+    assert_eq!(v.clone_range(src, 0, dst, at, 8192), Ok(4095));
+    assert_eq!(v.getattr(dst).unwrap().size, i64::MAX as u64);
+    assert_eq!(
+        v.clone_range(src, 0, dst, at + 1, 8192),
+        Err(NxfsError::FileTooLarge)
+    );
+    clean(&mut v);
+}

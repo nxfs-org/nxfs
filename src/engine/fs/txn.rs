@@ -7,6 +7,16 @@ use super::*;
 /// whether there is room now.
 const ROOM_RECLAIM_TXNS: u64 = 16;
 
+/// How a call changes the volume (`txn`).
+enum Opened {
+    /// As a part of the group that is running.
+    Group,
+    /// In a transaction of its own.
+    Alone,
+    /// In the batch, which goes back to this point if the call fails.
+    Batch(SavePoint),
+}
+
 impl<D: BlockDevice> Volume<D> {
     /// Run one API call's changes. Per-call mode: one transaction,
     /// committed before returning. Batched mode: the call joins the running
@@ -23,6 +33,54 @@ impl<D: BlockDevice> Volume<D> {
         cost: Cost,
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
+        match self.txn_open(class, &cost)? {
+            Opened::Group => f(self),
+            Opened::Alone => self.txn_now(class, |v| {
+                v.store.enter(class, &cost);
+                #[cfg(test)]
+                let limit = v.store.test_limit(&cost);
+                let r = f(v)?;
+                #[cfg(test)]
+                v.store.test_check_limit(limit, &cost);
+                Ok(r)
+            }),
+            Opened::Batch(sp) => {
+                #[cfg(test)]
+                let limit = self.store.test_limit(&cost);
+                #[cfg(test)]
+                let txn_before_call = self.store.test_txn_snapshot();
+                let res = f(self);
+                #[cfg(test)]
+                {
+                    self.store
+                        .test_record_txn_changes(&txn_before_call, "batched call");
+                    let undo = TEST_UNDO_SUCCESSFUL_CALL.with(core::cell::Cell::get);
+                    if undo && res.is_ok() {
+                        self.store.rollback(sp);
+                        self.store
+                            .test_assert_txn_restored(&txn_before_call, "undone call");
+                        return Err(NxfsError::Invalid);
+                    }
+                }
+                let kept = self.txn_close(class, sp, res.as_ref().err().copied());
+                #[cfg(test)]
+                match kept {
+                    Ok(()) => self.store.test_check_limit(limit, &cost),
+                    Err(_) => self
+                        .store
+                        .test_assert_txn_restored(&txn_before_call, "failed call"),
+                }
+                kept?;
+                self.commit_long_batch()?;
+                res
+            }
+        }
+    }
+
+    /// The beginning of `txn`. (It is not in the frame of the call that follows, and
+    /// `txn_close` is not either: a kernel stack is small.)
+    #[inline(never)]
+    fn txn_open(&mut self, class: Class, cost: &Cost) -> Result<Opened> {
         if self.sv_read_only {
             return Err(NxfsError::ReadOnly); // a read-only snapshot
         }
@@ -35,84 +93,64 @@ impl<D: BlockDevice> Volume<D> {
             cached.zeroize();
         }
         if self.grouped {
-            return f(self); // in the transaction of the whole group
+            return Ok(Opened::Group); // in the transaction of the whole group
         }
         if !self.store.is_read_only() && !self.store.needs_remount() {
-            match self.make_room(class, &cost) {
+            match self.make_room(class, cost) {
                 // (Each step looks for itself what it may use: `may_free`.)
                 Err(NxfsError::NoSpace) if class == Class::Freeing => {}
                 r => r?,
             }
         }
-        let Durability::Batched { max_dirty_nodes } = self.durability else {
-            return self.txn_now(class, |v| {
-                v.store.enter(class, &cost);
-                #[cfg(test)]
-                let limit = v.store.test_limit(&cost);
-                let r = f(v)?;
-                #[cfg(test)]
-                v.store.test_check_limit(limit, &cost);
-                Ok(r)
-            });
-        };
+        if !matches!(self.durability, Durability::Batched { .. }) {
+            return Ok(Opened::Alone);
+        }
         if !self.store.in_txn() {
             self.store.begin()?;
         }
-        self.store.enter(class, &cost);
-        #[cfg(test)]
-        let limit = self.store.test_limit(&cost);
+        self.store.enter(class, cost);
         let sp = self.store.savepoint().ok_or(NxfsError::Invalid)?;
-        #[cfg(test)]
-        let txn_before_call = self.store.test_txn_snapshot();
-        let res = f(self).and_then(|v| self.store.not_poisoned().map(|()| v));
+        Ok(Opened::Batch(sp))
+    }
+
+    /// The end of a call that has joined the batch: keep its changes, or undo them if it
+    /// `failed` or if they cannot be kept.
+    #[inline(never)]
+    fn txn_close(&mut self, class: Class, sp: SavePoint, failed: Option<NxfsError>) -> Result<()> {
+        let res = failed.map_or(Ok(()), Err);
+        let res = res.and_then(|()| self.store.not_poisoned());
         // (It never takes more than it said. If it did, the batch could not be
         // committed.)
-        let res = res.and_then(|v| match self.store.has_room(class, &Cost::NONE) {
-            true => Ok(v),
+        let res = res.and_then(|()| match self.store.has_room(class, &Cost::NONE) {
+            true => Ok(()),
             false => Err(NxfsError::NoSpace),
         });
-        match res {
-            Ok(v) => {
-                #[cfg(test)]
-                if TEST_UNDO_SUCCESSFUL_CALL.with(core::cell::Cell::get) {
-                    self.store.test_record_txn_changes(
-                        &txn_before_call,
-                        "forced successful call before rollback",
-                    );
-                    self.store.rollback(sp);
-                    self.store.test_assert_txn_restored(
-                        &txn_before_call,
-                        "forced successful call rollback",
-                    );
-                    return Err(NxfsError::Invalid);
-                }
-                self.store.release_savepoint();
-                #[cfg(test)]
-                {
-                    self.store
-                        .test_assert_undo_released("successful batched call");
-                    self.store.test_check_limit(limit, &cost);
-                }
-                self.store.use_leaving(false);
-                // (Without freeing what was deleted: this call has not asked for it.)
-                if self.store.dirty_len() >= max_dirty_nodes || self.store.batch_is_long() {
-                    self.commit_batch()?;
-                }
-                Ok(v)
-            }
-            Err(e) => {
-                #[cfg(test)]
-                self.store
-                    .test_record_txn_changes(&txn_before_call, "batched call before rollback");
-                self.wipe_io_block();
-                self.store.rollback(sp);
-                #[cfg(test)]
-                self.store
-                    .test_assert_txn_restored(&txn_before_call, "batched call rollback");
-                self.store.use_leaving(false);
-                Err(e)
-            }
+        if res.is_err() {
+            self.wipe_io_block();
+            self.store.rollback(sp);
+            self.store.use_leaving(false);
+            return res;
         }
+        self.store.release_savepoint();
+        #[cfg(test)]
+        self.store
+            .test_assert_undo_released("successful batched call");
+        self.store.use_leaving(false);
+        Ok(())
+    }
+
+    /// After a call of the batch: commit the batch if it is long. (Without freeing what was
+    /// deleted: this call has not asked for it.)
+    #[inline(never)]
+    fn commit_long_batch(&mut self) -> Result<()> {
+        let long = match self.durability {
+            Durability::Batched { max_dirty_nodes } => self.store.dirty_len() >= max_dirty_nodes,
+            _ => false,
+        };
+        if long || self.store.batch_is_long() {
+            self.commit_batch()?;
+        }
+        Ok(())
     }
 
     /// Run several calls as one: all of them are done, or none is, in memory
@@ -334,9 +372,16 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Commit everything, record a clean unmount and return the device.
     pub fn unmount(mut self) -> Result<D> {
-        self.sync()?;
-        self.store.mark_clean(self.now)?;
+        self.finish()?;
         Ok(self.into_dev())
+    }
+
+    /// `unmount` without giving the device back: commit what is left and mark the volume
+    /// as cleanly unmounted. After it, only drop the volume. (`unmount` moves it, which
+    /// takes 3 KiB of the stack.)
+    pub fn finish(&mut self) -> Result<()> {
+        self.sync()?;
+        self.store.mark_clean(self.now)
     }
 
     /// Whether the volume was cleanly unmounted before this mount.

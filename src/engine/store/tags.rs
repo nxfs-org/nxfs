@@ -16,8 +16,13 @@ impl<D: BlockDevice> Store<D> {
         {
             return Ok(Some(*p));
         }
+        let owner = self.map_tree(subvol);
         let val = self
-            .get_shared(subvol, &Key::new(0, T_CRYPT_META, 0))?
+            .get_in(
+                owner,
+                self.root_but_of_tags(owner)?,
+                &Key::new(0, T_CRYPT_META, 0),
+            )?
             .ok_or(NxfsError::Corrupted)?;
         let root = super::super::fs::CryptMetaItem::decode(&val)?.tags;
         Ok((!root.is_none()).then_some(root))
@@ -37,6 +42,7 @@ impl<D: BlockDevice> Store<D> {
     /// Before the first change of the tag tree `tt` in a transaction, also one that makes
     /// it. The commit puts the new pointer to it into the item CRYPT_META: the path to
     /// that is copied now, so that nothing is added then (SPACE 3, lemma 2).
+    #[inline(never)]
     pub(super) fn copy_way_to_tags(&mut self, tt: u64) -> Result<()> {
         let root = self.root_of(tt);
         if matches!(root, Ok(p) if p.generation == self.txn()?.tgen) {

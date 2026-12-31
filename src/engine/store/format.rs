@@ -152,7 +152,7 @@ impl<D: BlockDevice> Store<D> {
         }
         // Nothing is "loaded": settle records every root item.
         let loaded_roots = BTreeMap::new();
-        self.txn = Some(Txn {
+        self.txn = Some(try_box(Txn {
             tgen,
             roots: roots.into(),
             loaded_roots: loaded_roots.into(),
@@ -182,7 +182,7 @@ impl<D: BlockDevice> Store<D> {
             new_chunks: Vec::new(),
             known: Default::default(),
             undo: None,
-        });
+        })?);
         // Contents written directly into the empty leaves (no allocation).
         let put_item = |s: &mut Self, tree: u64, k: Key, v: Vec<u8>| -> Result<()> {
             let place = places.iter().find(|p| p.1 == tree);

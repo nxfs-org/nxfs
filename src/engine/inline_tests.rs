@@ -18,7 +18,7 @@ use super::tests::{HKEY, UUID};
 use crate::error::NxfsError;
 use crate::storage::MemoryDisk;
 
-fn ivol() -> Volume<MemoryDisk> {
+pub(super) fn ivol() -> Volume<MemoryDisk> {
     Volume::format_features(
         MemoryDisk::new(4096),
         UUID,

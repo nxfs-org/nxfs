@@ -32,6 +32,7 @@ pub mod pool;
 ))]
 mod relink;
 pub mod send;
+pub(crate) mod sort;
 pub mod store;
 
 #[cfg(test)]

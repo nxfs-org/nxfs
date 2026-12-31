@@ -89,7 +89,7 @@ impl<D: BlockDevice> Store<D> {
                 out.complete &= but_no_mem(read)?.is_some();
             }
         }
-        out.nodes.sort_unstable_by_key(|n| n.block);
+        sort::sort_by_key(&mut out.nodes, |n| n.block);
         // Damage: nothing has two parents here.
         if out.nodes.windows(2).any(|w| w[0].block == w[1].block) {
             out.nodes.dedup_by_key(|n| n.block);

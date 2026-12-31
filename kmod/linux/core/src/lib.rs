@@ -132,7 +132,11 @@ unsafe extern "C" {
     #[cfg(all(not(test), target_os = "none"))]
     unsafe fn nxfs_c_free(ptr: *mut u8, size: usize, align: usize);
     #[cfg(all(not(test), target_os = "none"))]
-    unsafe fn nxfs_c_try(f: unsafe extern "C" fn(*mut c_void), data: *mut c_void) -> bool;
+    unsafe fn nxfs_c_try(
+        dev: *mut c_void,
+        f: unsafe extern "C" fn(*mut c_void),
+        data: *mut c_void,
+    ) -> bool;
     #[cfg(all(not(test), target_os = "none"))]
     unsafe fn nxfs_c_try_direct(f: unsafe extern "C" fn(*mut c_void), data: *mut c_void) -> bool;
     #[cfg(all(not(test), target_os = "none"))]
@@ -477,6 +481,8 @@ pub struct NxfsK {
     /// A call has panicked: what it was changing may be half done, so no later call
     /// looks at it, and its memory is never given back.
     dead: AtomicBool,
+    /// The mount of the shim.
+    dev: *mut c_void,
 }
 
 /// ACLs that the next change stores, in the same transaction: a file is never there
@@ -498,7 +504,7 @@ impl NextAcls {
         volume: &mut Volume<KernelDevice>,
         cost: Cost,
         in_place: bool,
-        f: impl Fn(&mut Volume<KernelDevice>) -> Result<(InodeRef, T), NxfsError>,
+        mut f: impl FnMut(&mut Volume<KernelDevice>) -> Result<(InodeRef, T), NxfsError>,
     ) -> Result<(InodeRef, T), NxfsError> {
         let all = [
             (ACL_ACCESS, self.access.as_deref()),
@@ -513,8 +519,11 @@ impl NextAcls {
         else {
             return f(volume);
         };
-        let change = |v: &mut Volume<KernelDevice>| {
-            let done = f(v)?;
+        // (Not as the result of the transaction, which would copy it several times: all of
+        // that is on the stack.)
+        let mut result = None;
+        let mut change = |v: &mut Volume<KernelDevice>| {
+            let done = result.insert(f(v)?);
             for (name, value) in all {
                 match value {
                     None => {}
@@ -528,25 +537,27 @@ impl NextAcls {
             for (name, value) in &xattrs {
                 v.set_xattr(done.0, name, value, 0)?;
             }
-            Ok(done)
+            Ok(())
         };
-        match volume.grouped(Class::Adding, cost + more, change) {
+        match volume.grouped(Class::Adding, cost + more, &mut change) {
             Err(NxfsError::NoSpace) if in_place => {
-                volume.grouped(Class::Freeing, Cost::items(3, 0), change)
+                volume.grouped(Class::Freeing, Cost::items(3, 0), &mut change)?;
             }
-            r => r,
+            r => r?,
         }
+        result.ok_or(NxfsError::Invalid)
     }
 }
 
 impl NxfsK {
-    fn new(volume: Volume<KernelDevice>, root: InodeRef) -> Self {
+    fn new(dev: *mut c_void, volume: Volume<KernelDevice>, root: InodeRef) -> Self {
         Self {
             volume,
             root,
             next_acls: NextAcls::default(),
             next_xattrs: Vec::new(),
             dead: AtomicBool::new(false),
+            dev,
         }
     }
 }
@@ -567,7 +578,7 @@ fn guarded<R>(fs: *mut NxfsK, dead: R, f: impl FnOnce() -> R) -> R {
     if is_dead(fs) {
         return dead;
     }
-    match catch(f) {
+    match catch(dev_of(fs), f) {
         Some(r) => r,
         None => {
             if !fs.is_null() {
@@ -577,6 +588,20 @@ fn guarded<R>(fs: *mut NxfsK, dead: R, f: impl FnOnce() -> R) -> R {
             dead
         }
     }
+}
+
+/// The same for the calls that make the handle.
+fn guarded_first(dev: *mut c_void, f: impl FnOnce() -> i32) -> i32 {
+    catch(dev, f).unwrap_or(-EIO)
+}
+
+/// The mount of the shim that `fs` belongs to.
+fn dev_of(fs: *mut NxfsK) -> *mut c_void {
+    if fs.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: as in `is_dead`; the field never changes.
+    unsafe { *ptr::addr_of!((*fs).dev) }
 }
 
 /// Like [`guarded`], but always runs on the caller's stack without offloading
@@ -603,12 +628,12 @@ fn guarded_last<R>(fs: *mut NxfsK, dead: R, f: impl FnOnce() -> R) -> R {
     if is_dead(fs) {
         return dead;
     }
-    catch(f).unwrap_or(dead)
+    catch(dev_of(fs), f).unwrap_or(dead)
 }
 
 /// `f`, or `None` if it has panicked.
 #[cfg(any(test, not(target_os = "none")))]
-fn catch<R>(f: impl FnOnce() -> R) -> Option<R> {
+fn catch<R>(_dev: *mut c_void, f: impl FnOnce() -> R) -> Option<R> {
     #[cfg(test)]
     {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).ok()
@@ -621,7 +646,7 @@ fn catch<R>(f: impl FnOnce() -> R) -> Option<R> {
 
 #[cfg(any(test, not(target_os = "none")))]
 fn catch_direct<R>(f: impl FnOnce() -> R) -> Option<R> {
-    catch(f)
+    catch(ptr::null_mut(), f)
 }
 
 /// `f`, or `None` if it has panicked.
@@ -632,7 +657,7 @@ fn catch_direct<R>(f: impl FnOnce() -> R) -> Option<R> {
 /// Nothing else is held there: a panic comes from Rust code or from `nxfs_c_alloc`, and
 /// every other function of the shim has ended its work when it returns.
 #[cfg(all(not(test), target_os = "none"))]
-fn catch<R>(f: impl FnOnce() -> R) -> Option<R> {
+fn catch<R>(dev: *mut c_void, f: impl FnOnce() -> R) -> Option<R> {
     struct Call<F, R> {
         f: Option<F>,
         out: Option<R>,
@@ -649,7 +674,7 @@ fn catch<R>(f: impl FnOnce() -> R) -> Option<R> {
         out: None,
     };
     // SAFETY: `run` gets the pointer that it expects, and `call` lives until it is back.
-    let panicked = unsafe { nxfs_c_try(run_of(&call), ptr::from_mut(&mut call).cast()) };
+    let panicked = unsafe { nxfs_c_try(dev, run_of(&call), ptr::from_mut(&mut call).cast()) };
     fn run_of<F: FnOnce() -> R, R>(_: &Call<F, R>) -> unsafe extern "C" fn(*mut c_void) {
         run::<F, R>
     }
@@ -885,7 +910,7 @@ fn root_of(volume: &mut Volume<KernelDevice>) -> nxfs::Result<InodeRef> {
 /// `dev` and `out` must be valid for the call. The C shim keeps `dev` alive
 /// until the returned handle is unmounted, and serializes all handle calls.
 pub unsafe extern "C" fn nxfs_k_mount(dev: *mut c_void, nblocks: u64, out: *mut *mut NxfsK) -> i32 {
-    guarded(ptr::null_mut(), -EIO, move || {
+    guarded_first(dev, move || {
         let _ctx = AllocCtxGuard::read_only();
         if dev.is_null() || nblocks == 0 || out.is_null() {
             return -EINVAL;
@@ -919,7 +944,7 @@ pub unsafe extern "C" fn nxfs_k_mount(dev: *mut c_void, nblocks: u64, out: *mut 
             Ok(root) => root,
             Err(err) => return linux_errno(err),
         };
-        match try_box_nxfs_k(NxfsK::new(volume, root)) {
+        match try_box_nxfs_k(NxfsK::new(dev, volume, root)) {
             Ok(ptr) => {
                 *out = ptr;
                 0
@@ -1144,27 +1169,31 @@ pub unsafe extern "C" fn nxfs_k_readdir(
             Err(err) => return linux_errno(err) as isize,
         };
         let mut emitted: isize = 0;
-        match fs.volume.readdir_visit(dir, cookie, 128, |entry| {
-            // SAFETY: `entry.name` is borrowed from the pinned B-tree leaf for the
-            // duration of the callback, and the C callback must not retain the
-            // pointer after returning.
-            if unsafe {
-                cb(
-                    ctx,
-                    entry.ino,
-                    entry.name.as_ptr(),
-                    entry.name.len(),
-                    entry.ty,
-                    entry.next,
-                )
-            } == 0
-            {
-                return Ok(false);
-            }
-            emitted += 1;
-            Ok(true)
-        }) {
-            Ok(()) => emitted,
+        // (Without the access time, as in `nxfs_k_read`.)
+        let now = fs.volume.now();
+        match fs
+            .volume
+            .readdir_visit_shared(dir, cookie, 128, now, |entry| {
+                // SAFETY: `entry.name` is borrowed from the pinned B-tree leaf for the
+                // duration of the callback, and the C callback must not retain the
+                // pointer after returning.
+                if unsafe {
+                    cb(
+                        ctx,
+                        entry.ino,
+                        entry.name.as_ptr(),
+                        entry.name.len(),
+                        entry.ty,
+                        entry.next,
+                    )
+                } == 0
+                {
+                    return Ok(false);
+                }
+                emitted += 1;
+                Ok(true)
+            }) {
+            Ok(_) => emitted,
             Err(err) => linux_errno(err) as isize,
         }
     })
@@ -1200,8 +1229,10 @@ pub unsafe extern "C" fn nxfs_k_read(
         };
         // SAFETY: the C caller provides `len` writable bytes for this call.
         let out = unsafe { slice::from_raw_parts_mut(buf, len) };
-        match fs.volume.read_at(inode, off, out) {
-            Ok(n) => n as isize,
+        // (Never with a change of the access time, which would need more stack than a
+        // reading call has asked for: the times are up to the caller.)
+        match fs.volume.read_at_shared(inode, off, out, fs.volume.now()) {
+            Ok((n, _)) => n as isize,
             Err(err) => linux_errno(err) as isize,
         }
     })
@@ -1451,7 +1482,7 @@ pub unsafe extern "C" fn nxfs_k_mount_ex(
     opts: *const NxfsKMountOpts,
     out: *mut *mut NxfsK,
 ) -> i32 {
-    guarded(ptr::null_mut(), -EIO, move || {
+    guarded_first(dev, move || {
         if dev.is_null() || nblocks == 0 || opts.is_null() || out.is_null() {
             return -EINVAL;
         }
@@ -1492,13 +1523,14 @@ pub unsafe extern "C" fn nxfs_k_mount_ex(
         mopts.reclaim_on_request = !parsed.read_only;
         mopts.atime = parsed.atime;
         mopts.no_dir_atime = parsed.no_dir_atime;
+        // Always read-only first: a mount that is refused below has written nothing.
         let mut volume = match Volume::mount_with(
             KernelDevice {
                 dev,
                 nblocks,
                 writable: !parsed.read_only,
             },
-            parsed.read_only,
+            true,
             parsed.now,
             &mopts,
         ) {
@@ -1517,15 +1549,15 @@ pub unsafe extern "C" fn nxfs_k_mount_ex(
             Err(err) => return linux_errno(err),
         };
         if !parsed.read_only {
-            if volume.is_read_only() {
-                return -EROFS;
+            if let Err(err) = volume.remount(false, parsed.now) {
+                return linux_errno(err);
             }
             volume.set_client_keeps_times(true);
             if let Err(err) = volume.set_durability(parsed.durability) {
                 return linux_errno(err);
             }
         }
-        match try_box_nxfs_k(NxfsK::new(volume, root)) {
+        match try_box_nxfs_k(NxfsK::new(dev, volume, root)) {
             Ok(ptr) => {
                 *out = ptr;
                 0
@@ -1615,8 +1647,8 @@ pub unsafe extern "C" fn nxfs_k_umount_clean(fs: *mut NxfsK, sec: i64, nsec: u32
         if let Err(err) = boxed.volume.set_now((sec as u64, nsec)) {
             return linux_errno(err);
         }
-        match boxed.volume.unmount() {
-            Ok(_) => 0,
+        match boxed.volume.finish() {
+            Ok(()) => 0,
             Err(err) => linux_errno(err),
         }
     })
@@ -2353,9 +2385,13 @@ pub unsafe extern "C" fn nxfs_k_setattr(
         } else if promised {
             fs.volume.setattr_promised(target, &sa)
         } else {
-            let set = |v: &mut Volume<KernelDevice>| Ok((target, v.setattr_with(target, &sa)?));
+            let mut item = None;
+            let set = |v: &mut Volume<KernelDevice>| {
+                item = Some(v.setattr_with(target, &sa)?);
+                Ok((target, ()))
+            };
             acls.with(Vec::new(), &mut fs.volume, Cost::INODE, true, set)
-                .map(|r| r.1)
+                .and_then(|_| item.ok_or(NxfsError::Invalid))
         };
         match res {
             Ok(item) => {

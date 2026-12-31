@@ -58,7 +58,7 @@ impl<D: BlockDevice> Store<D> {
     pub(crate) fn has_changes(&self) -> bool {
         let changed =
             |t: &Txn| !(t.dirty.is_empty() && t.pending_free.is_empty() && t.ref_delta.is_empty());
-        self.txn.as_ref().is_some_and(changed)
+        self.txn.as_deref().is_some_and(changed)
     }
 
     #[cfg(any(test, feature = "test-internals"))]

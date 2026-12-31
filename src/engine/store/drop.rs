@@ -129,7 +129,7 @@ impl<D: BlockDevice> Store<D> {
             }
             Ok(())
         })?;
-        all.sort_unstable_by_key(|(k, _)| *k);
+        sort::sort_by_key(&mut all, |(k, _)| *k);
         Ok(all)
     }
 

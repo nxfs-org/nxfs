@@ -238,9 +238,20 @@ impl<D: BlockDevice> Store<D> {
     ) -> Result<R> {
         let mapped = self.map_tree(tree);
         let (root, _) = self.root_ptr(mapped)?;
+        self.with_item_in(mapped, root, key, f)
+    }
+
+    /// `get_with_shared` in the mapped tree `tree` with the root `root`.
+    pub(super) fn with_item_in<R>(
+        &self,
+        tree: u64,
+        root: TreePtr,
+        key: &Key,
+        f: impl FnOnce(Option<&[u8]>) -> Result<R>,
+    ) -> Result<R> {
         #[cfg(any(test, feature = "test-internals"))]
         count_tree_op(0);
-        self.find_leaf(mapped, root, key, |n| {
+        self.find_leaf(tree, root, key, |n| {
             let Body::Leaf(v) = &n.body else {
                 return Err(NxfsError::Corrupted);
             };
@@ -339,7 +350,7 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
-    fn first_in_root(
+    pub(super) fn first_in_root(
         &self,
         tree: u64,
         root: TreePtr,
@@ -421,7 +432,12 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
-    fn seek_le_in(&self, tree: u64, root: TreePtr, key: &Key) -> Result<Option<(Key, Vec<u8>)>> {
+    pub(super) fn seek_le_in(
+        &self,
+        tree: u64,
+        root: TreePtr,
+        key: &Key,
+    ) -> Result<Option<(Key, Vec<u8>)>> {
         let mut k = *key;
         loop {
             let (low, found) = self.find_leaf(tree, root, &k, |n| Self::leaf_seek_le(n, &k))?;

@@ -28,6 +28,7 @@ use super::format::*;
 use super::ncache::{Cell, NodeArc, NodeCache, Origin, zeroize_node_plaintext};
 use super::node::{Body, Expect, HeldNode, Node, TreeSort, make_room};
 use super::pool::{CommitIds, SlotPut};
+use super::sort;
 use crate::error::NxfsError;
 use crate::format::items::subvol::{Status, SubvolRef};
 use crate::storage::BlockDevice;
@@ -1743,7 +1744,8 @@ pub struct Store<D: BlockDevice> {
     /// Clean-node cache, block scratch and corrected-read count, behind
     /// one cell so the read path takes `&self` (`ncache`).
     nc: Cell<NodeCache>,
-    txn: Option<Txn>,
+    /// (On the heap: a commit moves it around, and it is large for a kernel stack.)
+    txn: Option<Box<Txn>>,
     meta_cursor: u64,
     data_cursor: u64,
     /// Locality policy: set for `MODE_META`/`MODE_DATA` once that kind's
@@ -1801,7 +1803,7 @@ pub struct Store<D: BlockDevice> {
     deferred: VecDeque<(u64, RangeSet)>,
     /// Freed blocks whose ring hold has ended but which have not been
     /// discarded yet. Kept in `deferred_all` so they remain unallocatable
-    /// until `discard_some` or `drain_undiscarded` discards them.
+    /// until `discard_some` discards them or `use_held_back` needs them.
     undiscarded: RangeSet,
     pub(crate) discards: Discards,
     /// See `Volume::set_reclaim_blocks_per_txn`.
@@ -2114,7 +2116,7 @@ impl<D: BlockDevice> Store<D> {
     }
 
     fn txn(&mut self) -> Result<&mut Txn> {
-        self.txn.as_mut().ok_or(NxfsError::Invalid)
+        self.txn.as_deref_mut().ok_or(NxfsError::Invalid)
     }
 
     /// Pool: install allocation zones (system chunks from the label, and

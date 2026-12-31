@@ -21,7 +21,7 @@ impl<D: BlockDevice> Store<D> {
         self.refresh_blocked();
         self.join_old = true;
         let tgen = self.generation_after(self.committed.generation)?;
-        self.txn = Some(Txn {
+        self.txn = Some(try_box(Txn {
             tgen,
             roots: Default::default(),
             loaded_roots: Default::default(),
@@ -47,7 +47,7 @@ impl<D: BlockDevice> Store<D> {
             new_chunks: Vec::new(),
             known: Default::default(),
             undo: None,
-        });
+        })?);
         // Readers take `&self` and do not record roots in the transaction:
         // record the current subvolume's root once here, as its first read
         // used to (a lookup failure surfaces at that first read instead).
@@ -93,7 +93,7 @@ impl<D: BlockDevice> Store<D> {
         self.txn.clone().map(|mut txn| {
             txn.undo = None;
             TxnSnapshot {
-                txn,
+                txn: *txn,
                 chunks: self.all_chunks(),
                 zones: ZoneSnapshot {
                     excl: [

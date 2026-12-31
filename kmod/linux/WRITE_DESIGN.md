@@ -31,6 +31,8 @@ Per mount (`struct nxfs_sb_info`):
 | `times_short` | The last commit did not make room for access times. |
 | `wb_reserve`, `wb_reserve_lock` | A writeback run of 128 KiB for when there is no memory. |
 | `wq`, `commit_work` | One worker with a fresh stack; the periodic commit. |
+| `stack_wq` | Reading calls, I/O and allocations for tasks that have little stack left (section 8). |
+| `gone`, `gone_work` | The device was removed: every call fails, and the core is shut down. |
 | `shrinker`, `cache_nodes` | Per-mount shrinker for clean tree nodes, and their last count. |
 
 Per inode (`struct nxfs_inode_info`): `wb_sem` (section 3), `dirty_pages` (for
@@ -83,6 +85,8 @@ checksums need pages that do not change meanwhile. A write then waits for its
 writeback and for all writes to the device that were sent until then
 (`nxfs_io_wait_sent()`), returns their error, and drops the pages
 (`nxfs_write_through()`). It is durable after `fsync`, as with other filesystems.
+The data of a small file is stored in the tree: it reaches the device with the next
+commit, which also reports an error of the device.
 Without `O_DIRECT` only the commit waits for the device: an error of the device
 then ends the mount (section 7), and the next `fsync` reports it.
 
@@ -247,6 +251,12 @@ writes and flushes.
   waits for single writes. That flush fails, and so does the commit.
 - **Background writeback** of data or inodes records its error in the mapping,
   so that the next `fsync` reports it.
+- **The device is removed** (`nxfs_device_gone()`). From then on every read, write,
+  change and sync fails; names, attributes and mapped pages that are in the cache can
+  still be seen. The driver
+  calls this, and I/O on its way can end only after it has gone on, so it does not
+  wait for `sbi->lock`: `gone_work` shuts the core down later. Everything that was
+  committed is there when the device is back and mounted again.
 - **A panic in the core** ends the call, not the task. The task holds
   `sbi->lock`, so killing it would block every other user of the volume until a
   reboot. Each entry point of the core runs inside `nxfs_c_try()`, which records
@@ -265,8 +275,8 @@ writes and flushes.
     calculation is not written to the disk.
 
 `fail_write_after`, `fail_flush_after`, `fail_bio_after`, `fail_copy_every`,
-`fail_charge`, `fail_large_alloc`, `panic_after`, `panic_null` and `no_stack` are
-module parameters that cause these cases in tests.
+`fail_charge`, `fail_large_alloc`, `panic_after`, `panic_null`, `no_stack` and
+`low_stack` are module parameters that cause these cases in tests.
 
 ## 8. Memory and stack
 
@@ -285,16 +295,30 @@ module parameters that cause these cases in tests.
 - Writeback does not depend on memory: without any, it uses `wb_reserve`, and
   device writes wait for those on their way and go out from the caller's memory.
 - The cache of clean tree nodes takes 1/64 of the memory, 4 to 128 MiB.
-- **Stack.** `nxfs_run_work()` calls the core where it is if 13.5 KiB of the
-  stack are left (`NXFS_CALL_STACK`) and the task is not in memory reclaim;
-  otherwise on the worker. `src/engine/stack_budget_tests.rs` measures the calls.
-  A reading call can come from a page fault deep inside another subsystem. It
-  needs 10.5 KiB (`NXFS_READ_STACK`), and moves to the workqueue `nxfs_call_wq` if
-  they are not there. In the test suites, on a virtual disk, changing calls used
-  up to 10.5 KiB and reading calls up to 5.8 KiB, with the block layer
-  (`NXFS_STACK_USE`); the rest is for the longer path to a real drive.
-  `core/build-kernel-obj.sh` refuses an object in which a
-  single function takes more than 3 KiB.
+- **Stack.** `core/stack-depth.py` calculates the deepest path of calls in the core
+  from its object, and `core/build-kernel-obj.sh` refuses one that needs more than
+  14 KiB, or 8 KiB for a reading call. These are upper bounds: some of the paths are
+  not possible in the module. In the test suites, on a virtual disk, changing calls
+  used up to 11.4 KiB and reading calls up to 5.8 KiB, with the block layer
+  (`NXFS_STACK_USE`).
+  - `nxfs_run_work()` calls the core where it is if 14.5 KiB of the stack are left
+    (`NXFS_CALL_STACK`) and the task is not in memory reclaim; otherwise on the
+    worker.
+  - A reading call can come from a page fault deep inside another subsystem. It
+    needs 10.5 KiB (`NXFS_READ_STACK`), and moves to the workqueue `stack_wq` of
+    the mount if they are not there.
+  - What the core calls has no such bound: the block layer with the driver of the
+    device, and memory reclaim. If the core has left less than 5 KiB
+    (`NXFS_IO_STACK`), I/O and allocations go to `stack_wq`, too, and the core waits.
+    That takes up to 1.9 KiB, which the script counts. What runs there waits for
+    nothing of this mount but writes that are on their way. Each mount has its own
+    queue, because a mount on a loop device can wait for the one that has its file.
+  - Workers take over `PF_MEMALLOC_NOFS` and `PF_MEMALLOC_NOIO` from the caller.
+  - The script also refuses a function that takes more than 3 KiB, one that calls
+    itself, also through others, and is not known to stop, and a sort of the standard
+    library, which recurses with the number of items (the engine has a heap sort in
+    `src/engine/sort.rs`).
+  - `src/engine/stack_budget_tests.rs` measures the calls outside of the kernel.
 - The node cache has a per-mount shrinker (`shrinker_alloc()` / `shrinker_register()`).
   `nxfs_shrink_count()` and `nxfs_shrink_scan()` return immediately without
   `__GFP_FS`. `nxfs_shrink_count()` reads `sbi->cache_nodes`, updated under

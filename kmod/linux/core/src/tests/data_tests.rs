@@ -1138,3 +1138,35 @@ fn data_calls_fit_kernel_stack_budgets() {
         assert!(peak <= limit, "{name}: {peak} B > {limit} B");
     }
 }
+
+/// The stack that a commit takes does not depend on the number of changed nodes.
+#[test]
+fn a_large_commit_fits_the_kernel_stack() {
+    let stack_size = if cfg!(debug_assertions) { 8 } else { 1 } * 1024 * 1024;
+    let peak = std::thread::Builder::new()
+        .stack_size(stack_size)
+        .spawn(|| {
+            reset_write_hook();
+            let mut m = Mount::new(formatted_disk(65_536), 0);
+            let (base, _) = unsafe { stack_region() };
+            let inos: Vec<u64> = (0..20_000)
+                .map(|i| m.create(std::format!("file {i}").as_bytes()).unwrap())
+                .collect();
+            assert_eq!(m.commit(), 0);
+            // One change in nearly every leaf, in no order.
+            for i in 0..inos.len() {
+                let ino = inos[i * 7919 % inos.len()];
+                assert_eq!(m.write(ino, 0, &[i as u8; 100], i as i64, 0), 0);
+            }
+            let (rc, peak) = measure_here(base, || m.commit());
+            assert_eq!(rc, 0);
+            m.umount_clean();
+            peak
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    std::println!("NXFS_K_STACK large commit peak={peak:>5} B");
+    let limit = if cfg!(debug_assertions) { 128 } else { 9 } * 1024;
+    assert!(peak <= limit, "{peak} B > {limit} B");
+}

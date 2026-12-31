@@ -415,9 +415,9 @@ void nxfs_c_free(unsigned char *ptr, nxfs_size_t size, nxfs_size_t align);
 /*
  * Calls f(data) and returns false; true if it ended in nxfs_c_panic(), which
  * comes back here and gives up the frames between. With too little stack left
- * f runs on a worker.
+ * f runs on a worker of the mount that @dev is.
  */
-_Bool nxfs_c_try(void (*f)(void *data), void *data);
+_Bool nxfs_c_try(void *dev, void (*f)(void *data), void *data);
 /* Like nxfs_c_try(), but always runs on the caller's stack (no workqueue). */
 _Bool nxfs_c_try_direct(void (*f)(void *data), void *data);
 /* A panic of the core, at this place of its source. Does not come back. */

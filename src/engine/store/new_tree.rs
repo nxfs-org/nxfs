@@ -50,9 +50,10 @@ pub(crate) struct NewTree {
 
 impl<D: BlockDevice> Store<D> {
     /// The new tree of subvolume `owner`. `Corrupted` if its item is.
+    #[inline(never)]
     pub(crate) fn new_tree(&self, owner: u64) -> Result<Option<NewTree>> {
         let vol = self.item_volume();
-        self.get_with_shared(ROOT_TREE, &new_tree_key(owner), |v| {
+        self.with_root_item(&new_tree_key(owner), |v| {
             let Some(v) = v else { return Ok(None) };
             let s = SalvageRef::parse(&vol, v).map_err(|_| NxfsError::Corrupted)?;
             Ok(Some(NewTree {

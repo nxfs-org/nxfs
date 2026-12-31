@@ -472,16 +472,9 @@ impl<D: BlockDevice> Store<D> {
         #[cfg(any(test, feature = "test-internals"))]
         count_tree_op(4);
         if is_tag_tree_id(tree) {
-            self.copy_way_to_tags(tree)?;
+            self.copy_way_to_tags(tree)?; // (which comes back to here for another tree)
         }
-        self.skip_root(tree)?;
-        let root = self.root_of(tree)?;
-        let rexp = self.root_expect_for(tree, root)?;
-        let rb = self.cow(&rexp)?;
-        if rb != root.block || root.generation != self.txn()?.tgen {
-            self.set_root(tree, rb, root.level)?;
-        }
-        let mut path = Path::new(rb);
+        let mut path = Path::new(self.cow_root(tree)?);
         loop {
             let cur = path.leaf();
             let n = &self.peek(cur)?.node;
@@ -495,15 +488,34 @@ impl<D: BlockDevice> Store<D> {
             // Later calls of a batch find the child copied already: then
             // the parent does not change and needs no undo copy.
             if (cb, tgen) != (e.block, e.generation) {
-                self.update_dirty(cur, |dn| {
-                    if let Body::Internal(v) = &mut dn.node.body {
-                        v[i].1 = TreePtr::open(cb, tgen, e.level, e.kind);
-                    }
-                    Ok(())
-                })?;
+                self.set_child(cur, i, TreePtr::open(cb, tgen, e.level, e.kind))?;
             }
             path.push(i, cb)?;
         }
+    }
+
+    /// The first step of `cow_path`: the block of the copied root node.
+    #[inline(never)]
+    fn cow_root(&mut self, tree: u64) -> Result<u64> {
+        self.skip_root(tree)?;
+        let root = self.root_of(tree)?;
+        let rexp = self.root_expect_for(tree, root)?;
+        let rb = self.cow(&rexp)?;
+        if rb != root.block || root.generation != self.txn()?.tgen {
+            self.set_root(tree, rb, root.level)?;
+        }
+        Ok(rb)
+    }
+
+    /// Child `i` of the copied node `block` is now at `ptr`.
+    #[inline(never)]
+    fn set_child(&mut self, block: u64, i: usize, ptr: TreePtr) -> Result<()> {
+        self.update_dirty(block, |dn| {
+            if let Body::Internal(v) = &mut dn.node.body {
+                v[i].1 = ptr;
+            }
+            Ok(())
+        })
     }
 
     /// Insert or replace an item.

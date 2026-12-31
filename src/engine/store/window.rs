@@ -65,12 +65,7 @@ impl<D: BlockDevice> Store<D> {
             let first = Window::<M, N>::start(at);
             let to = first.saturating_add(Window::<M, N>::BLOCKS).min(end);
             let key = Key::new(first, ty, 0);
-            // (`None`: it stays as it is.)
-            let change = self.get_with_shared(tree, &key, |old| {
-                let v = spliced::<M, N>(key, old, at, to, new)?;
-                Ok((v.as_deref() != old).then_some(v))
-            })?;
-            match change {
+            match self.window_with::<M, N>(tree, key, at, to, new)? {
                 Some(Some(v)) => self.insert_vec(tree, key, v)?,
                 Some(None) => self.delete_existing(tree, &key)?,
                 None => {}
@@ -78,6 +73,24 @@ impl<D: BlockDevice> Store<D> {
             at = to;
         }
         Ok(())
+    }
+
+    /// The new value of the item `key` when the blocks `[at, to)` in it get new values.
+    /// `None`: it stays as it is; `Some(None)`: nothing is left of it.
+    #[inline(never)]
+    #[allow(clippy::option_option)]
+    fn window_with<const M: usize, const N: usize>(
+        &self,
+        tree: u64,
+        key: Key,
+        at: u64,
+        to: u64,
+        new: NewValues<'_, N>,
+    ) -> Result<Option<Option<Vec<u8>>>> {
+        self.get_with_shared(tree, &key, |old| {
+            let v = spliced::<M, N>(key, old, at, to, new)?;
+            Ok((v.as_deref() != old).then_some(v))
+        })
     }
 
     /// The value of each block in `[start, end)`, in order. `Corrupted` if one
