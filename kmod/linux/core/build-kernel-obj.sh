@@ -41,7 +41,7 @@ cargo build --manifest-path "$here/Cargo.toml" --release --target x86_64-unknown
   -Zbuild-std=core,alloc,compiler_builtins
 syms=(mount mount_ex remount trim discard_some umount umount_clean root same_subvol statfs lookup getattr getattr_changing \
       readdir read map readlink getxattr listxattr write write_pieces \
-      set_compression fallocate seek unmapped next_run write_is_reserved clone_range \
+      set_flags fallocate seek unmapped next_run write_is_reserved clone_range \
       create mkdir mknod symlink link unlink rmdir rename setattr \
       fsync open_pin release_pin commit_batch reclaim_step is_aborted shut_down is_dead avail_blocks \
       removexattr setxattr next_acls next_xattrs room take_fault public_uuid \

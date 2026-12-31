@@ -1596,6 +1596,21 @@ static u32 nxfs_generation(const struct nxfs_k_attr *attr)
 		       attr->ino * GOLDEN_RATIO_64, 32);
 }
 
+/* The VFS refuses most of what these flags forbid. */
+static void nxfs_apply_flags(struct inode *inode, u64 flags)
+{
+	unsigned int vfs = 0;
+
+	nxfs_i(inode)->flags = flags;
+	if (!S_ISREG(inode->i_mode) && !S_ISDIR(inode->i_mode))
+		return;
+	if (flags & NXFS_K_INODE_IMMUTABLE)
+		vfs |= S_IMMUTABLE;
+	if (flags & NXFS_K_INODE_APPEND)
+		vfs |= S_APPEND;
+	inode_set_flags(inode, vfs, S_IMMUTABLE | S_APPEND);
+}
+
 /* Fill a new inode (I_NEW) from the core. */
 static int nxfs_apply_attr(struct inode *inode,
 			   const struct nxfs_k_attr *attr)
@@ -1621,7 +1636,7 @@ static int nxfs_apply_attr(struct inode *inode,
 	i_size_write(inode, S_ISREG(attr->mode) || S_ISLNK(attr->mode) ?
 				    attr->size : 0);
 	ni->core_size = attr->size;
-	ni->flags = attr->flags;
+	nxfs_apply_flags(inode, attr->flags);
 	ni->btime.tv_sec = attr->btime_sec;
 	ni->btime.tv_nsec = attr->btime_nsec;
 	inode->i_generation = nxfs_generation(attr);
@@ -2007,6 +2022,7 @@ static int nxfs_getattr(struct mnt_idmap *idmap, const struct path *path,
 		stat->result_mask |= STATX_BTIME;
 		stat->btime = ni->btime;
 	}
+	generic_fill_statx_attr(inode, stat);
 	stat->attributes_mask |= STATX_ATTR_COMPRESSED;
 	if (ni->flags & NXFS_K_INODE_COMPRESS)
 		stat->attributes |= STATX_ATTR_COMPRESSED;
@@ -3475,7 +3491,8 @@ static ssize_t nxfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	iocb->ki_flags &= ~IOCB_DIRECT;
 	/* Locked once: no other write comes between, and O_APPEND stays put. */
 	inode_lock(inode);
-	ret = generic_write_checks(iocb, from);
+	/* (It can have become so after the file was opened.) */
+	ret = IS_IMMUTABLE(inode) ? -EPERM : generic_write_checks(iocb, from);
 	if (ret > 0)
 		ret = nxfs_write_pieces(iocb, from);
 	inode_unlock(inode);
@@ -4103,7 +4120,7 @@ static vm_fault_t nxfs_page_mkwrite(struct vm_fault *vmf)
 
 	/* A freeze waits for us, and the next fault for the thaw. */
 	sb_start_pagefault(sb);
-	ret = nxfs_check_writable(sb);
+	ret = IS_IMMUTABLE(inode) ? -EPERM : nxfs_check_writable(sb);
 	if (ret)
 		goto out_error;
 	file_update_time(file);
@@ -5124,6 +5141,12 @@ static int nxfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	ret = nxfs_check_writable(sb);
 	if (ret)
 		return ret;
+	/* (The size: with ftruncate(2), of a file that was open before.) */
+	if (IS_IMMUTABLE(inode) ||
+	    (IS_APPEND(inode) &&
+	     (iattr->ia_valid & (ATTR_MODE | ATTR_UID | ATTR_GID |
+				 ATTR_TIMES_SET))))
+		return -EPERM;
 	ret = setattr_prepare(idmap, dentry, iattr);
 	if (ret)
 		return ret;
@@ -5289,35 +5312,52 @@ static int nxfs_fsync(struct file *file, loff_t start, loff_t end,
 	return ret ? ret : err;
 }
 
-/* chattr and lsattr know one attribute: "c", compress what is written. */
+/*
+ * chattr and lsattr know three attributes: "c", compress what is written, "i",
+ * cannot be changed, and "a", can only grow.
+ */
+static const struct {
+	u32 fl;
+	u64 core;
+} nxfs_flags[] = {
+	{ FS_COMPR_FL, NXFS_K_INODE_COMPRESS },
+	{ FS_IMMUTABLE_FL, NXFS_K_INODE_IMMUTABLE },
+	{ FS_APPEND_FL, NXFS_K_INODE_APPEND },
+};
+
 static int nxfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
 {
 	struct nxfs_inode_info *ni = nxfs_i(d_inode(dentry));
+	u32 flags = 0;
+	int i;
 
-	fileattr_fill_flags(fa, ni->flags & NXFS_K_INODE_COMPRESS ?
-				FS_COMPR_FL : 0);
+	for (i = 0; i < ARRAY_SIZE(nxfs_flags); i++)
+		if (ni->flags & nxfs_flags[i].core)
+			flags |= nxfs_flags[i].fl;
+	fileattr_fill_flags(fa, flags);
 	return 0;
 }
 
-struct nxfs_compress_args {
+struct nxfs_flags_args {
 	struct inode *inode;
-	bool on;
+	u64 set;
+	u64 clear;
 	struct timespec64 ts;
 	struct nxfs_k_attr out;
 };
 
-static int nxfs_do_compress(struct nxfs_sb_info *sbi, void *opaque)
+static int nxfs_do_set_flags(struct nxfs_sb_info *sbi, void *opaque)
 {
-	struct nxfs_compress_args *a = opaque;
+	struct nxfs_flags_args *a = opaque;
 	int ret;
 
 	/* (Taken here: a store into a mapping can set a later time meanwhile.) */
 	ktime_get_coarse_real_ts64(&a->ts);
-	ret = nxfs_k_set_compression(sbi->core, a->inode->i_ino, a->on,
-				     a->ts.tv_sec, a->ts.tv_nsec, &a->out);
+	ret = nxfs_k_set_flags(sbi->core, a->inode->i_ino, a->set, a->clear,
+			       a->ts.tv_sec, a->ts.tv_nsec, &a->out);
 	if (ret)
 		return ret;
-	nxfs_i(a->inode)->flags = a->out.flags;
+	nxfs_apply_flags(a->inode, a->out.flags);
 	/* (The mtime of the core can be older than that of the inode.) */
 	inode_set_ctime(a->inode, a->out.ctime_sec, a->out.ctime_nsec);
 	nxfs_bump_iversion(a->inode);
@@ -5329,25 +5369,44 @@ static int nxfs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
 {
 	struct inode *inode = d_inode(dentry);
 	struct nxfs_sb_info *sbi = nxfs_sbi(inode->i_sb);
-	struct nxfs_compress_args args = {
-		.inode = inode,
-		.on = fa->flags & FS_COMPR_FL,
-	};
-	int ret;
+	struct nxfs_flags_args args = { .inode = inode };
+	u64 old = nxfs_i(inode)->flags;
+	u32 left = fa->flags;
+	int i, ret;
 
-	/* (The flags of FS_IOC_FSSETXATTR do not have this one.) */
-	if (fileattr_has_fsx(fa) || (fa->flags & ~FS_COMPR_FL))
+	if (fileattr_has_fsx(fa))
 		return -EOPNOTSUPP;
-	if (!fa->flags_valid ||
-	    args.on == !!(nxfs_i(inode)->flags & NXFS_K_INODE_COMPRESS))
+	for (i = 0; i < ARRAY_SIZE(nxfs_flags); i++) {
+		bool on = fa->flags & nxfs_flags[i].fl;
+
+		left &= ~nxfs_flags[i].fl;
+		/* (FS_IOC_FSSETXATTR does not say anything about this one.) */
+		if (!fa->flags_valid && nxfs_flags[i].fl == FS_COMPR_FL)
+			continue;
+		if (on && !(old & nxfs_flags[i].core))
+			args.set |= nxfs_flags[i].core;
+		if (!on && (old & nxfs_flags[i].core))
+			args.clear |= nxfs_flags[i].core;
+	}
+	if (left)
+		return -EOPNOTSUPP;
+	if (!args.set && !args.clear)
 		return 0;
-	/* A directory does not hand it on to new files. */
-	if (!S_ISREG(inode->i_mode))
+	/* A directory does not hand "c" on to new files. */
+	if (!S_ISREG(inode->i_mode) &&
+	    (!S_ISDIR(inode->i_mode) ||
+	     ((args.set | args.clear) & NXFS_K_INODE_COMPRESS)))
 		return -EOPNOTSUPP;
 	ret = nxfs_check_writable(inode->i_sb);
 	if (ret)
 		return ret;
-	ret = nxfs_run_using_space(sbi, nxfs_do_compress, &args, false);
+	/* What was written before goes to the volume, or the caller is told. */
+	if ((args.set & NXFS_K_INODE_IMMUTABLE) && S_ISREG(inode->i_mode)) {
+		ret = filemap_write_and_wait(inode->i_mapping);
+		if (ret)
+			return ret;
+	}
+	ret = nxfs_run_using_space(sbi, nxfs_do_set_flags, &args, false);
 	if (!ret)
 		nxfs_arm_after_mutation(sbi);
 	return ret;

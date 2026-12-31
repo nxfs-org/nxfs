@@ -30,7 +30,7 @@
 #define FS_IOC_GETFLAGS		_IOR('f', 1, long)
 #define FS_IOC_SETFLAGS		_IOW('f', 2, long)
 #define FS_COMPR_FL		0x00000004
-#define FS_IMMUTABLE_FL		0x00000010
+#define FS_NODUMP_FL		0x00000040
 #endif
 #ifndef FS_IOC_FIEMAP
 #define FS_IOC_FIEMAP _IOWR('f', 11, struct fiemap)
@@ -314,7 +314,7 @@ static void compress_flag(const char *dir)
 {
 	const size_t len = 512 * PAGE;
 	unsigned char *buf = malloc(len), *got = malloc(len);
-	unsigned int flags = FS_IMMUTABLE_FL;
+	unsigned int flags = FS_NODUMP_FL;
 	struct statvfs v0, v1;
 	struct stat a, b;
 	char p[PATH_MAX];
@@ -332,8 +332,8 @@ static void compress_flag(const char *dir)
 	      ns(b.st_mtim) == ns(a.st_mtim), "times after +c");
 	/* No other flag, and a refused call changes nothing. */
 	CHECK(ioctl(fd, FS_IOC_SETFLAGS, &flags) < 0 && errno == EOPNOTSUPP,
-	      "+i: errno %d", errno);
-	CHECK(get_flags(fd, "after +i") == FS_COMPR_FL, "+i dropped +c");
+	      "+d: errno %d", errno);
+	CHECK(get_flags(fd, "after +d") == FS_COMPR_FL, "+d dropped +c");
 	dfd = open_ok(dir, O_RDONLY | O_DIRECTORY);
 	flags = FS_COMPR_FL;
 	CHECK(!get_flags(dfd, "of a directory"), "a directory has flags");

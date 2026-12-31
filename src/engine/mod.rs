@@ -282,6 +282,8 @@ pub(crate) fn audit5_remount(
 #[cfg(test)]
 mod crash_tests;
 #[cfg(test)]
+mod flags_tests;
+#[cfg(test)]
 mod fs_tests;
 #[cfg(all(test, feature = "test-internals"))]
 mod fuzz_harness_tests;

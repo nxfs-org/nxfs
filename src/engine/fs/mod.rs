@@ -1074,6 +1074,11 @@ impl KeptExtent {
     }
 }
 
+/// Inode flag: nobody can change the file or directory. (Obeyed by who offers it to users,
+/// like the next one, and not by this engine: NAMESPACE 1.)
+pub const INODE_IMMUTABLE: u64 = 1 << 0;
+/// Inode flag: data or names can only be added.
+pub const INODE_APPEND: u64 = 1 << 1;
 /// Inode flag: compress new data with LZ4.
 pub const INODE_COMPRESS: u64 = 1 << 4;
 

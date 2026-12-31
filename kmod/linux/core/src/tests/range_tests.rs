@@ -709,7 +709,8 @@ fn compression_is_a_flag_of_regular_files() {
     let set = |m: &mut Mount, ino, on| {
         let mut a = NxfsKAttr::default();
         let t = m.tick();
-        let rc = unsafe { nxfs_k_set_compression(m.fs, ino, on, t, 0, &mut a) };
+        let set = if on { INODE_COMPRESS } else { 0 };
+        let rc = unsafe { nxfs_k_set_flags(m.fs, ino, set, INODE_COMPRESS ^ set, t, 0, &mut a) };
         (rc, a.flags & INODE_COMPRESS != 0)
     };
     assert_eq!(set(&mut m, f, true), (0, true));
@@ -725,6 +726,41 @@ fn compression_is_a_flag_of_regular_files() {
     let root = m.root;
     assert_eq!(set(&mut m, root, true).0, -EINVAL);
     assert_eq!(set(&mut m, 999_999, true).0, -ENOENT);
+}
+
+/// The shim obeys them; the core keeps them, and changes nothing if the call fails.
+#[test]
+fn immutable_and_append_only_stay_after_a_new_mount() {
+    reset_write_hook();
+    let mut m = Mount::new(formatted_disk(8192), 0);
+    let (f, root) = (m.create(b"f"), m.root);
+    let both = INODE_IMMUTABLE | INODE_APPEND;
+    let call = |m: &mut Mount, ino, set, clear| {
+        let mut a = NxfsKAttr::default();
+        let t = m.tick();
+        let rc = unsafe { nxfs_k_set_flags(m.fs, ino, set, clear, t, 0, &mut a) };
+        (rc, a.flags)
+    };
+    let all = both | INODE_COMPRESS;
+    assert_eq!(call(&mut m, f, all, 0), (0, all));
+    assert_eq!(call(&mut m, f, 0, INODE_APPEND), (0, all ^ INODE_APPEND));
+    assert_eq!(call(&mut m, root, INODE_APPEND, 0), (0, INODE_APPEND));
+    assert_eq!(call(&mut m, root, INODE_IMMUTABLE, both).0, -EINVAL);
+    assert_eq!(call(&mut m, root, all, 0).0, -EINVAL);
+    assert_eq!(call(&mut m, f, 1 << 2, 0).0, -EINVAL);
+    let null = core::ptr::null_mut();
+    assert_eq!(
+        unsafe { nxfs_k_set_flags(m.fs, f, INODE_APPEND, INODE_IMMUTABLE, 5000, 0, null) },
+        0
+    );
+    assert_eq!(m.commit(), 0);
+    m.umount_clean();
+    let again = Mount::new(m.disk(), 0);
+    let a = lookup(again.fs, again.root, b"f");
+    assert_eq!(a.flags, INODE_APPEND | INODE_COMPRESS);
+    // No call of the core refuses to work on them.
+    let mut again = again;
+    assert_eq!(call(&mut again, root, 0, INODE_APPEND), (0, 0));
 }
 
 /// Pages of a file that do not follow each other, in as few calls as they allow.

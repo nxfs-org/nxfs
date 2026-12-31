@@ -4,14 +4,148 @@
 use super::*;
 
 /// `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FSGETXATTR` and `FS_IOC_FSSETXATTR`.
-const GET_FLAGS: u32 = 0x8008_6601;
-const SET_FLAGS: u32 = 0x4008_6602;
-const GET_FSXATTR: u32 = 0x801c_581f;
-const SET_FSXATTR: u32 = 0x401c_5820;
+pub(super) const GET_FLAGS: u32 = 0x8008_6601;
+pub(super) const SET_FLAGS: u32 = 0x4008_6602;
+pub(super) const GET_FSXATTR: u32 = 0x801c_581f;
+pub(super) const SET_FSXATTR: u32 = 0x401c_5820;
 /// `sizeof(struct fsxattr)`.
-const FSXATTR_LEN: usize = 28;
-/// `FS_COMPR_FL`.
-const FLAG_COMPRESS: u32 = 4;
+pub(super) const FSXATTR_LEN: usize = 28;
+/// `FS_COMPR_FL`, `FS_IMMUTABLE_FL` and `FS_APPEND_FL`.
+pub(super) const FLAG_COMPRESS: u32 = 4;
+pub(super) const FLAG_IMMUTABLE: u32 = 0x10;
+pub(super) const FLAG_APPEND: u32 = 0x20;
+const FLAGS_SUPPORTED: u32 = FLAG_COMPRESS | FLAG_IMMUTABLE | FLAG_APPEND;
+/// `FS_XFLAG_IMMUTABLE` and `FS_XFLAG_APPEND`.
+pub(super) const XFLAG_IMMUTABLE: u32 = 0x8;
+pub(super) const XFLAG_APPEND: u32 = 0x10;
+const XFLAGS_SUPPORTED: u32 = XFLAG_IMMUTABLE | XFLAG_APPEND;
+
+pub(super) fn is_late_times(
+    writeback: bool,
+    mode: Option<u32>,
+    (uid, gid): (Option<u32>, Option<u32>),
+    size: Option<u64>,
+    (atime, mtime): (Option<TimeOrNow>, Option<TimeOrNow>),
+    ctime: Option<SystemTime>,
+) -> bool {
+    writeback
+        && mode.is_none()
+        && uid.is_none()
+        && gid.is_none()
+        && size.is_none()
+        && atime.is_none()
+        && (mtime.is_some() || ctime.is_some())
+}
+
+fn set_inode_flags<D: BlockDevice>(
+    v: &mut Volume<D>,
+    ino: u64,
+    (uid, fh_flags): (u32, i32),
+    mask: u64,
+    want: u64,
+) -> Result<Vec<u8>, i32> {
+    let r = inode_of(v, ino)?;
+    let item = v.getattr(r).map_err(e)?;
+    let cur = item.flags & mask;
+    let set = want & !cur;
+    let clear = cur & !want;
+    if set == 0 && clear == 0 {
+        return Ok(Vec::new());
+    }
+    let fmt = item.mode & S_IFMT;
+    if (set | clear) & INODE_COMPRESS != 0 && fmt != S_IFREG {
+        return Err(libc::EOPNOTSUPP);
+    }
+    if fmt != S_IFREG && fmt != S_IFDIR {
+        return Err(libc::EOPNOTSUPP);
+    }
+    // Linux asks for CAP_LINUX_IMMUTABLE, but before 5.13 it passes this call on unchecked.
+    if (set | clear) & (INODE_IMMUTABLE | INODE_APPEND) != 0 && uid != 0 {
+        return Err(libc::EPERM);
+    }
+    v.set_file_flags(r, set, clear).map_err(e)?;
+    commit_if_sync(v, fh_flags)?;
+    Ok(Vec::new())
+}
+
+impl<D: BlockDevice + Send + Sync + 'static> Nxfs<D> {
+    pub(super) fn ioctl_body(
+        &mut self,
+        (ino, fh): (u64, u64),
+        uid: u32,
+        cmd: u32,
+        in_data: &[u8],
+        out_size: u32,
+    ) -> Result<Vec<u8>, i32> {
+        let fh_flags = self.handle_flags(fh).unwrap_or(0);
+        let given = in_data.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b));
+        let size = out_size as usize;
+        match (cmd, given) {
+            (GET_FLAGS, _) if size >= 4 => self.with_vol_read(Op::Getattr, |v| {
+                let item = inode_of(v, ino).and_then(|r| v.getattr_shared(r).map_err(e))?;
+                let mut out = 0u32;
+                if item.flags & INODE_COMPRESS != 0 {
+                    out |= FLAG_COMPRESS;
+                }
+                if item.flags & INODE_IMMUTABLE != 0 {
+                    out |= FLAG_IMMUTABLE;
+                }
+                if item.flags & INODE_APPEND != 0 {
+                    out |= FLAG_APPEND;
+                }
+                Ok(out.to_ne_bytes().to_vec())
+            }),
+            (GET_FSXATTR, _) if size >= FSXATTR_LEN => self.with_vol_read(Op::Getattr, |v| {
+                let item = inode_of(v, ino).and_then(|r| v.getattr_shared(r).map_err(e))?;
+                let mut xflags = 0u32;
+                if item.flags & INODE_IMMUTABLE != 0 {
+                    xflags |= XFLAG_IMMUTABLE;
+                }
+                if item.flags & INODE_APPEND != 0 {
+                    xflags |= XFLAG_APPEND;
+                }
+                let mut buf = vec![0u8; FSXATTR_LEN];
+                buf[..4].copy_from_slice(&xflags.to_ne_bytes());
+                Ok(buf)
+            }),
+            (SET_FLAGS, Some(new)) if new & !FLAGS_SUPPORTED == 0 => {
+                let mut want = 0u64;
+                if new & FLAG_COMPRESS != 0 {
+                    want |= INODE_COMPRESS;
+                }
+                if new & FLAG_IMMUTABLE != 0 {
+                    want |= INODE_IMMUTABLE;
+                }
+                if new & FLAG_APPEND != 0 {
+                    want |= INODE_APPEND;
+                }
+                let mask = INODE_COMPRESS | INODE_IMMUTABLE | INODE_APPEND;
+                self.with_vol(Op::Setattr, |v| {
+                    set_inode_flags(v, ino, (uid, fh_flags), mask, want)
+                })
+            }
+            (SET_FSXATTR, Some(xflags)) if in_data.len() >= FSXATTR_LEN => {
+                if xflags & !XFLAGS_SUPPORTED != 0 || in_data[4..].iter().any(|&b| b != 0) {
+                    return Err(libc::EOPNOTSUPP);
+                }
+                let mut want = 0u64;
+                if xflags & XFLAG_IMMUTABLE != 0 {
+                    want |= INODE_IMMUTABLE;
+                }
+                if xflags & XFLAG_APPEND != 0 {
+                    want |= INODE_APPEND;
+                }
+                let mask = INODE_IMMUTABLE | INODE_APPEND;
+                self.with_vol(Op::Setattr, |v| {
+                    set_inode_flags(v, ino, (uid, fh_flags), mask, want)
+                })
+            }
+            (SET_FLAGS, Some(_)) => Err(libc::EOPNOTSUPP),
+            (GET_FLAGS | GET_FSXATTR | SET_FLAGS | SET_FSXATTR, _) => Err(EINVAL),
+            _ => Err(libc::ENOTTY),
+        }
+    }
+}
 
 impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
     fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
@@ -112,17 +246,31 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
         // Sent only by a kernel that keeps the times itself
         // (`-o writeback`); no system call lets a user set it.
         let req_ctime = ctime.filter(|_| self.writeback);
-        let late_times = self.writeback
-            && mode.is_none()
-            && uid.is_none()
-            && gid.is_none()
-            && size.is_none()
-            && (req_mtime.is_some() || req_ctime.is_some());
+        let late_times = is_late_times(
+            self.writeback,
+            mode,
+            (uid, gid),
+            size,
+            (req_atime, req_mtime),
+            req_ctime,
+        );
         let killpriv = self.handle_killpriv.load(Ordering::Relaxed);
         self.dispatch(move |this| {
             let privs = Arc::clone(&this.privs);
             let res = this.with_vol(Op::Setattr, |v| {
                 let r = inode_of(v, ino)?;
+                let checked = if !late_times {
+                    Some(protected::check_setattr(
+                        v,
+                        r,
+                        mode,
+                        (uid, gid),
+                        size,
+                        (req_atime, req_mtime),
+                    )?)
+                } else {
+                    None
+                };
                 let ids = uid.is_some() || gid.is_some();
                 let empty = !ids
                     && mode.is_none()
@@ -130,7 +278,10 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
                     && req_atime.is_none()
                     && req_mtime.is_none();
                 let cur = if killpriv && (size.is_some() || ids || empty && req_uid != 0) {
-                    Some(v.getattr(r).map_err(e)?)
+                    match checked {
+                        Some(i) => Some(i),
+                        None => Some(v.getattr(r).map_err(e)?),
+                    }
                 } else {
                     None
                 };
@@ -251,6 +402,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
                 Op::Mknod,
                 move |v| {
                     let p = inode_of(v, parent)?;
+                    protected::check_create(v, p)?;
                     v.set_creator(uid, gid);
                     let na = new_entry_acls(v, p, mode, umask, false)?;
                     let m = na.mode;
@@ -286,6 +438,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
                 Op::Mkdir,
                 move |v| {
                     let p = inode_of(v, parent)?;
+                    protected::check_create(v, p)?;
                     v.set_creator(uid, gid);
                     let na = new_entry_acls(v, p, mode, umask, true)?;
                     na.create(v, |v| v.mkdir(p, name.as_bytes(), na.mode & 0o7777))
@@ -304,6 +457,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
         self.dispatch(move |this| {
             let res = this.with_vol(Op::Rmdir, |v| {
                 let p = inode_of(v, parent)?;
+                protected::check_remove(v, p, name.as_bytes())?;
                 v.rmdir(p, name.as_bytes()).map_err(e)
             });
             match res {
@@ -330,6 +484,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
                 Op::Symlink,
                 move |v| {
                     let p = inode_of(v, parent)?;
+                    protected::check_create(v, p)?;
                     v.set_creator(uid, gid);
                     v.symlink(p, name.as_bytes(), target.as_bytes()).map_err(e)
                 },
@@ -372,6 +527,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
                 move |v| {
                     let r = inode_of(v, ino)?;
                     let np = inode_of(v, newparent)?;
+                    protected::check_link(v, r, np)?;
                     v.link(r, np, newname.as_bytes()).map_err(e)?;
                     Ok(r)
                 },
@@ -387,6 +543,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
                 if flags & libc::O_ACCMODE != libc::O_RDONLY && v.is_read_only() {
                     return Err(libc::EROFS);
                 }
+                protected::check_open(v, r, flags)?;
                 let keep =
                     flags & libc::O_ACCMODE == libc::O_WRONLY || keep_cache_on_open(v, r, false)?;
                 v.open(r).map_err(e)?;
@@ -565,6 +722,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
             let res = this.with_vol_bytes(Op::CopyRange, |v| {
                 let src = inode_of(v, src_ino)?;
                 let dst = inode_of(v, dst_ino)?;
+                protected::check_immutable_or_append(v, dst)?;
                 let n = strip_privileges_then(
                     v,
                     &privs,
@@ -766,6 +924,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
             let privs = Arc::clone(&this.privs);
             let res = this.with_vol(Op::Setxattr, |v| {
                 let r = inode_of(v, ino)?;
+                protected::check_immutable_or_append(v, r)?;
                 if is_acl {
                     if let Some(i) = set_acl(v, r, name.as_bytes(), &value, caller)? {
                         lock_privs(&privs).note_inode(r.ino, &i);
@@ -826,6 +985,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
             let privs = Arc::clone(&this.privs);
             let res = this.with_vol(Op::Removexattr, |v| {
                 let r = inode_of(v, ino)?;
+                protected::check_immutable_or_append(v, r)?;
                 let res = v.remove_xattr(r, name.as_bytes());
                 // No ACL is what the caller wants.
                 if is_acl && matches!(res, Err(NxfsError::NoData)) {
@@ -887,6 +1047,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
             let privs = Arc::clone(&this.privs);
             let res = this.with_vol(Op::Fallocate, |v| {
                 let r = inode_of(v, ino)?;
+                protected::check_fallocate(v, r, mode)?;
                 strip_privileges_then(
                     v,
                     &privs,
@@ -907,10 +1068,10 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
     }
 
     /// The attributes of `chattr` and `lsattr`. Linux checks who may change them, asks
-    /// for the `fsxattr` first, and gives only "c" (compress what is written) back.
+    /// for the `fsxattr` first, and gives `c`, `i` and `a` back.
     fn ioctl(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         ino: u64,
         fh: u64,
         _flags: u32,
@@ -919,45 +1080,14 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
         out_size: u32,
         reply: ReplyIoctl,
     ) {
-        let flags = self.handle_flags(fh).unwrap_or(0);
-        let given = in_data.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b));
-        // Nothing of `struct fsxattr` is supported: it is all zeros.
-        let all_zero = in_data.iter().all(|&b| b == 0);
-        let size = out_size as usize;
-        self.dispatch(move |this| {
-            let res = match (cmd, given) {
-                (GET_FLAGS, _) if size >= 4 => this.with_vol(Op::Getattr, |v| {
-                    let item = inode_of(v, ino).and_then(|r| v.getattr(r).map_err(e))?;
-                    let on = item.flags & INODE_COMPRESS != 0;
-                    Ok(u32::to_ne_bytes(if on { FLAG_COMPRESS } else { 0 }).to_vec())
-                }),
-                (GET_FSXATTR, _) if size >= FSXATTR_LEN => Ok(vec![0; FSXATTR_LEN]),
-                (SET_FLAGS, Some(new)) if new & !FLAG_COMPRESS == 0 => {
-                    this.with_vol(Op::Setattr, |v| {
-                        let r = inode_of(v, ino)?;
-                        let item = v.getattr(r).map_err(e)?;
-                        let on = new != 0;
-                        if on == (item.flags & INODE_COMPRESS != 0) {
-                            return Ok(Vec::new());
-                        }
-                        if item.mode & libc::S_IFMT != libc::S_IFREG {
-                            return Err(libc::EOPNOTSUPP);
-                        }
-                        v.set_compression(r, on).map_err(e)?;
-                        commit_if_sync(v, flags)?;
-                        Ok(Vec::new())
-                    })
-                }
-                (SET_FSXATTR, Some(_)) if all_zero => Ok(Vec::new()),
-                (SET_FLAGS | SET_FSXATTR, Some(_)) => Err(libc::EOPNOTSUPP),
-                (GET_FLAGS | GET_FSXATTR | SET_FLAGS | SET_FSXATTR, _) => Err(EINVAL),
-                _ => Err(libc::ENOTTY),
-            };
-            match res {
+        let uid = req.uid();
+        let in_data = in_data.to_vec();
+        self.dispatch(
+            move |this| match this.ioctl_body((ino, fh), uid, cmd, &in_data, out_size) {
                 Ok(data) => reply.ioctl(0, &data),
                 Err(code) => reply.error(code),
-            }
-        });
+            },
+        );
     }
 
     fn lseek(

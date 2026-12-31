@@ -209,6 +209,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Nxfs<D> {
     pub(super) fn unlink_body(&mut self, parent: u64, name: &[u8], reply: ReplyEmpty) {
         let res = self.with_vol(Op::Unlink, |v| {
             let p = inode_of(v, parent)?;
+            protected::check_remove(v, p, name)?;
             v.unlink(p, name).map_err(e)
         });
         match res {
@@ -230,7 +231,12 @@ impl<D: BlockDevice + Send + Sync + 'static> Nxfs<D> {
         let mut new_parent = Vec::new();
         let res = self.with_vol(Op::Rename, |v| {
             let p = inode_of(v, parent)?;
-            let np = inode_of(v, newparent)?;
+            let np = if newparent == parent {
+                p
+            } else {
+                inode_of(v, newparent)?
+            };
+            let ((src, src_dir), dst) = protected::check_rename(v, p, name, np, newname, flags)?;
             if flags & RENAME_WHITEOUT != 0 {
                 v.set_creator(creator.0, creator.1);
             }
@@ -238,13 +244,16 @@ impl<D: BlockDevice + Send + Sync + 'static> Nxfs<D> {
             if p.ino != np.ino {
                 let mut moved = moved.lock().unwrap_or_else(|p| p.into_inner());
                 // After an exchange there is something at the old place, too.
-                for (dir, name) in [(np, newname), (p, name)] {
-                    if let Ok(r) = v.lookup_shared(dir, name)
-                        && v.getattr_shared(r).is_ok_and(|i| i.is_dir())
-                    {
-                        moved.add(r.ino);
-                        new_parent.push(r.ino);
-                    }
+                if src_dir {
+                    moved.add(src.ino);
+                    new_parent.push(src.ino);
+                }
+                if flags & RENAME_EXCHANGE != 0
+                    && let Some((dst, dst_dir)) = dst
+                    && dst_dir
+                {
+                    moved.add(dst.ino);
+                    new_parent.push(dst.ino);
                 }
             }
             Ok(())
@@ -334,6 +343,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Nxfs<D> {
         let privs = Arc::clone(&self.privs);
         let res = self.with_vol(Op::Create, |v| {
             let p = inode_of(v, parent)?;
+            protected::check_create(v, p)?;
             v.set_creator(creator.0, creator.1);
             let na = new_entry_acls(v, p, mode, umask, false)?;
             let (r, i) = if na.access.is_none() {

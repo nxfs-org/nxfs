@@ -26,6 +26,8 @@ typedef intptr_t nxfs_ssize_t;
 #define NXFS_K_MAGIC		0x4e584653	/* "NXFS" */
 #define NXFS_K_BLOCK_SIZE	4096
 #define NXFS_K_MAX_SYMLINK	4095
+#define NXFS_K_INODE_IMMUTABLE	(1ULL << 0)
+#define NXFS_K_INODE_APPEND	(1ULL << 1)
 #define NXFS_K_INODE_COMPRESS	(1ULL << 4)
 /* Flags that a version must know to understand what is in the inode. */
 #define NXFS_K_INODE_NEEDS	(~0ULL << 32)
@@ -311,12 +313,13 @@ int nxfs_k_fallocate(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u32_t mode,
 		     nxfs_u64_t off, nxfs_u64_t len, nxfs_s64_t sec,
 		     nxfs_u32_t nsec, struct nxfs_k_attr *out);
 /*
- * Whether what is written to a regular file from now on is compressed. What it
- * has stays as it is. out may be NULL.
+ * Set and clear NXFS_K_INODE_COMPRESS (what is written to a regular file from
+ * now on; what it has stays as it is), and NXFS_K_INODE_IMMUTABLE and _APPEND
+ * (of a regular file or directory; the caller obeys them). out may be NULL.
  */
-int nxfs_k_set_compression(struct nxfs_k *fs, nxfs_u64_t ino, _Bool on,
-			   nxfs_s64_t sec, nxfs_u32_t nsec,
-			   struct nxfs_k_attr *out);
+int nxfs_k_set_flags(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t set,
+		     nxfs_u64_t clear, nxfs_s64_t sec, nxfs_u32_t nsec,
+		     struct nxfs_k_attr *out);
 /*
  * How many of the len bytes behind off come before the first extent of the
  * file, whether that has data or is preallocated. 0 if off is inside a block.

@@ -322,30 +322,35 @@ fn compressed_data_takes_blocks_that_wait_for_a_discard() {
     clean(&mut v);
 }
 
-/// The same in pools: there a range that waits can go on in a chunk of another kind.
+/// The same in a pool: there a range that waits can go on in a chunk of another kind.
 #[test]
 fn compressed_data_takes_blocks_that_wait_in_a_pool() {
-    for profile in [PROFILE_SINGLE, PROFILE_RAIDZ1] {
-        let mut v = new_pool(4, profile);
-        let root = v.root().unwrap();
-        let f = v.create(root, b"f", 0o644).unwrap();
-        v.write_at(f, 0, &vec![1; 200 * BLOCK]).unwrap();
+    // (Two data blocks in a row: the chunks have no gap between them.)
+    let mut v = new_pool(3, PROFILE_RAIDZ1);
+    let root = v.root().unwrap();
+    let f = v.create(root, b"f", 0o644).unwrap();
+    v.write_at(f, 0, &vec![1; 200 * BLOCK]).unwrap();
+    v.sync().unwrap();
+    v.truncate(f, 0).unwrap();
+    v.reclaim(1000).unwrap();
+    for i in 0..8 {
+        v.create(root, format!("n{i}").as_bytes(), 0o644).unwrap();
         v.sync().unwrap();
-        let ranges = v.store.test_all_wait();
-        let waiting = v.store.undiscarded_blocks();
-        let owner = BackRef::Data {
-            subvol: FIRST_SUBVOL,
-            ino: f.ino,
-            offset: 0,
-        };
-        // (Metadata that is allocated first would give up all.)
-        v.store.begin().unwrap();
-        let got = v.store.alloc_data_contig(6, None, owner);
-        assert!(got.is_ok(), "{got:?}: {waiting} blocks in {ranges} ranges");
-        assert!(v.store.undiscarded_blocks() < waiting);
-        v.store.abort();
-        clean(&mut v);
     }
+    let both = v.store.test_all_wait();
+    assert!(both > 0, "no range is in two kinds of chunks");
+    let waiting = v.store.undiscarded_blocks();
+    let owner = BackRef::Data {
+        subvol: FIRST_SUBVOL,
+        ino: f.ino,
+        offset: 0,
+    };
+    v.store.begin().unwrap();
+    let got = v.store.alloc_data_contig(6, None, owner);
+    assert!(got.is_ok(), "{got:?}: {waiting} blocks wait");
+    assert!(v.store.undiscarded_blocks() < waiting);
+    v.store.abort();
+    clean(&mut v);
 }
 
 #[test]

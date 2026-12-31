@@ -2450,3 +2450,420 @@ fn control_fsck_disconnect_unmount_and_busy_release_pin() {
     let (errno, _) = ctl::read_stream_chunks(&mut client_s, |_| Ok(())).unwrap();
     assert_eq!(errno, libc::EBUSY as u32);
 }
+
+#[test]
+fn ioctl_gets_and_sets_compress_immutable_and_append_flags() {
+    use super::calls::{
+        FLAG_APPEND, FLAG_COMPRESS, FLAG_IMMUTABLE, FSXATTR_LEN, GET_FLAGS, GET_FSXATTR, SET_FLAGS,
+        SET_FSXATTR, XFLAG_APPEND, XFLAG_IMMUTABLE,
+    };
+    use nxfs::engine::fs::{INODE_APPEND, INODE_COMPRESS, INODE_IMMUTABLE, S_IFIFO};
+
+    let vol = batched_vol();
+    let (file, dir, fifo) = {
+        let mut guard = vol.write().unwrap();
+        let v = guard.as_mut().unwrap();
+        let root = v.root().unwrap();
+        let f = v.create(root, b"f", 0o644).unwrap();
+        let d = v.mkdir(root, b"d", 0o755).unwrap();
+        let p = v.mknod(root, b"p", S_IFIFO | 0o600, 0).unwrap();
+        (f, d, p)
+    };
+    let mut fs = test_nxfs(Arc::clone(&vol));
+
+    let get_flags = |fs: &mut super::Nxfs<MemoryDisk>, ino| {
+        let out = fs.ioctl_body((ino, 0), 0, GET_FLAGS, &[], 4).unwrap();
+        u32::from_ne_bytes(out.try_into().unwrap())
+    };
+    let get_xflags = |fs: &mut super::Nxfs<MemoryDisk>, ino| {
+        let out = fs
+            .ioctl_body((ino, 0), 0, GET_FSXATTR, &[], FSXATTR_LEN as u32)
+            .unwrap();
+        assert!(out[4..].iter().all(|&b| b == 0));
+        u32::from_ne_bytes(out[..4].try_into().unwrap())
+    };
+    let set_flags = |fs: &mut super::Nxfs<MemoryDisk>, ino, flags: u32| {
+        fs.ioctl_body((ino, 0), 0, SET_FLAGS, &flags.to_ne_bytes(), 0)
+    };
+    let set_xflags = |fs: &mut super::Nxfs<MemoryDisk>, ino, xflags: u32, extra: u32| {
+        let mut buf = vec![0u8; FSXATTR_LEN];
+        buf[..4].copy_from_slice(&xflags.to_ne_bytes());
+        buf[4..8].copy_from_slice(&extra.to_ne_bytes());
+        fs.ioctl_body((ino, 0), 0, SET_FSXATTR, &buf, 0)
+    };
+
+    assert_eq!(get_flags(&mut fs, file.ino), 0);
+    assert_eq!(get_xflags(&mut fs, file.ino), 0);
+
+    // SET_FLAGS sets all three flags in one step.
+    let all = FLAG_COMPRESS | FLAG_IMMUTABLE | FLAG_APPEND;
+    set_flags(&mut fs, file.ino, all).unwrap();
+    assert_eq!(get_flags(&mut fs, file.ino), all);
+    assert_eq!(
+        get_xflags(&mut fs, file.ino),
+        XFLAG_IMMUTABLE | XFLAG_APPEND
+    );
+    assert_eq!(
+        vol.read()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .getattr_shared(file)
+            .unwrap()
+            .flags
+            & (INODE_COMPRESS | INODE_IMMUTABLE | INODE_APPEND),
+        INODE_COMPRESS | INODE_IMMUTABLE | INODE_APPEND
+    );
+
+    // SET_FSXATTR updates immutable/append while keeping INODE_COMPRESS.
+    set_xflags(&mut fs, file.ino, XFLAG_IMMUTABLE, 0).unwrap();
+    assert_eq!(get_flags(&mut fs, file.ino), FLAG_COMPRESS | FLAG_IMMUTABLE);
+    assert_eq!(get_xflags(&mut fs, file.ino), XFLAG_IMMUTABLE);
+
+    set_xflags(&mut fs, file.ino, 0, 0).unwrap();
+    assert_eq!(get_flags(&mut fs, file.ino), FLAG_COMPRESS);
+    assert_eq!(get_xflags(&mut fs, file.ino), 0);
+
+    // Only root changes the two, on every kernel; the rest is not refused here.
+    let as_user = |fs: &mut super::Nxfs<MemoryDisk>, flags: u32| {
+        fs.ioctl_body((file.ino, 0), 1000, SET_FLAGS, &flags.to_ne_bytes(), 0)
+    };
+    set_flags(&mut fs, file.ino, FLAG_IMMUTABLE).unwrap();
+    for flags in [0, FLAG_COMPRESS, FLAG_APPEND, FLAG_IMMUTABLE | FLAG_APPEND] {
+        assert_eq!(as_user(&mut fs, flags), Err(libc::EPERM));
+        assert_eq!(get_flags(&mut fs, file.ino), FLAG_IMMUTABLE);
+    }
+    set_flags(&mut fs, file.ino, 0).unwrap();
+    assert_eq!(as_user(&mut fs, FLAG_COMPRESS), Ok(Vec::new()));
+    assert_eq!(get_flags(&mut fs, file.ino), FLAG_COMPRESS);
+
+    // Unsupported bits, non-zero fsxattr fields, short buffers and unknown cmds.
+    assert_eq!(set_flags(&mut fs, file.ino, 0x40), Err(libc::EOPNOTSUPP));
+    assert_eq!(set_xflags(&mut fs, file.ino, 0x1, 0), Err(libc::EOPNOTSUPP));
+    assert_eq!(
+        set_xflags(&mut fs, file.ino, XFLAG_IMMUTABLE, 1),
+        Err(libc::EOPNOTSUPP)
+    );
+    assert_eq!(
+        fs.ioctl_body((file.ino, 0), 0, GET_FLAGS, &[], 3),
+        Err(libc::EINVAL)
+    );
+    assert_eq!(
+        fs.ioctl_body((file.ino, 0), 0, GET_FSXATTR, &[], (FSXATTR_LEN - 1) as u32),
+        Err(libc::EINVAL)
+    );
+    assert_eq!(
+        fs.ioctl_body((file.ino, 0), 0, SET_FLAGS, &[0; 3], 0),
+        Err(libc::EINVAL)
+    );
+    assert_eq!(
+        fs.ioctl_body((file.ino, 0), 0, SET_FSXATTR, &[0; 4], 0),
+        Err(libc::EINVAL)
+    );
+    assert_eq!(
+        fs.ioctl_body((file.ino, 0), 0, 0x1234_5678, &[], 0),
+        Err(libc::ENOTTY)
+    );
+
+    // Directories allow immutable and append-only, refuse compress.
+    set_flags(&mut fs, dir.ino, FLAG_IMMUTABLE | FLAG_APPEND).unwrap();
+    assert_eq!(get_flags(&mut fs, dir.ino), FLAG_IMMUTABLE | FLAG_APPEND);
+    assert_eq!(get_xflags(&mut fs, dir.ino), XFLAG_IMMUTABLE | XFLAG_APPEND);
+    assert_eq!(
+        set_flags(&mut fs, dir.ino, FLAG_COMPRESS),
+        Err(libc::EOPNOTSUPP)
+    );
+    assert_eq!(
+        set_flags(&mut fs, dir.ino, FLAG_COMPRESS | FLAG_IMMUTABLE),
+        Err(libc::EOPNOTSUPP)
+    );
+    set_xflags(&mut fs, dir.ino, XFLAG_APPEND, 0).unwrap();
+    assert_eq!(get_flags(&mut fs, dir.ino), FLAG_APPEND);
+
+    // Non-file, non-directory inodes refuse all flags, while 0 is a no-op.
+    assert_eq!(set_flags(&mut fs, fifo.ino, 0), Ok(Vec::new()));
+    assert_eq!(set_xflags(&mut fs, fifo.ino, 0, 0), Ok(Vec::new()));
+    for flag in [FLAG_COMPRESS, FLAG_IMMUTABLE, FLAG_APPEND] {
+        assert_eq!(set_flags(&mut fs, fifo.ino, flag), Err(libc::EOPNOTSUPP));
+    }
+    for xflag in [XFLAG_IMMUTABLE, XFLAG_APPEND] {
+        assert_eq!(
+            set_xflags(&mut fs, fifo.ino, xflag, 0),
+            Err(libc::EOPNOTSUPP)
+        );
+    }
+}
+
+#[test]
+fn protected_immutable_and_append_enforce_vfs_rules() {
+    use super::calls::is_late_times;
+    use super::protected::{
+        check_create, check_fallocate, check_immutable_or_append, check_link, check_open,
+        check_remove, check_rename, check_setattr,
+    };
+    use nxfs::engine::fs::{
+        FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE, INODE_APPEND, INODE_IMMUTABLE,
+        RENAME_EXCHANGE, RENAME_NOREPLACE,
+    };
+
+    let mut v = Volume::format(MemoryDisk::new(4096), [1; 16], [2; 16], (1000, 0)).unwrap();
+    let root = v.root().unwrap();
+    let imm_file = v.create(root, b"imm_file", 0o644).unwrap();
+    let app_file = v.create(root, b"app_file", 0o644).unwrap();
+    let other = v.create(root, b"other", 0o644).unwrap();
+    let imm_dir = v.mkdir(root, b"imm_dir", 0o755).unwrap();
+    let imm_inside = v.create(imm_dir, b"inside", 0o644).unwrap();
+    let _imm_sub = v.mkdir(imm_dir, b"sub", 0o755).unwrap();
+    let app_dir = v.mkdir(root, b"app_dir", 0o755).unwrap();
+    let _app_inside = v.create(app_dir, b"inside", 0o644).unwrap();
+    let _app_sub = v.mkdir(app_dir, b"sub", 0o755).unwrap();
+    let plain_dir = v.mkdir(root, b"plain_dir", 0o755).unwrap();
+
+    v.set_file_flags(imm_file, INODE_IMMUTABLE, 0).unwrap();
+    v.set_file_flags(imm_dir, INODE_IMMUTABLE, 0).unwrap();
+    v.set_file_flags(app_file, INODE_APPEND, 0).unwrap();
+    v.set_file_flags(app_dir, INODE_APPEND, 0).unwrap();
+
+    // open
+    assert_eq!(check_open(&v, imm_file, libc::O_RDONLY), Ok(()));
+    for f in [
+        libc::O_WRONLY,
+        libc::O_RDWR,
+        libc::O_WRONLY | libc::O_APPEND,
+        libc::O_RDONLY | libc::O_TRUNC,
+        libc::O_WRONLY | libc::O_TRUNC,
+    ] {
+        assert_eq!(check_open(&v, imm_file, f), Err(libc::EPERM), "imm {f:#x}");
+    }
+    for f in [
+        libc::O_RDONLY,
+        libc::O_WRONLY | libc::O_APPEND,
+        libc::O_RDWR | libc::O_APPEND,
+    ] {
+        assert_eq!(check_open(&v, app_file, f), Ok(()), "app ok {f:#x}");
+    }
+    for f in [
+        libc::O_WRONLY,
+        libc::O_RDWR,
+        libc::O_RDONLY | libc::O_TRUNC,
+        libc::O_WRONLY | libc::O_APPEND | libc::O_TRUNC,
+    ] {
+        assert_eq!(check_open(&v, app_file, f), Err(libc::EPERM), "app {f:#x}");
+    }
+
+    // setattr and late_times
+    let t = Some(TimeOrNow::SpecificTime(UNIX_EPOCH + Duration::from_secs(5)));
+    let now = Some(TimeOrNow::Now);
+    for r in [imm_file, imm_dir] {
+        assert_eq!(
+            check_setattr(&v, r, None, (None, None), None, (None, None)),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            check_setattr(&v, r, Some(0o600), (None, None), None, (None, None)),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            check_setattr(&v, r, None, (None, None), Some(0), (None, None)),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            check_setattr(&v, r, None, (None, None), None, (now, now)),
+            Err(libc::EPERM)
+        );
+    }
+    for r in [app_file, app_dir] {
+        assert!(check_setattr(&v, r, None, (None, None), None, (None, None)).is_ok());
+        assert!(check_setattr(&v, r, None, (None, None), None, (now, now)).is_ok());
+        assert_eq!(
+            check_setattr(&v, r, Some(0o600), (None, None), None, (None, None)),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            check_setattr(&v, r, None, (Some(1), None), None, (None, None)),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            check_setattr(&v, r, None, (None, Some(1)), None, (None, None)),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            check_setattr(&v, r, None, (None, None), Some(10), (None, None)),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            check_setattr(&v, r, None, (None, None), None, (t, None)),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            check_setattr(&v, r, None, (None, None), None, (None, t)),
+            Err(libc::EPERM)
+        );
+    }
+    assert!(is_late_times(
+        true,
+        None,
+        (None, None),
+        None,
+        (None, t),
+        None
+    ));
+    assert!(is_late_times(
+        true,
+        None,
+        (None, None),
+        None,
+        (None, None),
+        Some(UNIX_EPOCH)
+    ));
+    assert!(!is_late_times(true, None, (None, None), None, (t, t), None));
+    assert!(!is_late_times(
+        false,
+        None,
+        (None, None),
+        None,
+        (None, t),
+        None
+    ));
+    assert!(!is_late_times(
+        true,
+        None,
+        (None, None),
+        Some(0),
+        (None, t),
+        None
+    ));
+
+    // xattrs / copy_file_range target
+    for r in [imm_file, imm_dir, app_file, app_dir] {
+        assert_eq!(check_immutable_or_append(&v, r), Err(libc::EPERM));
+    }
+    assert_eq!(check_immutable_or_append(&v, other), Ok(()));
+
+    // fallocate
+    for mode in [
+        0,
+        FALLOC_KEEP_SIZE as i32,
+        (FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE) as i32,
+        FALLOC_ZERO_RANGE as i32,
+    ] {
+        assert_eq!(check_fallocate(&v, imm_file, mode), Err(libc::EPERM));
+    }
+    assert_eq!(check_fallocate(&v, app_file, 0), Ok(()));
+    assert_eq!(
+        check_fallocate(&v, app_file, FALLOC_KEEP_SIZE as i32),
+        Ok(())
+    );
+    for mode in [
+        (FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE) as i32,
+        FALLOC_ZERO_RANGE as i32,
+        (FALLOC_ZERO_RANGE | FALLOC_KEEP_SIZE) as i32,
+        0x40,
+    ] {
+        assert_eq!(check_fallocate(&v, app_file, mode), Err(libc::EPERM));
+    }
+
+    // create and link
+    assert_eq!(check_create(&v, imm_dir), Err(libc::EPERM));
+    assert_eq!(check_create(&v, app_dir), Ok(()));
+    assert_eq!(check_link(&v, imm_file, root), Err(libc::EPERM));
+    assert_eq!(check_link(&v, app_file, root), Err(libc::EPERM));
+    assert_eq!(check_link(&v, other, imm_dir), Err(libc::EPERM));
+    assert_eq!(check_link(&v, other, app_dir), Ok(()));
+    // Unprotected file inside an immutable directory can still be opened for writing.
+    assert_eq!(check_open(&v, imm_inside, libc::O_WRONLY), Ok(()));
+
+    // unlink and rmdir: missing name is ENOENT before EPERM
+    assert_eq!(check_remove(&v, imm_dir, b"missing"), Err(libc::ENOENT));
+    assert_eq!(check_remove(&v, app_dir, b"missing"), Err(libc::ENOENT));
+    assert_eq!(check_remove(&v, imm_dir, b"inside"), Err(libc::EPERM));
+    assert_eq!(check_remove(&v, imm_dir, b"sub"), Err(libc::EPERM));
+    assert_eq!(check_remove(&v, app_dir, b"inside"), Err(libc::EPERM));
+    assert_eq!(check_remove(&v, app_dir, b"sub"), Err(libc::EPERM));
+    for name in [&b"imm_file"[..], b"app_file", b"imm_dir", b"app_dir"] {
+        assert_eq!(check_remove(&v, root, name), Err(libc::EPERM));
+    }
+
+    // rename and RENAME_EXCHANGE
+    assert_eq!(
+        check_rename(&v, imm_dir, b"missing", root, b"x", 0),
+        Err(libc::ENOENT)
+    );
+    assert_eq!(
+        check_rename(&v, root, b"other", imm_dir, b"missing", RENAME_EXCHANGE),
+        Err(libc::ENOENT)
+    );
+    assert_eq!(
+        check_rename(&v, root, b"other", root, b"imm_file", RENAME_NOREPLACE),
+        Err(libc::EEXIST)
+    );
+    assert_eq!(
+        check_rename(&v, imm_dir, b"inside", root, b"x", 0),
+        Err(libc::EPERM)
+    );
+    assert_eq!(
+        check_rename(&v, root, b"other", imm_dir, b"new", 0),
+        Err(libc::EPERM)
+    );
+    assert_eq!(
+        check_rename(&v, app_dir, b"inside", root, b"x", 0),
+        Err(libc::EPERM)
+    );
+    assert_eq!(
+        check_rename(&v, root, b"other", app_dir, b"inside", 0),
+        Err(libc::EPERM)
+    );
+    assert_eq!(
+        check_rename(&v, root, b"other", app_dir, b"inside", RENAME_EXCHANGE),
+        Err(libc::EPERM)
+    );
+    for name in [&b"imm_file"[..], b"app_file", b"imm_dir", b"app_dir"] {
+        assert_eq!(
+            check_rename(&v, root, name, root, b"moved", 0),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            check_rename(&v, root, b"other", root, name, 0),
+            Err(libc::EPERM)
+        );
+        assert_eq!(
+            check_rename(&v, root, b"other", root, name, RENAME_EXCHANGE),
+            Err(libc::EPERM)
+        );
+    }
+    // Moving into an append-only directory at a new name is allowed, and
+    // check_rename reports the target's type for moved-directory tracking.
+    assert_eq!(
+        check_rename(&v, root, b"other", app_dir, b"new_entry", 0),
+        Ok(((other, false), None))
+    );
+    assert_eq!(
+        check_rename(&v, root, b"plain_dir", app_dir, b"new_dir", 0),
+        Ok(((plain_dir, true), None))
+    );
+
+    // Clearing the flags restores full mutability.
+    v.set_file_flags(imm_file, 0, INODE_IMMUTABLE).unwrap();
+    v.set_file_flags(imm_dir, 0, INODE_IMMUTABLE).unwrap();
+    v.set_file_flags(app_file, 0, INODE_APPEND).unwrap();
+    v.set_file_flags(app_dir, 0, INODE_APPEND).unwrap();
+    for r in [imm_file, app_file] {
+        assert_eq!(check_open(&v, r, libc::O_WRONLY | libc::O_TRUNC), Ok(()));
+        assert!(check_setattr(&v, r, Some(0o600), (None, None), Some(0), (t, t)).is_ok());
+        assert_eq!(check_immutable_or_append(&v, r), Ok(()));
+        assert_eq!(
+            check_fallocate(&v, r, (FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE) as i32),
+            Ok(())
+        );
+        assert_eq!(check_link(&v, r, root), Ok(()));
+    }
+    for d in [imm_dir, app_dir] {
+        assert_eq!(check_create(&v, d), Ok(()));
+        assert_eq!(check_remove(&v, d, b"inside"), Ok(()));
+        assert_eq!(check_remove(&v, d, b"sub"), Ok(()));
+    }
+    assert_eq!(
+        check_rename(&v, root, b"imm_file", root, b"moved", 0),
+        Ok(((imm_file, false), None))
+    );
+}

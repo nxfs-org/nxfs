@@ -15,12 +15,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use nxfs::engine::format::MAX_NAME;
 use nxfs::engine::fs::{
     AtimeMode, Class, Cost, Discards, Durability, FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE,
-    FALLOC_ZERO_RANGE, INODE_COMPRESS, InodeItem, MAX_INLINE, MountOptions, Piece, RENAME_EXCHANGE,
-    RENAME_NOREPLACE, RENAME_WHITEOUT, S_IFDIR, S_IFMT, S_IFREG, SetAttr, XATTR_VALUE_MAX,
+    FALLOC_ZERO_RANGE, INODE_APPEND, INODE_COMPRESS, INODE_IMMUTABLE, InodeItem, MAX_INLINE,
+    MountOptions, Piece, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT, S_IFDIR, S_IFMT,
+    S_IFREG, SetAttr, XATTR_VALUE_MAX,
 };
 use nxfs::{BlockDevice, InodeRef, NxfsError, Volume};
 
-const _: () = assert!(INODE_COMPRESS == 1 << 4);
+const _: () = assert!(INODE_COMPRESS == 1 << 4 && INODE_IMMUTABLE == 1 && INODE_APPEND == 2);
 
 const EIO: i32 = 5;
 const E2BIG: i32 = 7;
@@ -2859,14 +2860,15 @@ pub unsafe extern "C" fn nxfs_k_fallocate(
 }
 
 #[unsafe(no_mangle)]
-/// Whether what is written to a regular file from now on is compressed.
+/// Set and clear `INODE_COMPRESS`, `INODE_IMMUTABLE` and `INODE_APPEND`.
 ///
 /// # Safety
 /// `fs` must be valid; `out` may be null or writable for one `NxfsKAttr`.
-pub unsafe extern "C" fn nxfs_k_set_compression(
+pub unsafe extern "C" fn nxfs_k_set_flags(
     fs: *mut NxfsK,
     ino: u64,
-    on: bool,
+    set: u64,
+    clear: u64,
     sec: i64,
     nsec: u32,
     out: *mut NxfsKAttr,
@@ -2884,7 +2886,7 @@ pub unsafe extern "C" fn nxfs_k_set_compression(
             return errno;
         }
         let res = fs.volume.inode_ref(ino).and_then(|target| {
-            fs.volume.set_compression(target, on)?;
+            fs.volume.set_file_flags(target, set, clear)?;
             fs.volume.getattr(target)
         });
         match res {

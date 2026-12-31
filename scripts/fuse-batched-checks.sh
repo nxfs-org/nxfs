@@ -2510,6 +2510,375 @@ PY
     grep -q "WARNING: block [0-9]*, a node of tree 256, is damaged" "$cdir/mount.log"
 }
 
+case_immutable_append() {
+    mount_fs "$MNT"
+    python3 -I - "$MNT" "${NXFS_CHECK_ENCRYPTED:-}" "${NXFS_CHECK_OPTS:-}" <<'PY'
+import ctypes, errno, fcntl, os, shutil, stat, struct, subprocess, sys
+
+m, enc, opts = sys.argv[1], bool(sys.argv[2]), sys.argv[3]
+writeback = "writeback" in opts.split(",")
+
+GETFLAGS, SETFLAGS = 0x80086601, 0x40086602
+FSGETXATTR, FSSETXATTR = 0x801c581f, 0x401c5820
+FSXATTR_LEN = 28
+COMPR, IMMUTABLE, APPEND = 0x4, 0x10, 0x20
+X_IMMUTABLE, X_APPEND = 0x8, 0x10
+FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE = 0x01, 0x02, 0x10
+RENAME_EXCHANGE = 2
+
+libc = ctypes.CDLL(None, use_errno=True)
+falloc = libc.fallocate
+falloc.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long]
+renameat2 = libc.renameat2
+renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+
+def p(name):
+    return os.path.join(m, name)
+
+def flags_of(fd):
+    return struct.unpack("I", fcntl.ioctl(fd, GETFLAGS, bytes(4)))[0]
+
+def xflags_of(fd):
+    return struct.unpack("I", fcntl.ioctl(fd, FSGETXATTR, bytes(FSXATTR_LEN))[:4])[0]
+
+def set_flags(fd, val):
+    try:
+        fcntl.ioctl(fd, SETFLAGS, struct.pack("I", val))
+        return 0
+    except OSError as e:
+        return e.errno
+
+def set_xflags(fd, val, extra=0):
+    buf = struct.pack("II", val, extra) + bytes(FSXATTR_LEN - 8)
+    try:
+        fcntl.ioctl(fd, FSSETXATTR, buf)
+        return 0
+    except OSError as e:
+        return e.errno
+
+def call_errno(fn, *args):
+    try:
+        fn(*args)
+        return 0
+    except OSError as e:
+        return e.errno
+
+def falloc_errno(fd, mode, off, length):
+    return ctypes.get_errno() if falloc(fd, mode, off, length) != 0 else 0
+
+def exchange_errno(a, b):
+    return ctypes.get_errno() if renameat2(-100, a.encode(), -100, b.encode(), RENAME_EXCHANGE) != 0 else 0
+
+# Unprivileged checks: flags ioctls, +c preservation, EOPNOTSUPP on directories.
+reg = p("reg")
+with open(reg, "wb") as f:
+    f.write(b"data")
+fd = os.open(reg, os.O_RDONLY)
+assert flags_of(fd) == 0 and xflags_of(fd) == 0
+assert set_flags(fd, COMPR) == 0 and flags_of(fd) == COMPR
+assert set_xflags(fd, 0) == 0 and flags_of(fd) == COMPR
+assert set_flags(fd, 0x40) == errno.EOPNOTSUPP
+assert set_xflags(fd, 0x1) == errno.EOPNOTSUPP
+assert set_xflags(fd, 0, extra=1) == errno.EOPNOTSUPP
+os.close(fd)
+
+fifo = p("fifo")
+os.mkfifo(fifo, 0o600)
+ffd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+# Linux does not ask the file system about anything but files and directories.
+assert call_errno(flags_of, ffd) == errno.ENOTTY and call_errno(xflags_of, ffd) == errno.ENOTTY
+for fl in (0, COMPR, IMMUTABLE, APPEND):
+    assert set_flags(ffd, fl) == errno.ENOTTY
+os.close(ffd)
+
+dfd = os.open(m, os.O_RDONLY | os.O_DIRECTORY)
+assert set_flags(dfd, COMPR) == errno.EOPNOTSUPP
+os.close(dfd)
+
+if os.geteuid() != 0:
+    fd = os.open(reg, os.O_RDONLY)
+    assert set_flags(fd, IMMUTABLE) == errno.EPERM
+    assert set_flags(fd, APPEND) == errno.EPERM
+    assert set_xflags(fd, X_IMMUTABLE) == errno.EPERM
+    os.close(fd)
+    print("immutable-append: needs root (CAP_LINUX_IMMUTABLE) for +i/+a; skipping protected checks")
+    sys.exit(0)
+
+# Root checks: ioctls on files.
+fd = os.open(reg, os.O_RDONLY)
+assert set_flags(fd, COMPR | IMMUTABLE | APPEND) == 0
+assert flags_of(fd) == (COMPR | IMMUTABLE | APPEND)
+assert xflags_of(fd) == (X_IMMUTABLE | X_APPEND)
+assert set_xflags(fd, X_IMMUTABLE) == 0
+assert flags_of(fd) == (COMPR | IMMUTABLE) and xflags_of(fd) == X_IMMUTABLE
+assert set_xflags(fd, 0) == 0 and flags_of(fd) == COMPR and xflags_of(fd) == 0
+assert set_flags(fd, 0) == 0
+os.close(fd)
+
+if shutil.which("chattr") and shutil.which("lsattr"):
+    subprocess.run(["chattr", "+i", reg], check=True)
+    out = subprocess.check_output(["lsattr", reg], text=True)
+    assert "i" in out.split()[0], out
+    subprocess.run(["chattr", "-i", reg], check=True)
+
+# Set up protected files and directories.
+imm = p("imm_file")
+with open(imm, "wb") as f:
+    f.write(b"immutable")
+os.setxattr(imm, "user.keep", b"1")
+
+imm_late = p("imm_late")
+rw_late = os.open(imm_late, os.O_RDWR | os.O_CREAT, 0o644)
+os.pwrite(rw_late, b"before", 0)
+
+src = p("src")
+with open(src, "wb") as f:
+    f.write(b"S" * 8192)
+src_fd = os.open(src, os.O_RDONLY)
+
+other = p("other")
+with open(other, "wb") as f:
+    f.write(b"other")
+
+imm_dir = p("imm_dir")
+os.mkdir(imm_dir)
+imm_inside = os.path.join(imm_dir, "inside")
+with open(imm_inside, "wb") as f:
+    f.write(b"in")
+os.mkdir(os.path.join(imm_dir, "sub"))
+
+app = p("app_file")
+with open(app, "wb") as f:
+    f.write(b"head")
+os.setxattr(app, "user.keep", b"1")
+app_rw_before = os.open(app, os.O_RDWR)
+
+app_dir = p("app_dir")
+os.mkdir(app_dir)
+app_inside = os.path.join(app_dir, "inside")
+with open(app_inside, "wb") as f:
+    f.write(b"in")
+os.mkdir(os.path.join(app_dir, "sub"))
+move_in = p("move_in")
+with open(move_in, "wb") as f:
+    f.write(b"movein")
+
+for path, fl in ((imm, IMMUTABLE), (imm_late, IMMUTABLE), (imm_dir, IMMUTABLE),
+                 (app, APPEND), (app_dir, APPEND)):
+    fd = os.open(path, os.O_RDONLY)
+    assert set_flags(fd, fl) == 0, path
+    os.close(fd)
+
+# Immutable file: refused operations and errnos.
+assert open(imm, "rb").read() == b"immutable"
+assert os.getxattr(imm, "user.keep") == b"1"
+for fl in (os.O_WRONLY, os.O_RDWR, os.O_WRONLY | os.O_APPEND, os.O_RDWR | os.O_APPEND,
+           os.O_RDONLY | os.O_TRUNC, os.O_WRONLY | os.O_TRUNC):
+    assert call_errno(os.open, imm, fl) == errno.EPERM, hex(fl)
+assert call_errno(os.truncate, imm, 0) == errno.EPERM
+assert call_errno(os.chmod, imm, 0o600) == errno.EPERM
+assert call_errno(os.chown, imm, 0, 0) == errno.EPERM
+assert call_errno(os.chown, imm, -1, -1) == errno.EPERM
+assert call_errno(os.utime, imm, (1000, 2000)) == errno.EPERM
+assert call_errno(os.utime, imm, None) == errno.EPERM
+assert call_errno(os.setxattr, imm, "user.new", b"v") == errno.EPERM
+assert call_errno(os.removexattr, imm, "user.keep") == errno.EPERM
+assert call_errno(os.removexattr, imm, "user.missing") == errno.EPERM
+for fmode in (0, FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE, FALLOC_ZERO_RANGE):
+    assert falloc_errno(rw_late, fmode, 0, 4096) == errno.EPERM, hex(fmode)
+assert call_errno(os.copy_file_range, src_fd, rw_late, 4096, 0, 0) == errno.EPERM
+assert call_errno(os.link, imm, p("imm_link")) == errno.EPERM
+assert call_errno(os.unlink, imm) == errno.EPERM
+assert call_errno(os.rename, imm, p("imm_moved")) == errno.EPERM
+assert call_errno(os.rename, other, imm) == errno.EPERM
+assert exchange_errno(other, imm) == errno.EPERM
+
+# Late writes on fd opened before +i, fsync and close still succeed.
+assert os.pwrite(rw_late, b"late", 6) == 4
+os.fsync(rw_late)
+os.close(rw_late)
+
+# Immutable directory: create/remove/rename blocked, ENOENT before EPERM, inside file writable.
+with open(imm_inside, "r+b") as f:
+    f.write(b"IN")
+assert call_errno(os.open, os.path.join(imm_dir, "new"), os.O_CREAT | os.O_WRONLY, 0o644) == errno.EPERM
+assert call_errno(os.mkfifo, os.path.join(imm_dir, "fifo"), 0o600) == errno.EPERM
+assert call_errno(os.mkdir, os.path.join(imm_dir, "newsub")) == errno.EPERM
+assert call_errno(os.symlink, "x", os.path.join(imm_dir, "sym")) == errno.EPERM
+assert call_errno(os.link, other, os.path.join(imm_dir, "hard")) == errno.EPERM
+assert call_errno(os.unlink, os.path.join(imm_dir, "missing")) == errno.ENOENT
+assert call_errno(os.rmdir, os.path.join(imm_dir, "missing")) == errno.ENOENT
+assert call_errno(os.rename, os.path.join(imm_dir, "missing"), p("x")) == errno.ENOENT
+assert call_errno(os.unlink, imm_inside) == errno.EPERM
+assert call_errno(os.rmdir, os.path.join(imm_dir, "sub")) == errno.EPERM
+assert call_errno(os.rename, imm_inside, p("x")) == errno.EPERM
+assert call_errno(os.rename, other, os.path.join(imm_dir, "new")) == errno.EPERM
+assert call_errno(os.rename, other, imm_inside) == errno.EPERM
+assert exchange_errno(imm_inside, other) == errno.EPERM
+assert call_errno(os.rmdir, imm_dir) == errno.EPERM
+assert call_errno(os.rename, imm_dir, p("imm_dir_moved")) == errno.EPERM
+assert call_errno(os.chmod, imm_dir, 0o700) == errno.EPERM
+assert call_errno(os.setxattr, imm_dir, "user.d", b"1") == errno.EPERM
+
+# Append-only file: O_APPEND write and fallocate(0/KEEP_SIZE) allowed, destructive ops refused.
+afd = os.open(app, os.O_WRONLY | os.O_APPEND)
+assert os.write(afd, b"tail") == 4
+os.fsync(afd)
+os.close(afd)
+assert open(app, "rb").read() == b"headtail"
+afd2 = os.open(app, os.O_RDWR | os.O_APPEND)
+assert falloc_errno(afd2, 0, 0, 16) == 0
+assert falloc_errno(afd2, FALLOC_KEEP_SIZE, 16, 4096) == 0
+os.close(afd2)
+os.chown(app, -1, -1)
+if not writeback:
+    os.utime(app, None)
+
+for fl in (os.O_WRONLY, os.O_RDWR, os.O_RDONLY | os.O_TRUNC, os.O_WRONLY | os.O_APPEND | os.O_TRUNC):
+    assert call_errno(os.open, app, fl) == errno.EPERM, hex(fl)
+assert call_errno(os.truncate, app, 0) == errno.EPERM
+assert call_errno(os.chmod, app, 0o600) == errno.EPERM
+assert call_errno(os.chown, app, 0, 0) == errno.EPERM
+assert call_errno(os.utime, app, (1000, 2000)) == errno.EPERM
+assert call_errno(os.setxattr, app, "user.new", b"v") == errno.EPERM
+assert call_errno(os.removexattr, app, "user.keep") == errno.EPERM
+assert call_errno(os.removexattr, app, "user.missing") == errno.EPERM
+for fmode in (FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE, FALLOC_ZERO_RANGE, FALLOC_ZERO_RANGE | FALLOC_KEEP_SIZE):
+    assert falloc_errno(app_rw_before, fmode, 0, 4096) == errno.EPERM, hex(fmode)
+assert call_errno(os.copy_file_range, src_fd, app_rw_before, 4096, 0, 0) == errno.EPERM
+os.close(app_rw_before)
+assert call_errno(os.link, app, p("app_link")) == errno.EPERM
+assert call_errno(os.unlink, app) == errno.EPERM
+assert call_errno(os.rename, app, p("app_moved")) == errno.EPERM
+assert call_errno(os.rename, other, app) == errno.EPERM
+assert exchange_errno(other, app) == errno.EPERM
+
+# Append-only directory: creation allowed, removal/replacement refused.
+os.close(os.open(os.path.join(app_dir, "created"), os.O_CREAT | os.O_WRONLY, 0o644))
+os.mkfifo(os.path.join(app_dir, "fifo"), 0o600)
+os.mkdir(os.path.join(app_dir, "newsub"))
+os.symlink("inside", os.path.join(app_dir, "sym"))
+os.link(other, os.path.join(app_dir, "hard"))
+os.rename(move_in, os.path.join(app_dir, "moved_in"))
+
+assert call_errno(os.unlink, os.path.join(app_dir, "missing")) == errno.ENOENT
+assert call_errno(os.rmdir, os.path.join(app_dir, "missing")) == errno.ENOENT
+assert call_errno(os.unlink, app_inside) == errno.EPERM
+assert call_errno(os.rmdir, os.path.join(app_dir, "sub")) == errno.EPERM
+assert call_errno(os.rename, app_inside, p("x")) == errno.EPERM
+assert call_errno(os.rename, other, app_inside) == errno.EPERM
+assert exchange_errno(other, app_inside) == errno.EPERM
+assert call_errno(os.rmdir, app_dir) == errno.EPERM
+assert call_errno(os.rename, app_dir, p("app_dir_moved")) == errno.EPERM
+assert call_errno(os.chmod, app_dir, 0o700) == errno.EPERM
+assert call_errno(os.utime, app_dir, (1000, 2000)) == errno.EPERM
+assert call_errno(os.setxattr, app_dir, "user.d", b"1") == errno.EPERM
+
+os.close(src_fd)
+PY
+    umount_fs
+
+    if [ "$(id -u)" -eq 0 ]; then
+        mount_fs "$MNT2"
+        python3 -I - "$MNT2" "${NXFS_CHECK_ENCRYPTED:-}" <<'PY'
+import ctypes, errno, fcntl, os, struct, sys
+
+m, enc = sys.argv[1], bool(sys.argv[2])
+GETFLAGS, SETFLAGS = 0x80086601, 0x40086602
+FSGETXATTR = 0x801c581f
+FSXATTR_LEN = 28
+IMMUTABLE, APPEND = 0x10, 0x20
+X_IMMUTABLE, X_APPEND = 0x8, 0x10
+FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE = 0x01, 0x02
+
+libc = ctypes.CDLL(None, use_errno=True)
+falloc = libc.fallocate
+falloc.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_long, ctypes.c_long]
+
+def p(name):
+    return os.path.join(m, name)
+
+def flags_of(fd):
+    return struct.unpack("I", fcntl.ioctl(fd, GETFLAGS, bytes(4)))[0]
+
+def xflags_of(fd):
+    return struct.unpack("I", fcntl.ioctl(fd, FSGETXATTR, bytes(FSXATTR_LEN))[:4])[0]
+
+def call_errno(fn, *args):
+    try:
+        fn(*args)
+        return 0
+    except OSError as e:
+        return e.errno
+
+imm = p("imm_file")
+app = p("app_file")
+imm_dir = p("imm_dir")
+app_dir = p("app_dir")
+other = p("other")
+
+# Flags and enforcement survive a new mount.
+for path, fl, xfl in ((imm, IMMUTABLE, X_IMMUTABLE), (imm_dir, IMMUTABLE, X_IMMUTABLE),
+                      (app, APPEND, X_APPEND), (app_dir, APPEND, X_APPEND)):
+    fd = os.open(path, os.O_RDONLY)
+    assert flags_of(fd) == fl and xflags_of(fd) == xfl, path
+    os.close(fd)
+
+assert call_errno(os.open, imm, os.O_WRONLY) == errno.EPERM
+assert call_errno(os.unlink, imm) == errno.EPERM
+assert call_errno(os.truncate, imm, 0) == errno.EPERM
+assert call_errno(os.setxattr, imm, "user.after", b"1") == errno.EPERM
+assert call_errno(os.open, os.path.join(imm_dir, "new2"), os.O_CREAT | os.O_WRONLY, 0o644) == errno.EPERM
+assert call_errno(os.open, app, os.O_WRONLY) == errno.EPERM
+assert call_errno(os.unlink, app) == errno.EPERM
+assert call_errno(os.unlink, os.path.join(app_dir, "inside")) == errno.EPERM
+
+# Clear -i and -a: everything works again.
+for path in (imm, p("imm_late"), imm_dir, app, app_dir):
+    fd = os.open(path, os.O_RDONLY)
+    fcntl.ioctl(fd, SETFLAGS, struct.pack("I", 0))
+    assert flags_of(fd) == 0 and xflags_of(fd) == 0
+    os.close(fd)
+
+for path in (imm, app):
+    fd = os.open(path, os.O_RDWR | os.O_TRUNC)
+    os.write(fd, b"cleared" * 1024)
+    assert falloc(fd, FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE, 0, 4096) == 0
+    if not enc:
+        sfd = os.open(p("src"), os.O_RDONLY)
+        assert os.copy_file_range(sfd, fd, 4096, 0, 0) == 4096
+        os.close(sfd)
+    os.close(fd)
+    os.chmod(path, 0o600)
+    os.chown(path, 0, 0)
+    os.utime(path, (1000, 2000))
+    os.setxattr(path, "user.after", b"ok")
+    os.removexattr(path, "user.after")
+    lnk = path + "_lnk"
+    os.link(path, lnk)
+    os.unlink(lnk)
+    ren = path + "_ren"
+    os.rename(path, ren)
+    os.unlink(ren)
+
+os.close(os.open(os.path.join(imm_dir, "new_after"), os.O_CREAT | os.O_WRONLY, 0o644))
+os.unlink(os.path.join(imm_dir, "new_after"))
+os.unlink(os.path.join(imm_dir, "inside"))
+os.rmdir(os.path.join(imm_dir, "sub"))
+os.rmdir(imm_dir)
+
+os.unlink(os.path.join(app_dir, "inside"))
+os.rmdir(os.path.join(app_dir, "sub"))
+for name in ("created", "fifo", "sym", "hard", "moved_in"):
+    os.unlink(os.path.join(app_dir, name))
+os.rmdir(os.path.join(app_dir, "newsub"))
+os.rmdir(app_dir)
+PY
+        umount_fs
+    fi
+    check_fsck 1
+}
+
 run_case "fsync-survives" case_fsync_survives
 run_case "timer-commits" case_timer_commits
 run_case "batch-is-batched" case_batch_is_batched
@@ -2569,5 +2938,6 @@ run_case "moved-open-dir" case_moved_open_dir
 run_case "listing-despite-damage" case_listing_despite_damage
 run_case "modes-and-parents" case_modes_and_parents
 run_case "snapshot-rotation" case_snapshot_rotation 65536
+run_case "immutable-append" case_immutable_append
 
 exit "$FAILURES"

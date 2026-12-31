@@ -446,6 +446,41 @@ list; um' "$1/a.img"
   detail=$(grep -a -o 'changed [0-9]* times\|found [0-9]*' "$1/vm.log" | paste -sd' ')
 }
 
+# chattr +i and +a: what they forbid, also after a new mount and in a snapshot.
+file_flags() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 16384 --force --lz4 > /dev/null
+  run_guest "$1" 'rw commit=1; flags make $N; drop; flags check $N; um
+rw; flags check $N; list; um' "$1/a.img"
+  want "$1" "FLAGS-OK make"
+  same_through_fuse "$1" "$1/a.img"
+  # The FUSE program as root: it obeys them by itself, on this volume and on a new one.
+  "$nxfs" mkfs "$1/b.img" 16384 --force --lz4 > /dev/null
+  GUEST_FILES="$nxfs $(ldd "$nxfs" | grep -o '/[^ ]*' | tr '\n' ' ')" run_guest "$1" '
+mkdir -p /lib64 /lib/x86_64-linux-gnu; mv /ld-linux* /lib64; mv /lib*.so.* /lib/x86_64-linux-gnu
+export THROUGH_FUSE=1
+through_fuse() { # DEVICE COMMAND...: as root
+  dev=$1; shift
+  /nxfs mount $dev $N > /tmp/fuse.log 2>&1 & pid=$!
+  i=0; until grep -q " $N fuse" /proc/mounts; do
+    i=$((i + 1)); [ $i -lt 100 ] || { cat /tmp/fuse.log; fail "mount through FUSE"; }; sleep 0.1
+  done
+  for c; do flags $c $N; done
+  umount $N && wait $pid || { cat /tmp/fuse.log; fail "umount of FUSE"; }
+}
+through_fuse /dev/vda check
+through_fuse /dev/vdb make check
+through_fuse /dev/vdb check clear' "$1/a.img" "$1/b.img"
+  want "$1" "FLAGS-OK check (FUSE)"
+  want "$1" "FLAGS-OK make (FUSE)"
+  want "$1" "FLAGS-OK clear (FUSE)"
+  fsck_clean "$1" "$1/b.img"
+  "$nxfs" snapshot "$1/a.img" snap > /dev/null
+  run_guest "$1" 'rw; flags clear $N; um; rw subvol=snap; flags clear $N; um' "$1/a.img"
+  [ "$(grep -c 'FLAGS-OK clear' "$1/vm.log" || true)" = 2 ] || reasons+=("clear is missing")
+  fsck_clean "$1" "$1/a.img"
+  detail=$(grep -a -o 'FLAGS-OK.*' "$1/vm.log" | head -1)
+}
+
 # With POSIX ACLs the VFS leaves the umask to the file system.
 umask_applied() { # CASEDIR
   "$nxfs" mkfs "$1/a.img" 4096 --force --lz4 > /dev/null
@@ -677,6 +712,7 @@ run_case 33-discard discard
 run_case 34-subvol subvol
 run_case 35-handles handles
 run_case 36-handles-race handles_race
+run_case 37-flags file_flags
 if have_fsx; then # with mappings: run-rw-mmap.sh
   run_case 10-fsx fsx 1 "-W -l 400000 -o 60000"
   run_case 12-fsx-busy fsx 3 "-W -l 300000 -o 50000" busy

@@ -48,24 +48,40 @@ impl<D: BlockDevice> Volume<D> {
     /// was made without compression. In a basic subvolume the flag is kept, and has its
     /// effect when the subvolume is no longer basic (FORMAT 9).
     pub fn set_compression(&mut self, r: InodeRef, on: bool) -> Result<()> {
-        if on && self.selected_is_encrypted() && !self.store.allow_lz4_for_selected() {
+        let (set, clear) = if on {
+            (INODE_COMPRESS, 0)
+        } else {
+            (0, INODE_COMPRESS)
+        };
+        self.set_file_flags(r, set, clear)
+    }
+
+    /// Set and clear some of `INODE_COMPRESS` (see `set_compression`), `INODE_IMMUTABLE`
+    /// and `INODE_APPEND` (a regular file or a directory), in one step.
+    pub fn set_file_flags(&mut self, r: InodeRef, set: u64, clear: u64) -> Result<()> {
+        let all = set | clear;
+        if set & clear != 0 || all & !(INODE_COMPRESS | INODE_IMMUTABLE | INODE_APPEND) != 0 {
+            return Err(NxfsError::Invalid);
+        }
+        if set & INODE_COMPRESS != 0
+            && self.selected_is_encrypted()
+            && !self.store.allow_lz4_for_selected()
+        {
             return Err(NxfsError::NotSupported);
         }
         self.in_place(Class::Adding, Cost::INODE, Cost::INODE, |v| {
             let mut i = v.checked(r)?;
-            if i.mode & S_IFMT != S_IFREG {
-                return Err(NxfsError::Invalid);
+            match i.mode & S_IFMT {
+                S_IFREG => {}
+                S_IFDIR if all & INODE_COMPRESS == 0 => {}
+                _ => return Err(NxfsError::Invalid),
             }
             if v.store.class() == Class::Freeing
                 && !v.may_change_with_last(&[inode_key(r.ino)], &Cost::INODE)?
             {
                 return Err(NxfsError::NoSpace);
             }
-            if on {
-                i.flags |= INODE_COMPRESS;
-            } else {
-                i.flags &= !INODE_COMPRESS;
-            }
+            i.flags = i.flags & !clear | set;
             i.ctime = v.now;
             v.put_inode(r.ino, &mut i)
         })

@@ -18,9 +18,10 @@ use libc::{EINVAL, ENOSYS, ERANGE};
 use nxfs::NxfsError;
 use nxfs::engine::format::{MAX_NAME, ROOT_INO};
 use nxfs::engine::fs::{
-    AtimeMode, Class, Cost, Discards, Durability, INODE_COMPRESS, InodeItem, InodeRef,
-    MountOptions, RECLAIM_ITEMS_PER_TXN, RENAME_WHITEOUT, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO,
-    S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, SetAttr, Strip, SubvolInfo, Volume,
+    AtimeMode, Class, Cost, Discards, Durability, INODE_APPEND, INODE_COMPRESS, INODE_IMMUTABLE,
+    InodeItem, InodeRef, MountOptions, RECLAIM_ITEMS_PER_TXN, RENAME_EXCHANGE, RENAME_WHITEOUT,
+    S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, SetAttr, Strip,
+    SubvolInfo, Volume,
 };
 use nxfs::engine::fsck::{CheckOptions, format_report};
 use nxfs::engine::fsck_online::OnlineCheckCursor;
@@ -50,6 +51,7 @@ mod faults;
 mod frontend;
 mod options;
 mod privileges;
+mod protected;
 mod rebuild;
 mod serve;
 mod stats;

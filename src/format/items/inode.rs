@@ -43,6 +43,10 @@ impl FileType {
     }
 }
 
+/// The file or folder cannot be changed.
+pub const INODE_IMMUTABLE: u64 = 1 << 0;
+/// The file or folder can only grow.
+pub const INODE_APPEND: u64 = 1 << 1;
 /// Compress new data.
 pub const INODE_LZ4: u64 = 1 << 4;
 /// Whoever does not know one of these flags cannot understand what is in the inode

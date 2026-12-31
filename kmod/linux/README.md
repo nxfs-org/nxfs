@@ -129,6 +129,9 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
   receives `SIGBUS`.
 - `chattr +c`, `chattr -c` and `lsattr` for regular files: whether the data written to
   the device from then on is compressed. This includes data that is still in memory.
+- `chattr +i` and `chattr +a` (and `-i`, `-a`) for regular files and directories: the
+  file cannot be changed, or data and names can only be added. Changing them requires
+  `CAP_LINUX_IMMUTABLE`.
 - `FIEMAP` (`filefrag`): the place of a file on the device, with the marks for
   compressed, shared, preallocated and inline data. "Shared" includes data that a
   snapshot could still refer to.
@@ -178,7 +181,7 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 | `fallocate` (`COLLAPSE_RANGE`, `INSERT_RANGE`, `UNSHARE_RANGE`, `NO_HIDE_STALE`, `PUNCH_HOLE` without `KEEP_SIZE`, `PUNCH_HOLE` with `ZERO_RANGE`) | `EOPNOTSUPP` |
 | `FIDEDUPERANGE` | `EOPNOTSUPP` |
 | `nex.*` attributes | readable; writing returns `EPERM` |
-| `chattr`, except `+c` | `EOPNOTSUPP` |
+| `chattr`, except `c`, `i` and `a` | `EOPNOTSUPP` |
 | Swap files, ID-mapped mounts | rejected by the kernel |
 
 `TODO.md` lists these and all other open items, including further kernel versions,

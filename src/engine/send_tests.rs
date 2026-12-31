@@ -478,6 +478,8 @@ fn full_and_incremental_feature_coverage() {
     let comp = src.create(root, b"comp", 0o644).unwrap();
     src.set_compression(comp, true).unwrap();
     src.write_at(comp, 0, &vec![0x33u8; 64 * 1024]).unwrap();
+    src.set_file_flags(comp, crate::engine::fs::INODE_APPEND, 0)
+        .unwrap();
 
     // Short and long (> MAX_INLINE) symlinks.
     let _sym_short = src.symlink(root, b"sym-short", b"a/sparse").unwrap();

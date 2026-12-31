@@ -40,6 +40,7 @@ the FUSE mount on Linux. Section 5 describes the maturity of the release.
 | | Available | Missing |
 |---|---|---|
 | **Encrypted subvolumes** | AES-256-GCM-SIV for contents, names and attributes; passphrases, key files, recovery key | independent review; snapshots, clones and `send`; access to more than one subvolume at a time. For test data only |
+| **Protected files** | `chattr +i` (immutable) and `chattr +a` (append only) for regular files and directories | Other tools and versions before this one keep the attributes and do not enforce them |
 | **LZ4 compression** | reading and writing in the engine; compressed backups with `send --lz4`; mount option `-o compress` for new writes on volumes formatted with `mkfs --lz4` (and `crypt create --lz4` for encrypted subvolumes); per file with `chattr +c` | a directory does not pass the attribute on to new files |
 | **Linux kernel module** | reading and writing single-device volumes | see [`../kmod/linux/TODO.md`](../kmod/linux/TODO.md). For virtual machines only |
 

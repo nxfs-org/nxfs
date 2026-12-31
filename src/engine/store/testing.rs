@@ -22,14 +22,21 @@ impl<D: BlockDevice> Store<D> {
         )
     }
 
-    /// As if all free blocks waited for a discard. Returns how many ranges they are.
+    /// As if all free blocks waited for a discard. Returns how many of their ranges begin
+    /// where no data can be, and go on where it can.
     #[cfg(test)]
     pub(crate) fn test_all_wait(&mut self) -> usize {
         for (s, len) in self.free_runs().unwrap() {
             self.undiscarded.insert(s, len);
             self.deferred_all.insert(s, len);
         }
-        self.undiscarded.len()
+        let other = &self.zones.excl[MODE_DATA];
+        let both = |&(s, len): &(u64, u64)| {
+            other
+                .first_overlap(s, s + 1)
+                .is_some_and(|r| r.1 < s + len && other.first_overlap(r.1, r.1 + 1).is_none())
+        };
+        self.undiscarded.iter().filter(both).count()
     }
 
     /// As if the volume had a feature that this version does not know.
