@@ -402,6 +402,16 @@ int nxfs_k_clone_range(struct nxfs_k *fs, nxfs_u64_t src_ino,
 		       nxfs_u32_t nsec, nxfs_u64_t *cloned,
 		       struct nxfs_k_attr *out);
 /*
+ * Let dst share the blocks of src where both have the same data, at most
+ * NXFS_K_RANGE_MAX bytes. The core compares the checksums. *done: the bytes that are
+ * shared now, or cannot be; 0: the data differs. No time of dst changes.
+ */
+int nxfs_k_dedupe_range(struct nxfs_k *fs, nxfs_u64_t src_ino,
+			nxfs_u64_t src_off, nxfs_u64_t dst_ino,
+			nxfs_u64_t dst_off, nxfs_u64_t len, nxfs_s64_t sec,
+			nxfs_u32_t nsec, nxfs_u64_t *done,
+			struct nxfs_k_attr *out);
+/*
  * ACLs (as xattrs) for the next nxfs_k_create, _mkdir, _mknod or _setattr (not
  * of the size), which stores them in the same transaction, or drops them if it
  * fails. NULL: as it is. Length 0: none any more.

@@ -97,6 +97,8 @@ struct XattrPos {
     entry: usize,
     /// How many the snapshot has before it.
     count: u64,
+    /// How many of the parent the snapshot has as well, and that were not met there yet.
+    kept: u64,
 }
 
 /// Phase and key-only position of an in-progress resumable send.
@@ -1102,8 +1104,9 @@ fn step_xattr_diff<D: BlockDevice, W: StreamSink>(
     writer: &mut StreamWriter<'_, CountingSink<'_, W>>,
 ) -> Result<bool> {
     let hi = Key::new(ino, T_XATTR + 1, 0);
-    let setting = XattrPos {
+    let setting = |kept: u64| XattrPos {
         set: true,
+        kept,
         ..XattrPos::default()
     };
     loop {
@@ -1111,7 +1114,7 @@ fn step_xattr_diff<D: BlockDevice, W: StreamSink>(
             (true, _) => (snapshot, parent),
             (false, Some(pid)) => (pid, Some(snapshot)),
             (false, None) => {
-                *pos = setting;
+                *pos = setting(0);
                 continue;
             }
         };
@@ -1119,11 +1122,11 @@ fn step_xattr_diff<D: BlockDevice, W: StreamSink>(
         let lo = Key::new(ino, T_XATTR, pos.item);
         let Some((k, item)) = vol.store.first_in_shared(tree, &lo, &hi)? else {
             if !pos.set {
-                *pos = setting;
+                *pos = setting(pos.kept);
                 continue;
             }
             // (The copy would lack one, an ACL for example, without a word.)
-            return match pos.count == s_inode.xattr_count {
+            return match pos.count == s_inode.xattr_count && pos.kept == 0 {
                 true => Ok(true),
                 false => Err(NxfsError::Corrupted),
             };
@@ -1143,6 +1146,10 @@ fn step_xattr_diff<D: BlockDevice, W: StreamSink>(
             pos.entry += 1;
             if pos.set {
                 pos.count += 1;
+                // (One that stands where its name does not lead was deleted before.)
+                if there.is_some() {
+                    pos.kept = pos.kept.checked_sub(1).ok_or(NxfsError::Corrupted)?;
+                }
                 if there.as_ref() != Some(&e.value) {
                     let value = vol.xattr_read_value(&e.value)?;
                     let same = match &there {
@@ -1155,7 +1162,9 @@ fn step_xattr_diff<D: BlockDevice, W: StreamSink>(
                         writer.write_record(&Record::XattrSet { ino, name, value })?;
                     }
                 }
-            } else if there.is_none() {
+            } else if there.is_some() {
+                pos.kept += 1;
+            } else {
                 writer.write_record(&Record::XattrDel { ino, name: e.name })?;
             }
             if is_full(writer, budget, work) {

@@ -61,4 +61,5 @@ run_case 07-full-space one 'full-space $N' 16384 commit=1 FULL-SPACE-OK
 run_case 08-abort-ro one 'abort-ro $N' 16384 commit=60 ABORT-RO-OK
 run_case 09-workload workload 1 commit=1
 run_case 10-reserved one 'reserved $N' 32768 commit=1 RESERVED-OK
+run_case 11-dedupe one 'dedupe $N' 65536 commit=1 DEDUPE-OK
 finish "range operations VM suite"

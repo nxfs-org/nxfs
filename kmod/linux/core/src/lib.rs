@@ -3384,6 +3384,79 @@ pub unsafe extern "C" fn nxfs_k_write_is_reserved(
     })
 }
 
+/// The attributes of `ino` into `out`, if that is not null.
+///
+/// # Safety
+/// `out` must be null or writable for one `NxfsKAttr`.
+#[inline(never)]
+unsafe fn attr_to(fs: &mut NxfsK, ino: u64, out: *mut NxfsKAttr) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    match fs.volume.inode_ref(ino).and_then(|r| fs.volume.getattr(r)) {
+        Ok(item) => {
+            // SAFETY: as the caller says.
+            unsafe { *out = attr(ino, &item) };
+            0
+        }
+        Err(err) => linux_errno(err),
+    }
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+/// Let `dst_ino` share the blocks of `src_ino` in a range in which both have the same data
+/// (`Volume::dedupe_range`): at most `NXFS_K_RANGE_MAX` bytes. `done`: how many bytes are
+/// done; 0 if the data differs at the start of the range. No time changes.
+///
+/// # Safety
+/// `fs` and `done` must be valid; `out` may be null or writable for one `NxfsKAttr`.
+pub unsafe extern "C" fn nxfs_k_dedupe_range(
+    fs: *mut NxfsK,
+    src_ino: u64,
+    src_off: u64,
+    dst_ino: u64,
+    dst_off: u64,
+    len: u64,
+    sec: i64,
+    nsec: u32,
+    done: *mut u64,
+    out: *mut NxfsKAttr,
+) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(errno) => return errno,
+        };
+        let fs = match checked_mut(fs) {
+            Ok(fs) => fs,
+            Err(errno) => return errno,
+        };
+        let done = match checked_mut(done) {
+            Ok(done) => done,
+            Err(errno) => return errno,
+        };
+        *done = 0;
+        if len == 0 || len > NXFS_K_RANGE_MAX {
+            return -EINVAL;
+        }
+        if let Err(errno) = prepare_mutation(fs, sec, nsec) {
+            return errno;
+        }
+        let v = &mut fs.volume;
+        let res = v.inode_ref(src_ino).and_then(|src| {
+            let dst = v.inode_ref(dst_ino)?;
+            v.dedupe_range(src, src_off, dst, dst_off, len)
+        });
+        match res {
+            Ok(n) => *done = n,
+            Err(err) => return linux_errno(err),
+        }
+        // SAFETY: the caller supplied a writable `NxfsKAttr`, or null.
+        unsafe { attr_to(fs, dst_ino, out) }
+    })
+}
+
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 /// Clone up to `NXFS_K_RANGE_MAX` bytes, and a hole before them, from `src_ino` to `dst_ino`, sharing

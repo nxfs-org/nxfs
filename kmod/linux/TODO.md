@@ -24,7 +24,7 @@ that must be met before the module can leave preview status.
 | `generic/563` | Writes to the device are not charged to the control group that has written the data. |
 
 The tests that do not apply require features that NXFS does not have, mainly quotas,
-encryption through `fscrypt`, `FIDEDUPERANGE`, `COLLAPSE_RANGE`, `INSERT_RANGE`, exchange
+encryption through `fscrypt`, `COLLAPSE_RANGE`, `INSERT_RANGE`, exchange
 of file ranges, NFS export, ID-mapped mounts, and other block sizes than 4 KiB,
 or programs and devices that the virtual machine does not have.
 

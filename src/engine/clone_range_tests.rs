@@ -11,6 +11,7 @@ use super::fs::{
     Volume,
 };
 use super::fs_tests::{clean, vol};
+use super::tests::Rng;
 use crate::error::NxfsError;
 use crate::storage::MemoryDisk;
 
@@ -641,4 +642,180 @@ fn a_clone_up_to_the_largest_size_of_a_file() {
         Err(NxfsError::FileTooLarge)
     );
     clean(&mut v);
+}
+
+/// A volume with LZ4, and two files of it.
+fn pair() -> (Volume<MemoryDisk>, InodeRef, InodeRef) {
+    let disk = MemoryDisk::new(32_768);
+    let mut v =
+        Volume::format_features(disk, [1; 16], [2; 16], (1, 0), 1024, WITH_LZ4 | WITH_INLINE)
+            .unwrap();
+    let root = v.root().unwrap();
+    let a = v.create(root, b"a", 0o644).unwrap();
+    let b = v.create(root, b"b", 0o644).unwrap();
+    (v, a, b)
+}
+
+/// Equal data is shared; nothing but the place of the data changes.
+#[test]
+fn dedupe_shares_equal_data() {
+    let (mut v, a, b) = pair();
+    let len = data().len() as u64;
+    v.write_at(a, 0, &data()).unwrap();
+    v.write_at(b, 0, &data()).unwrap();
+    v.setattr(b, Some(0o6755), None, None, None, None).unwrap();
+    v.set_now((50, 0)).unwrap();
+    let (was, used) = (v.getattr(b).unwrap(), v.statfs().1);
+    let mut done = 0;
+    while done < len {
+        let n = v.dedupe_range(a, done, b, done, len - done).unwrap();
+        assert!(n > 0);
+        done += n;
+    }
+    assert_eq!(done, len);
+    for fb in 0..len / BLOCK as u64 {
+        let at = [a, b].map(|f| {
+            let (s, e) = v.extent_at(f.ino, fb).unwrap().unwrap();
+            e.disk_start + fb - s
+        });
+        assert_eq!(at[0], at[1], "block {fb}");
+    }
+    let is = v.getattr(b).unwrap();
+    assert_eq!((is.mtime, is.ctime), (was.mtime, was.ctime));
+    assert_eq!(
+        (is.mode, is.size, is.blocks),
+        (was.mode, was.size, was.blocks)
+    );
+    clean(&mut v);
+    let now = v.statfs().1;
+    assert!(now < used - len / BLOCK as u64 + 40, "{used}, then {now}");
+    // Again: nothing to do, and nothing is written.
+    let before = v.store.txn_gen();
+    assert_eq!(v.dedupe_range(a, 0, b, 0, len), Ok(len));
+    assert_eq!(v.store.txn_gen(), before);
+    // Each file has its own data from now on.
+    v.write_at(a, 5000, &[1; 9000]).unwrap();
+    assert!(read(&mut v, b) == data());
+    clean(&mut v);
+}
+
+/// It goes up to the first block that differs, whatever the caller says.
+#[test]
+fn dedupe_does_not_believe_the_caller() {
+    let (mut v, a, b) = pair();
+    let block = BLOCK as u64;
+    v.write_at(a, 0, &data()[..40 * BLOCK]).unwrap();
+    v.write_at(b, 0, &data()[..40 * BLOCK]).unwrap();
+    v.write_at(b, 17 * block + 9, b"x").unwrap();
+    let want = read(&mut v, b);
+    let done = v.dedupe_range(a, 0, b, 0, 40 * block).unwrap();
+    assert_eq!(done, 17 * block);
+    assert_eq!(v.dedupe_range(a, done, b, done, 3 * block), Ok(0));
+    assert!(read(&mut v, b) == want);
+    // Zeros in the place of a hole, and the other way round.
+    v.fallocate(a, FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE, 0, 8 * block)
+        .unwrap();
+    v.write_at(b, 0, &[0; 5 * BLOCK]).unwrap();
+    let want = read(&mut v, b);
+    assert_eq!(v.dedupe_range(a, 0, b, 0, 8 * block), Ok(5 * block));
+    assert!(v.extent_at(b.ino, 4).unwrap().is_none());
+    assert!(v.extent_at(b.ino, 5).unwrap().is_some());
+    assert!(read(&mut v, b) == want);
+    v.write_at(a, 0, &[0; 5 * BLOCK]).unwrap();
+    assert_eq!(v.dedupe_range(a, 0, b, 0, 5 * block), Ok(5 * block));
+    assert!(v.extent_at(b.ino, 0).unwrap().is_none());
+    clean(&mut v);
+}
+
+/// Ranges that are refused, and data that is left alone.
+#[test]
+fn dedupe_at_its_limits() {
+    let (mut v, a, b) = pair();
+    let block = BLOCK as u64;
+    let root = v.root().unwrap();
+    for f in [a, b] {
+        v.write_at(f, 0, &data()[..3 * BLOCK + 100]).unwrap();
+    }
+    let size = 3 * block + 100;
+    let bad = Err(NxfsError::Invalid);
+    assert_eq!(v.dedupe_range(a, 0, b, 0, size + 1), bad);
+    assert_eq!(v.dedupe_range(a, 0, b, 0, block + 1), bad);
+    assert_eq!(v.dedupe_range(a, 1, b, 0, block), bad);
+    assert_eq!(v.dedupe_range(a, 0, b, 1, block), bad);
+    assert_eq!(v.dedupe_range(a, 0, a, block, 2 * block), bad);
+    assert_eq!(v.dedupe_range(a, u64::MAX - 4095, b, 0, block), bad);
+    assert_eq!(v.dedupe_range(root, 0, b, 0, block), bad);
+    // The rest of the last block, if both end there.
+    assert_eq!(v.dedupe_range(a, 0, b, 0, size), Ok(size));
+    assert_eq!(extent_starts(&mut v, a.ino), extent_starts(&mut v, b.ino));
+    v.write_at(b, 0, &data()[..4 * BLOCK]).unwrap();
+    assert_eq!(v.dedupe_range(a, 0, b, 0, size), bad);
+    assert_eq!(v.dedupe_range(a, 0, b, 0, 3 * block), Ok(3 * block));
+    // Compressed data can be replaced, but not shared. Small files stay where they are.
+    let c = v.create(root, b"c", 0o644).unwrap();
+    v.set_compression(c, true).unwrap();
+    v.write_at(c, 0, &[7; 64 * BLOCK]).unwrap();
+    let d = v.create(root, b"d", 0o644).unwrap();
+    v.write_at(d, 0, &[7; 64 * BLOCK]).unwrap();
+    let (cs, ds) = (extent_starts(&mut v, c.ino), extent_starts(&mut v, d.ino));
+    assert_eq!(v.dedupe_range(c, 0, d, 0, 64 * block), Ok(64 * block));
+    assert_eq!(extent_starts(&mut v, d.ino), ds);
+    assert_eq!(v.dedupe_range(d, 0, c, 0, 64 * block), Ok(64 * block));
+    assert_ne!(extent_starts(&mut v, c.ino), cs);
+    assert_eq!(read(&mut v, c), [7; 64 * BLOCK]);
+    for name in [b"s", b"t"] {
+        let f = v.create(root, name, 0o644).unwrap();
+        v.write_at(f, 0, b"small").unwrap();
+    }
+    let (s, t) = (v.lookup(root, b"s").unwrap(), v.lookup(root, b"t").unwrap());
+    assert_eq!(v.dedupe_range(s, 0, t, 0, 5), Ok(5));
+    assert_eq!(extent_starts(&mut v, t.ino), [0]);
+    clean(&mut v);
+}
+
+/// Random calls on two files of a few kinds of blocks: no call changes any data.
+#[test]
+fn dedupe_never_changes_data() {
+    let block = BLOCK as u64;
+    let (mut shared, mut differed) = (0, 0);
+    for seed in 0..40 {
+        let mut rng = Rng(seed * 77 + 5);
+        let (mut v, a, b) = pair();
+        v.set_compression(b, seed % 4 == 3).unwrap();
+        let files = [a, b];
+        for f in files {
+            v.truncate(f, 64 * block + seed % 3 * 50).unwrap();
+        }
+        for step in 0..120 {
+            let f = files[rng.below(2) as usize];
+            let (at, n) = (rng.below(60), 1 + rng.below(4));
+            match rng.below(6) {
+                0 | 1 => {
+                    let one = vec![rng.below(3) as u8; n as usize * BLOCK];
+                    v.write_at(f, at * block, &one).unwrap();
+                }
+                2 => {
+                    let mode = FALLOC_PUNCH_HOLE | FALLOC_KEEP_SIZE;
+                    v.fallocate(f, mode, at * block, n * block).unwrap();
+                }
+                3 => v
+                    .fallocate(f, FALLOC_KEEP_SIZE, at * block, n * block)
+                    .unwrap(),
+                _ => {
+                    let (from, to) = (rng.below(48), rng.below(48));
+                    let len = (1 + rng.below(16)) * block;
+                    let was = files.map(|f| read(&mut v, f));
+                    let g = files[rng.below(2) as usize];
+                    match v.dedupe_range(f, from * block, g, to * block, len) {
+                        Ok(0) => differed += 1,
+                        Ok(_) => shared += 1,
+                        r => assert_eq!((r, f == g), (Err(NxfsError::Invalid), true)),
+                    }
+                    assert!(files.map(|f| read(&mut v, f)) == was, "{seed} {step}");
+                }
+            }
+        }
+        clean(&mut v);
+    }
+    assert!(shared > 100 && differed > 100, "{shared} {differed}");
 }

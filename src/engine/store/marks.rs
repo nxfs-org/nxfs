@@ -139,13 +139,18 @@ impl<D: BlockDevice> Store<D> {
     /// selected subvolume. That of an encrypted one comes from its master key,
     /// that of a plain one stands in its item (FORMAT 7.1).
     pub(crate) fn dir_hash_key_for_selected(&self) -> Result<[u8; 16]> {
-        if let Some(keys) = self.get_crypt_keys(self.selected) {
+        self.dir_hash_key_for(self.selected)
+    }
+
+    /// The same for subvolume `id`.
+    pub(crate) fn dir_hash_key_for(&self, id: u64) -> Result<[u8; 16]> {
+        if let Some(keys) = self.get_crypt_keys(id) {
             return Ok(*keys.dirhash.as_bytes());
         }
-        if self.name_key.0 == self.selected {
+        if self.name_key.0 == id {
             return Ok(self.name_key.1);
         }
-        self.read_name_key(self.selected)
+        self.read_name_key(id)
     }
 
     pub(super) fn read_name_key(&self, id: u64) -> Result<[u8; 16]> {

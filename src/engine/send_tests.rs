@@ -2635,7 +2635,7 @@ fn each_kind_of_work_without_a_record_is_done_in_steps() {
             .unwrap();
         let root = v.root().unwrap();
         let f = v.create(root, b"f", 0o644).unwrap();
-        let mut write = |v: &mut Volume<MemoryDisk>, again: bool| match kind {
+        let write = |v: &mut Volume<MemoryDisk>, again: bool| match kind {
             "data" => {
                 v.write_at(f, 0, &data).unwrap();
             }

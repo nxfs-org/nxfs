@@ -11,6 +11,15 @@ enum Part {
     Copied,
 }
 
+/// What there is to do for `dedupe_range` at one place.
+enum Same {
+    /// Nothing: shared already, or it cannot be.
+    Leave(u64),
+    /// The destination can have the blocks of the source, or its hole.
+    Share(u64),
+    Differs,
+}
+
 impl<D: BlockDevice> Volume<D> {
     /// Clone bytes into `dst`, sharing block-aligned plain extents where
     /// possible. Physical checksums are extent-backed, so a shared mapping
@@ -63,7 +72,13 @@ impl<D: BlockDevice> Volume<D> {
         while done < n {
             // (Asked before: the attempt itself opens a batch, and leaves it empty.)
             let batch = self.store.in_txn();
-            match self.clone_once(src, src_off + done, dst, dst_off + done, n - done, most) {
+            match self.clone_once(
+                (src, src_off + done),
+                (dst, dst_off + done),
+                n - done,
+                most,
+                false,
+            ) {
                 Ok(m) => done += m,
                 // Short of space: in smaller steps, and what the batch has freed helps.
                 Err(NxfsError::NoSpace) if (most > 1 || batch) && !self.grouped => {
@@ -77,16 +92,175 @@ impl<D: BlockDevice> Volume<D> {
         Ok(done)
     }
 
-    /// Clone as much of `len` bytes as fits in one transaction, at most `most`
-    /// extents; returns how much that was.
-    fn clone_once(
+    /// Let `dst` use the blocks of `src` in a range in which both have the same data
+    /// already. Nothing else about `dst` changes, its times and privileges neither. What
+    /// cannot be shared, compressed or inline data of the source, stays as it is.
+    ///
+    /// Returns how many bytes are done, shared or left alone. What is to be shared is compared
+    /// once more, by the checksums where that is possible: fewer bytes than asked for, also
+    /// none, if it differs behind them, or if it was a lot to read. The range has to be in both
+    /// files, and of whole blocks, but for the last one if both files end there.
+    pub fn dedupe_range(
         &mut self,
         src: InodeRef,
         src_off: u64,
         dst: InodeRef,
         dst_off: u64,
         len: u64,
+    ) -> Result<u64> {
+        /// Blocks that one call reads to compare them.
+        const MAX_READ: u64 = 256;
+        let block = BLOCK as u64;
+        self.may_dedupe((src, src_off), (dst, dst_off), len)?;
+        if self.inline_data(dst.ino)?.is_some() {
+            return Ok(len);
+        }
+        let blocks = len.div_ceil(block);
+        let (sb, db) = (src_off / block, dst_off / block);
+        let (mut done, mut read) = (0, 0);
+        let mut most = self.reclaim_items_per_txn as u64;
+        while done < blocks && read < MAX_READ {
+            // (Asked before, as in `clone_range`.)
+            let batch = self.store.in_txn();
+            let part = self.same_part(
+                (src.ino, sb + done),
+                (dst.ino, db + done),
+                blocks - done,
+                &mut read,
+            );
+            let r = part.and_then(|part| match part {
+                Same::Leave(n) => Ok(n),
+                Same::Differs => Ok(0),
+                Same::Share(n) => {
+                    let bytes = (n * block).min(len - done * block);
+                    let (from, to) = (src_off + done * block, dst_off + done * block);
+                    let n = self.clone_once((src, from), (dst, to), bytes, most, true)?;
+                    Ok(n.div_ceil(block))
+                }
+            });
+            match r {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(NxfsError::NoSpace) if (most > 1 || batch) && !self.grouped => {
+                    self.commit_batch()?;
+                    most /= 4;
+                }
+                Err(e) if done == 0 || self.changes_lost() => return Err(e),
+                Err(_) => break,
+            }
+        }
+        Ok((done * block).min(len))
+    }
+
+    /// (Out of line, as the next ones: less stack below `clone_once`.)
+    #[inline(never)]
+    fn may_dedupe(
+        &self,
+        (src, src_off): (InodeRef, u64),
+        (dst, dst_off): (InodeRef, u64),
+        len: u64,
+    ) -> Result<()> {
+        let block = BLOCK as u64;
+        let (s, d) = (self.checked(src)?, self.checked(dst)?);
+        if self.selected_is_encrypted() {
+            return Err(NxfsError::NotSupported);
+        }
+        let ends = |off: u64, size: u64| off.checked_add(len).filter(|&end| end <= size);
+        let (Some(src_end), Some(dst_end)) = (ends(src_off, s.size), ends(dst_off, d.size)) else {
+            return Err(NxfsError::Invalid);
+        };
+        let whole = len.is_multiple_of(block) || src_end == s.size && dst_end == d.size;
+        if !matches!(s.mode & S_IFMT, S_IFREG)
+            || !matches!(d.mode & S_IFMT, S_IFREG)
+            || !src_off.is_multiple_of(block)
+            || !dst_off.is_multiple_of(block)
+            || !whole
+            || src.ino == dst.ino && src_off < dst_end && dst_off < src_end
+        {
+            return Err(NxfsError::Invalid);
+        }
+        Ok(())
+    }
+
+    /// What `dedupe_range` can do with the blocks from `sb` of `src` and `db` of `dst` on, at
+    /// most `max`. `read`: counts the blocks that it had to read.
+    #[inline(never)]
+    fn same_part(
+        &self,
+        (src, sb): (u64, u64),
+        (dst, db): (u64, u64),
+        max: u64,
+        read: &mut u64,
+    ) -> Result<Same> {
+        let (n, from) = self.part_of(src, sb, sb + max)?;
+        let (m, to) = self.part_of(dst, db, db + max)?;
+        let n = n.min(m);
+        let start = |fb: u64, s: u64, e: &FileExtent| e.disk_start + (fb - s);
+        let same = match (&from, &to) {
+            // (A block for a hole would be no gain.)
+            (Part::Copied, _) | (_, Part::Hole) => return Ok(Same::Leave(n)),
+            (Part::Shared(s, a), Part::Shared(d, b)) => {
+                let (a, b) = (start(sb, *s, a), start(db, *d, b));
+                if a == b {
+                    return Ok(Same::Leave(n));
+                }
+                self.same_checksums(a, b, n)?
+            }
+            _ => {
+                let n = n.min(IO_RUN_BLOCKS);
+                *read += n;
+                self.same_blocks((src, sb), (dst, db), n)?
+            }
+        };
+        Ok(match same {
+            0 => Same::Differs,
+            n => Same::Share(n),
+        })
+    }
+
+    /// How many of the `n` blocks on the disk from `a` and from `b` on have the same
+    /// checksums, up to the first that does not.
+    fn same_checksums(&self, a: u64, b: u64, n: u64) -> Result<u64> {
+        let (mut of_a, mut of_b) = (Vec::new(), Vec::new());
+        self.store.csum_run(a, a + n, &mut of_a)?;
+        self.store.csum_run(b, b + n, &mut of_b)?;
+        if of_a.len() as u64 != n || of_b.len() as u64 != n {
+            return Err(NxfsError::Corrupted);
+        }
+        let same = of_a.iter().zip(&of_b).take_while(|(a, b)| a == b);
+        Ok(same.count() as u64)
+    }
+
+    /// The same for the data of two files.
+    fn same_blocks(&self, a: (u64, u64), b: (u64, u64), n: u64) -> Result<u64> {
+        let (mut of_a, mut of_b) = (self.try_take_io()?, try_boxed_zero_block()?);
+        let mut same = 0;
+        let r = loop {
+            if same == n {
+                break Ok(same);
+            }
+            let read = self
+                .read_file_block_into(a.0, a.1 + same, &mut of_a)
+                .and_then(|()| self.read_file_block_into(b.0, b.1 + same, &mut of_b));
+            match read {
+                Ok(()) if of_a == of_b => same += 1,
+                Err(e) if same == 0 => break Err(e),
+                _ => break Ok(same),
+            }
+        };
+        self.put_io(of_a);
+        r
+    }
+
+    /// Clone as much of `len` bytes as fits in one transaction, at most `most`
+    /// extents; returns how much that was. `same`: for `dedupe_range`.
+    fn clone_once(
+        &mut self,
+        (src, src_off): (InodeRef, u64),
+        (dst, dst_off): (InodeRef, u64),
+        len: u64,
         most: u64,
+        same: bool,
     ) -> Result<u64> {
         let most = most.max(1);
         let to = dst_off.saturating_add(len).div_ceil(BLOCK as u64);
@@ -129,9 +303,15 @@ impl<D: BlockDevice> Volume<D> {
                     true => n.next_multiple_of(BLOCK as u64),
                     false => n / BLOCK as u64 * BLOCK as u64,
                 };
+                let times = (out.mtime, out.ctime);
                 v.clone_aligned_inner((src.ino, src_off), dst.ino, &mut out, dst_off, n, whole)?;
+                if same {
+                    (out.mtime, out.ctime) = times;
+                }
             }
-            v.strip_in(dst.ino, &mut out)?;
+            if !same {
+                v.strip_in(dst.ino, &mut out)?;
+            }
             v.put_inode(dst.ino, &mut out)?;
             Ok(n)
         })

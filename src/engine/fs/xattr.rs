@@ -220,18 +220,22 @@ pub(crate) fn valid_xattr_name(name: &[u8]) -> Result<()> {
 
 impl<D: BlockDevice> Volume<D> {
     pub(crate) fn xattr_hash(&self, name: &[u8]) -> Result<u64> {
-        Ok(siphash24_two(&self.store.dir_hash_key_for_selected()?, b"x:", name) & self.hash_mask)
+        self.xattr_hash_in(self.store.selected(), name)
     }
 
-    /// The value of attribute `name` of inode `ino` in subvolume tree `tree`, which has the
-    /// hash key of the selected one: a snapshot or its parent.
+    fn xattr_hash_in(&self, subvol: u64, name: &[u8]) -> Result<u64> {
+        let key = self.store.dir_hash_key_for(subvol)?;
+        Ok(siphash24_two(&key, b"x:", name) & self.hash_mask)
+    }
+
+    /// The value of attribute `name` of inode `ino` in subvolume `tree`.
     pub(crate) fn xattr_value_in(
         &self,
         tree: u64,
         ino: u64,
         name: &[u8],
     ) -> Result<Option<XValue>> {
-        let h = self.xattr_hash(name)?;
+        let h = self.xattr_hash_in(tree, name)?;
         for j in 0..MAX_HASH_CHAIN {
             let k = Key::new(ino, T_XATTR, h.checked_add(j).ok_or(NxfsError::Corrupted)?);
             let item = self.store.get_with_shared(tree, &k, |v| {

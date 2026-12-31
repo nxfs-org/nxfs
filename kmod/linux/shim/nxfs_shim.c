@@ -15,6 +15,7 @@
 #include <linux/err.h>
 #include <linux/errseq.h>
 #include <linux/exportfs.h>
+#include <linux/fadvise.h>
 #include <linux/falloc.h>
 #include <linux/fiemap.h>
 #include <linux/file.h>
@@ -3915,6 +3916,7 @@ struct nxfs_clone_args {
 	u64 dst_off;
 	u64 len;
 	u64 cloned;
+	bool dedupe;
 	struct timespec64 ts;
 	struct nxfs_k_attr out;
 };
@@ -3927,6 +3929,15 @@ static int nxfs_do_clone(struct nxfs_sb_info *sbi, void *opaque)
 	int ret;
 
 	a->cloned = 0;
+	if (a->dedupe) {
+		ret = nxfs_k_dedupe_range(sbi->core, a->src->i_ino, a->src_off,
+					  dst->i_ino, a->dst_off, a->len,
+					  a->ts.tv_sec, a->ts.tv_nsec,
+					  &a->cloned, &a->out);
+		if (!ret && a->cloned)
+			nxfs_apply_blocks(dst, &a->out);
+		return ret;
+	}
 	ret = nxfs_k_clone_range(sbi->core, a->src->i_ino, a->src_off,
 				 dst->i_ino, a->dst_off, a->len,
 				 a->ts.tv_sec, a->ts.tv_nsec,
@@ -3940,6 +3951,24 @@ static int nxfs_do_clone(struct nxfs_sb_info *sbi, void *opaque)
 	return 0;
 }
 
+/*
+ * Whether the two ranges have the same data, and how much of it can be shared: *len. The
+ * caller holds the inode locks and invalidate_lock of both files, and has written and
+ * unmapped the ranges: nobody can change them until it lets go.
+ */
+static int nxfs_dedupe_prep(struct file *file_in, loff_t pos_in,
+			    struct file *file_out, loff_t pos_out, u64 *len,
+			    unsigned int remap_flags)
+{
+	loff_t n = (loff_t)*len;
+	int ret;
+
+	ret = generic_remap_file_range_prep(file_in, pos_in, file_out, pos_out,
+					    &n, remap_flags);
+	*len = (u64)n;
+	return ret;
+}
+
 static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
 				    struct file *file_out, loff_t pos_out,
 				    loff_t len, unsigned int remap_flags)
@@ -3949,12 +3978,11 @@ static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
 	struct super_block *sb = inode_out->i_sb;
 	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
 	struct nxfs_inode_info *ni_out = nxfs_i(inode_out);
+	bool dedupe = remap_flags & REMAP_FILE_DEDUP;
 	loff_t done = 0;
 	int ret;
 
-	if (remap_flags & REMAP_FILE_DEDUP)
-		return -EOPNOTSUPP;
-	if (remap_flags & ~REMAP_FILE_ADVISORY)
+	if (remap_flags & ~(REMAP_FILE_DEDUP | REMAP_FILE_ADVISORY))
 		return -EINVAL;
 	ret = nxfs_check_writable(sb);
 	if (ret)
@@ -3964,12 +3992,29 @@ static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
 	ret = nxfs_check_writable(sb);
 	if (ret)
 		goto out_unlock;
-	ret = generic_remap_file_range_prep(file_in, pos_in, file_out, pos_out,
-					    &len, remap_flags);
-	if (ret < 0 || !len)
-		goto out_unlock;
+	if (dedupe) {
+		/*
+		 * The data must not change from the comparison to the end, so
+		 * that comes later, for each piece. What it would find out for a
+		 * piece only is checked here. (The file system answers for all of
+		 * the range: the VFS reports it as done, whatever is returned.)
+		 */
+		ret = -EINVAL;
+		if (pos_in + len > i_size_read(inode_in) ||
+		    pos_out + len > i_size_read(inode_out) ||
+		    (inode_in == inode_out && pos_in < pos_out + len &&
+		     pos_out < pos_in + len))
+			goto out_unlock;
+	} else {
+		ret = generic_remap_file_range_prep(file_in, pos_in, file_out,
+						    pos_out, &len, remap_flags);
+		if (ret < 0 || !len)
+			goto out_unlock;
+	}
 	ret = nxfs_settle_size(inode_in, pos_in + len);
-	if (!ret && pos_out + len > i_size_read(inode_out))
+	if (!ret && dedupe)
+		ret = nxfs_settle_size(inode_out, pos_out + len);
+	else if (!ret && pos_out + len > i_size_read(inode_out))
 		ret = nxfs_data_before_size(inode_out, pos_out);
 	if (ret)
 		goto out_unlock;
@@ -3990,6 +4035,7 @@ static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
 			.dst = inode_out,
 			.src_off = (u64)cur_in,
 			.dst_off = (u64)cur_out,
+			.dedupe = dedupe,
 		};
 		bool retried = false;
 
@@ -3998,11 +4044,19 @@ static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
 			break;
 		}
 		cond_resched();
-		/* The core looks again, and does less if the hole is shorter. */
-		ret = nxfs_range_step(sbi, inode_in, cur_in, inode_out, cur_out,
-				      left, NXFS_K_RANGE_MAX, &step);
-		if (ret)
-			break;
+		if (dedupe) {
+			/* What the comparison reads can be on its way. */
+			vfs_fadvise(file_in, cur_in, step, POSIX_FADV_WILLNEED);
+			vfs_fadvise(file_out, cur_out, step,
+				    POSIX_FADV_WILLNEED);
+		} else {
+			/* The core looks again, and does less if the hole is shorter. */
+			ret = nxfs_range_step(sbi, inode_in, cur_in, inode_out,
+					      cur_out, left, NXFS_K_RANGE_MAX,
+					      &step);
+			if (ret)
+				break;
+		}
 		args.len = step;
 		for (;;) {
 			ret = nxfs_reserve_calls(sbi, calls, false);
@@ -4016,7 +4070,13 @@ static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
 				ret = nxfs_unmap_and_flush(inode_out->i_mapping,
 							   cur_out,
 							   cur_out + step);
-			if (ret) {
+			if (!ret && dedupe) {
+				ret = nxfs_dedupe_prep(file_in, cur_in,
+						       file_out, cur_out, &step,
+						       remap_flags);
+				args.len = step;
+			}
+			if (ret || !step) {
 				nxfs_space_drop_calls(&sbi->space, calls);
 				filemap_invalidate_unlock_two(inode_in->i_mapping,
 							      inode_out->i_mapping);
@@ -4035,9 +4095,13 @@ static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
 				}
 				done += args.cloned;
 			}
-			/* (After an error, too: a part can be done.) */
-			nxfs_drop_cached(inode_out, cur_out, cur_out +
-					 (ret ? step : args.cloned));
+			/*
+			 * (After an error, too: a part can be done.) With dedupe the
+			 * pages stay right, also one that a driver changes just now.
+			 */
+			if (!dedupe)
+				nxfs_drop_cached(inode_out, cur_out, cur_out +
+						 (ret ? step : args.cloned));
 			up_write(&ni_out->wb_sem);
 			filemap_invalidate_unlock_two(inode_in->i_mapping,
 						      inode_out->i_mapping);
@@ -4049,9 +4113,12 @@ static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
 			}
 			break;
 		}
+		/* The rest of a block at the end of only one of the files. */
+		if (!ret && !step)
+			break;
 		/* Not 0: copy_file_range() would take it for the end of file. */
 		if (!ret && !args.cloned)
-			ret = -EIO;
+			ret = dedupe ? -EBADE : -EIO;
 		if (ret)
 			break;
 	}
@@ -4060,7 +4127,8 @@ static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
 
 out_unlock:
 	unlock_two_nondirectories(inode_in, inode_out);
-	if (done > 0 && (!ret || (remap_flags & REMAP_FILE_CAN_SHORTEN))) {
+	if (done > 0 &&
+	    (!ret || (!dedupe && (remap_flags & REMAP_FILE_CAN_SHORTEN)))) {
 		if ((file_out->f_flags & O_DSYNC) || IS_SYNC(inode_out)) {
 			int sync_ret = vfs_fsync_range(file_out, pos_out,
 						       pos_out + done - 1, 1);

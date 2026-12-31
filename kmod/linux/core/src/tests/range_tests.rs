@@ -224,6 +224,24 @@ impl Mount {
         (rc, cloned, a)
     }
 
+    fn dedupe_range(
+        &mut self,
+        src: u64,
+        src_off: u64,
+        dst: u64,
+        dst_off: u64,
+        len: u64,
+    ) -> (i32, u64, NxfsKAttr) {
+        let t = self.tick();
+        let (mut done, mut a) = (u64::MAX, NxfsKAttr::default());
+        let rc = unsafe {
+            nxfs_k_dedupe_range(
+                self.fs, src, src_off, dst, dst_off, len, t, 0, &mut done, &mut a,
+            )
+        };
+        (rc, done, a)
+    }
+
     fn map_first(&self, ino: u64, block: u64) -> Option<u64> {
         let mut phys = 0u64;
         let mut crc = 0u32;
@@ -548,6 +566,10 @@ fn range_ops_survive_memory_pressure() {
         0
     );
     assert_eq!(m.clone_range(src, 0, dst, 0, (16 * PAGE) as u64).0, 0);
+    // (It may refuse for want of memory, but then nothing has changed.)
+    assert_eq!(m.write(dst, 0, &[0; PAGE]), 0);
+    let rc = m.dedupe_range(src, 0, dst, 0, PAGE as u64).0;
+    assert!(rc == 0 || rc == -ENOMEM, "{rc}");
     assert_eq!(m.commit(), 0);
     assert_eq!(session.disarm(), 0);
     // Read-only seek returns -ENOMEM cleanly when allocation fails.
@@ -627,6 +649,10 @@ fn range_ops_fit_kernel_stack_budgets() {
             });
             measure("clone", &mut || {
                 m.clone_range(src, 0, dst, 0, (32 * PAGE) as u64).0
+            });
+            assert_eq!(m.write(dst, 0, &pat), 0);
+            measure("dedupe", &mut || {
+                m.dedupe_range(src, 0, dst, 0, (32 * PAGE) as u64).0
             });
             peaks
         })
@@ -858,4 +884,37 @@ fn a_refused_mount_writes_nothing() {
         });
         assert_eq!(calls, 0, "case {case}");
     }
+}
+
+#[test]
+fn dedupe_range_shares_equal_blocks_only() {
+    reset_write_hook();
+    let mut m = Mount::new(formatted_disk(8192), 0);
+    let (a, b) = (m.create(b"a"), m.create(b"b"));
+    let mut data: Vec<u8> = (0..4 * PAGE).map(|i| (i / 7) as u8).collect();
+    assert_eq!(m.write(a, 0, &data), 0);
+    data[3 * PAGE] ^= 1;
+    assert_eq!(m.write(b, 0, &data), 0);
+    let mut call = |from: usize, to: usize, len: usize| {
+        m.dedupe_range(a, from as u64, b, to as u64, len as u64)
+    };
+    let (rc, done, before) = call(0, 0, PAGE);
+    assert_eq!((rc, done), (0, PAGE as u64));
+    let (rc, done, after) = call(0, 0, 4 * PAGE);
+    assert_eq!((rc, done), (0, 3 * PAGE as u64));
+    assert_eq!(
+        (before.mtime_sec, before.ctime_sec, before.blocks),
+        (after.mtime_sec, after.ctime_sec, after.blocks)
+    );
+    assert_eq!(call(3 * PAGE, 3 * PAGE, PAGE).1, 0);
+    assert_eq!(call(0, 1, PAGE).0, -EINVAL);
+    assert_eq!(call(0, 0, 0).0, -EINVAL);
+    assert_eq!(call(0, 0, NXFS_K_RANGE_MAX as usize + PAGE).0, -EINVAL);
+    for page in 0..4 {
+        let same = m.map_first(a, page) == m.map_first(b, page);
+        assert_eq!(same, page < 3, "page {page}");
+    }
+    assert_eq!(m.read_all(b), data);
+    assert_eq!(m.umount(), 0);
+    assert_fsck(m.disk());
 }

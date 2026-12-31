@@ -388,14 +388,13 @@ writes and flushes.
 | A file handle of another subvolume, or of a file that was deleted | `nxfs_fh_to_dentry()`: `ESTALE` |
 | Unknown flags of `renameat2` | `nxfs_rename()`: `EINVAL` |
 | `fallocate` (unsupported modes) | `nxfs_fallocate()`: `EOPNOTSUPP` |
-| `FIDEDUPERANGE` | `nxfs_remap_file_range()`: `EOPNOTSUPP` |
 | Writing `nex.*` attributes | `EPERM` |
 
-## 12. `fallocate`, `SEEK_*` and `FICLONE`
+## 12. `fallocate`, `SEEK_*`, `FICLONE` and `FIDEDUPERANGE`
 
 Implemented in `nxfs_fallocate()`, `nxfs_llseek()`, and
-`nxfs_remap_file_range()` over `nxfs_k_fallocate()`, `nxfs_k_seek()`, and
-`nxfs_k_clone_range()`:
+`nxfs_remap_file_range()` over `nxfs_k_fallocate()`, `nxfs_k_seek()`,
+`nxfs_k_clone_range()`, and `nxfs_k_dedupe_range()`:
 
 - `nxfs_fallocate()` supports default preallocation, `KEEP_SIZE`,
   `PUNCH_HOLE | KEEP_SIZE`, and `ZERO_RANGE` (with or without `KEEP_SIZE`).
@@ -416,8 +415,7 @@ Implemented in `nxfs_fallocate()`, `nxfs_llseek()`, and
   `inode_lock_shared()`, flushing dirty or writeback pages from
   `round_down(offset, PAGE_SIZE)` to `LLONG_MAX` before calling `nxfs_k_seek()`.
 - `nxfs_remap_file_range()` implements `FICLONE` and `FICLONERANGE` (and
-  `copy_file_range` sharing via `REMAP_FILE_CAN_SHORTEN`); `FIDEDUPERANGE`
-  returns `EOPNOTSUPP`. It locks both inodes with `lock_two_nondirectories()`,
+  `copy_file_range` sharing via `REMAP_FILE_CAN_SHORTEN`). It locks both inodes with `lock_two_nondirectories()`,
   validates with `generic_remap_file_range_prep()`, and processes pieces of at
   most 16 MiB. Each piece reserves space, locks both mappings with
   `filemap_invalidate_lock_two()`, unmaps and flushes full 64 KiB folios on
@@ -427,6 +425,17 @@ Implemented in `nxfs_fallocate()`, `nxfs_llseek()`, and
   `nxfs_close_last_folio()` if needed, and evicts the destination pages with
   `nxfs_drop_cached()`, also after an error. A folio that cannot be
   invalidated is removed from the mapping as a whole.
+- `FIDEDUPERANGE` takes the same path, with these differences. The two ranges are
+  compared piece by piece by `generic_remap_file_range_prep()`, while both
+  `invalidate_lock`s are held and after the pages were unmapped and written: no
+  store can change them between the comparison and the end of the core call. The
+  core compares the checksums of the blocks as well, or their data where one side
+  is compressed, because a page that a driver writes to can differ from the
+  device. Times, privileges and `i_version` of the destination do not change, and
+  its pages stay in the cache. Data that cannot be shared (compressed or inline
+  data of the source) stays as it is and counts as done. If a later piece differs,
+  the answer is "differs" for the whole range, because the VFS reports the full
+  length for every other answer; the pieces before it are shared by then.
 
 ## 13. Snapshots of the mounted volume
 

@@ -16,6 +16,7 @@ use super::fs::*;
 use super::fs_tests::{clean, vol};
 use super::repair_lost_tests::{leaves, scattered};
 use super::send::{ReceiveOptions, SendOptions};
+use super::send_tests::{receive_from_slice, send_to_vec};
 use super::store::{BackRef, EXT_DATA, ExtentItem, TEST_DATA_PIECES};
 use crate::error::NxfsError;
 use crate::format::items::inode::InodeRef as InodeBytes;
@@ -892,6 +893,54 @@ fn a_send_that_fails_far_down_names_the_end_of_the_path() {
     assert!(path.starts_with(".../0"), "{path}");
     assert!(path.ends_with(&format!("/059{}/bad", "d".repeat(200))));
     assert!((4096..4400).contains(&path.len()), "{}", path.len());
+}
+
+/// An attribute stands where its name does not lead, in the snapshot only. The backup must
+/// not lose it without a word.
+#[test]
+fn a_send_does_not_drop_an_attribute_that_is_in_the_wrong_place() {
+    let mut v = vol(4096, 1024);
+    let root = v.root().unwrap();
+    let f = v.create(root, b"f", 0o644).unwrap();
+    v.set_xattr(f, b"user.a", b"1", 0).unwrap();
+    v.set_xattr(f, b"user.b", b"2", 0).unwrap();
+    let one = v.snapshot(b"one", true).unwrap();
+    v.write_at(f, 0, b"changed").unwrap();
+    let (lo, hi) = (Key::new(f.ino, T_XATTR, 0), Key::new(f.ino, T_XATTR + 1, 0));
+    let (k, item) = v.store.first_in_shared(SV, &lo, &hi).unwrap().unwrap();
+    tamper(&mut v, |v| {
+        assert!(v.store.delete(SV, &k).unwrap());
+        let wrong = Key::new(f.ino, T_XATTR, k.offset + 1);
+        v.store.insert(SV, wrong, &item).unwrap();
+    });
+    let two = v.snapshot(b"two", true).unwrap();
+    let r = v.send(two, Some(one), &SendOptions::new(), &mut Vec::new());
+    assert_eq!(r.err(), Some(NxfsError::Corrupted));
+    // In the parent only: neither.
+    let r = v.send(one, Some(two), &SendOptions::new(), &mut Vec::new());
+    assert_eq!(r.err(), Some(NxfsError::Corrupted));
+}
+
+/// Two copies that were received on their own have different keys for the hashes of names:
+/// the attributes are the same nevertheless.
+#[test]
+fn a_send_finds_attributes_in_a_parent_with_another_hash_key() {
+    let mut v = vol(4096, 1024);
+    let root = v.root().unwrap();
+    for i in 0..40 {
+        let name = format!("user.name-{i}").into_bytes();
+        v.set_xattr(root, &name, b"value", 0).unwrap();
+    }
+    let s = v.snapshot(b"s", true).unwrap();
+    let stream = send_to_vec(&mut v, s, None, false);
+    let a = receive_from_slice(&mut v, &stream, Some(b"a")).unwrap();
+    let b = receive_from_slice(&mut v, &stream, Some(b"b")).unwrap();
+    assert_ne!(
+        v.store.dir_hash_key_for(a).unwrap(),
+        v.store.dir_hash_key_for(b).unwrap()
+    );
+    let between = send_to_vec(&mut v, b, Some(a), false);
+    assert!(!between.windows(10).any(|w| w == b"user.name-"));
 }
 
 /// Two volumes with the same random calls, one with room for the bitmaps of three groups

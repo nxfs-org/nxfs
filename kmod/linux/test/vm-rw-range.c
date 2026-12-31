@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Copyright (C) 2026 Vishal Bagade */
 /*
- * Static helper for fallocate, SEEK_DATA/SEEK_HOLE, and FICLONE/FICLONERANGE
- * VM tests (run-rw-range.sh). The `workload` subcommand also runs against FUSE
+ * Static helper for fallocate, SEEK_DATA/SEEK_HOLE, FICLONE/FICLONERANGE
+ * and FIDEDUPERANGE VM tests (run-rw-range.sh). The `workload` subcommand also runs against FUSE
  * on the host (using copy_file_range so results match FUSE).
  *
  *   fallocate <dir>            default, KEEP_SIZE, PUNCH_HOLE, ZERO_RANGE
  *   seek <dir>                 SEEK_DATA / SEEK_HOLE incl. dirty & mmap pages
  *   clone <dir>                FICLONE, FICLONERANGE, copy_file_range, CoW
+ *   dedupe <dir>               FIDEDUPERANGE, also beside a writer
  *   privs-limits <dir>         RLIMIT_FSIZE, SUID/SGID, security.capability
  *   mmap-race <dir> <secs>     MAP_SHARED tail-zeroing & races with range ops
  *   two-inode <dir> <secs>     bidirectional FICLONE/FICLONERANGE under lockdep
@@ -20,6 +21,8 @@
 
 #include <linux/falloc.h>
 #include <linux/fs.h>
+#include <pthread.h>
+#include <sched.h>
 #include <setjmp.h>
 #include <sys/resource.h>
 
@@ -536,24 +539,6 @@ static void test_clone(const char *dir)
 		close(cfd);
 	}
 
-	/* FIDEDUPERANGE is unsupported. */
-	{
-		struct {
-			uint64_t src_offset, src_length;
-			uint16_t dest_count, reserved1;
-			uint32_t reserved2;
-			struct file_dedupe_range_info info;
-		} dedup;
-
-		memset(&dedup, 0, sizeof(dedup));
-		dedup.src_length = PAGE;
-		dedup.dest_count = 1;
-		dedup.info.dest_fd = dst;
-		/* The answer for each destination is in its entry. */
-		CHECK(!ioctl(src, FIDEDUPERANGE, &dedup), "FIDEDUPERANGE");
-		CHECK(dedup.info.status == -EOPNOTSUPP,
-		      "FIDEDUPERANGE: status %d", dedup.info.status);
-	}
 	close(src);
 	close(dst);
 
@@ -590,6 +575,221 @@ static void test_clone(const char *dir)
 	test_held_pages(dir, buf);
 	test_long_holes(dir);
 	printf("CLONE-OK\n");
+}
+
+/*
+ * The answer of FIDEDUPERANGE for one range; *done: how many bytes. (That is the length
+ * asked for, also if a part of a block at the end was left out: the VFS says so.)
+ */
+static int do_dedupe(int src, off_t from, int dst, off_t to, uint64_t len,
+		     uint64_t *done)
+{
+	struct {
+		struct file_dedupe_range range;
+		struct file_dedupe_range_info info;
+	} arg;
+
+	memset(&arg, 0, sizeof(arg));
+	arg.range.src_offset = from;
+	arg.range.src_length = len;
+	arg.range.dest_count = 1;
+	arg.range.info[0].dest_fd = dst;
+	arg.range.info[0].dest_offset = to;
+	if (ioctl(src, FIDEDUPERANGE, &arg))
+		return -errno;
+	*done = arg.range.info[0].bytes_deduped;
+	return arg.range.info[0].status;
+}
+
+struct dedupe_race {
+	int src, dst;
+	volatile int stop;
+	unsigned long same, differs;
+};
+
+static void *dedupe_loop(void *arg)
+{
+	struct dedupe_race *r = arg;
+	uint64_t done;
+
+	while (!r->stop) {
+		int ret = do_dedupe(r->src, 0, r->dst, 0, 16 * PAGE, &done);
+
+		if (ret == FILE_DEDUPE_RANGE_SAME)
+			r->same++;
+		else if (ret == FILE_DEDUPE_RANGE_DIFFERS)
+			r->differs++;
+		else
+			CHECK(0, "dedupe beside a writer: %d", ret);
+	}
+	return NULL;
+}
+
+static void test_dedupe(const char *dir)
+{
+	static unsigned char buf[16 * PAGE], got[16 * PAGE];
+	char ps[PATH_MAX], pd[PATH_MAX];
+	struct dedupe_race race = { 0 };
+	struct statvfs v0, v1;
+	struct stat before, after;
+	unsigned char *map, *big;
+	pthread_t thread;
+	uint64_t done;
+	int src, dst, ret, i, n;
+
+	pattern(buf, sizeof(buf), 21, 4, 0);
+	path_to(ps, dir, "dedupe_src");
+	path_to(pd, dir, "dedupe_dst");
+	src = open_ok(ps, O_CREAT | O_TRUNC | O_RDWR);
+	dst = open_ok(pd, O_CREAT | O_TRUNC | O_RDWR);
+	write_all(src, buf, 16 * PAGE, 0, "src");
+	write_all(dst, buf, 16 * PAGE, 0, "dst");
+	CHECK(!fchmod(dst, 06755), "chmod");
+	CHECK(!fsync(src) && !fsync(dst), "fsync");
+	sync();
+	CHECK(!statvfs(dir, &v0) && !fstat(dst, &before), "stat before");
+	usleep(20000);
+	ret = do_dedupe(src, 0, dst, 0, 16 * PAGE, &done);
+	CHECK(ret == FILE_DEDUPE_RANGE_SAME && done == 16 * PAGE,
+	      "dedupe: %d, %llu bytes", ret, (unsigned long long)done);
+	CHECK(!fsync(dst), "fsync dst");
+	sync();
+	CHECK(!statvfs(dir, &v1) && !fstat(dst, &after), "stat after");
+	CHECK(v1.f_bfree >= v0.f_bfree + 8, "dedupe gave back %ld blocks",
+	      (long)(v1.f_bfree - v0.f_bfree));
+	CHECK(before.st_mtim.tv_sec == after.st_mtim.tv_sec &&
+	      before.st_mtim.tv_nsec == after.st_mtim.tv_nsec &&
+	      before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
+	      before.st_ctim.tv_nsec == after.st_ctim.tv_nsec &&
+	      before.st_mode == after.st_mode &&
+	      before.st_size == after.st_size &&
+	      before.st_blocks == after.st_blocks, "dedupe changed the inode");
+	drop_caches();
+	CHECK(read_all(dst, got, sizeof(got), 0, "dst") == 16 * PAGE &&
+	      !memcmp(got, buf, sizeof(got)), "data after dedupe");
+	/* Once more: nothing is left to do. */
+	ret = do_dedupe(src, 0, dst, 0, 16 * PAGE, &done);
+	CHECK(ret == FILE_DEDUPE_RANGE_SAME && done == 16 * PAGE,
+	      "dedupe again: %d, %llu bytes", ret, (unsigned long long)done);
+	/* They are two files still. */
+	write_all(dst, "CHANGED", 7, 3 * PAGE, "cow");
+	drop_caches();
+	CHECK(read_all(src, got, sizeof(got), 0, "src") == 16 * PAGE &&
+	      !memcmp(got, buf, sizeof(got)), "a write went to both files");
+
+	/* Different data, on the disk or only in a mapping. */
+	ret = do_dedupe(src, 0, dst, 0, 16 * PAGE, &done);
+	CHECK(ret == FILE_DEDUPE_RANGE_DIFFERS && !done,
+	      "dedupe of different data: %d, %llu bytes", ret,
+	      (unsigned long long)done);
+	write_all(dst, buf + 3 * PAGE, 7, 3 * PAGE, "back");
+	map = mmap(NULL, 16 * PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, dst, 0);
+	CHECK(map != MAP_FAILED, "mmap");
+	map[9 * PAGE + 5] ^= 1;
+	ret = do_dedupe(src, 0, dst, 0, 16 * PAGE, &done);
+	CHECK(ret == FILE_DEDUPE_RANGE_DIFFERS, "dirty page: %d", ret);
+	map[9 * PAGE + 5] ^= 1;
+	ret = do_dedupe(src, 0, dst, 0, 16 * PAGE, &done);
+	CHECK(ret == FILE_DEDUPE_RANGE_SAME, "dirty page, same: %d", ret);
+
+	/* What a store changes meanwhile is not lost. */
+	race.src = src;
+	race.dst = dst;
+	CHECK(!pthread_create(&thread, NULL, dedupe_loop, &race), "thread");
+	for (n = 0; n < 4000; n++) {
+		i = (n % 16) * PAGE + 11;
+		map[i] = ~buf[i];
+		if (n % 3)
+			sched_yield();
+		CHECK(map[i] == (unsigned char)~buf[i], "a store got lost");
+		if (n < 4000 - 16)
+			map[i] = buf[i];
+		if (n % 64 == 63)
+			usleep(500);
+	}
+	race.stop = 1;
+	CHECK(!pthread_join(thread, NULL), "join");
+	printf("dedupe beside a writer: %lu same, %lu different\n", race.same,
+	       race.differs);
+	munmap(map, 16 * PAGE);
+	CHECK(!fsync(dst), "fsync after the race");
+	drop_caches();
+	CHECK(read_all(dst, got, sizeof(got), 0, "race") == 16 * PAGE, "read");
+	for (i = 0; i < 16 * PAGE; i++)
+		CHECK(got[i] == (unsigned char)(i % PAGE == 11 ? ~buf[i] :
+						buf[i]),
+		      "byte %d is wrong after the race", i);
+
+	/* Ends inside a block: shared if both files end there, else without it. */
+	CHECK(!ftruncate(src, 0) && !ftruncate(dst, 0), "truncate");
+	write_all(src, buf, 4 * PAGE + 100, 0, "src tail");
+	write_all(dst, buf, 4 * PAGE + 100, 0, "dst tail");
+	ret = do_dedupe(src, 0, dst, 0, 4 * PAGE + 100, &done);
+	CHECK(ret == FILE_DEDUPE_RANGE_SAME && done == 4 * PAGE + 100,
+	      "both ends: %d, %llu bytes", ret, (unsigned long long)done);
+	write_all(dst, buf, 100, 4 * PAGE + 100, "dst longer");
+	ret = do_dedupe(src, 0, dst, 0, 4 * PAGE + 100, &done);
+	CHECK(ret == FILE_DEDUPE_RANGE_SAME && done == 4 * PAGE + 100,
+	      "one end: %d, %llu bytes", ret, (unsigned long long)done);
+	drop_caches();
+	CHECK(read_all(dst, got, 4 * PAGE + 200, 0, "tails") == 4 * PAGE + 200 &&
+	      !memcmp(got, buf, 4 * PAGE + 100) &&
+	      !memcmp(got + 4 * PAGE + 100, buf, 100), "data of the tails");
+
+	/* A hole for zeros, and a range that is no good. */
+	CHECK(!ftruncate(src, 0) && !ftruncate(dst, 0), "truncate 2");
+	CHECK(!ftruncate(src, 8 * PAGE), "a hole");
+	memset(got, 0, sizeof(got));
+	write_all(dst, got, 8 * PAGE, 0, "zeros");
+	ret = do_dedupe(src, 0, dst, 0, 8 * PAGE, &done);
+	CHECK(ret == FILE_DEDUPE_RANGE_SAME && done == 8 * PAGE,
+	      "zeros: %d, %llu bytes", ret, (unsigned long long)done);
+	CHECK(!fsync(dst) && !fstat(dst, &after) && after.st_blocks <= 1,
+	      "zeros still have %lld sectors", (long long)after.st_blocks);
+	CHECK(do_dedupe(src, 0, dst, 0, 9 * PAGE, &done) == -EINVAL,
+	      "behind the end");
+	CHECK(do_dedupe(src, 1, dst, 0, PAGE, &done) == -EINVAL, "unaligned");
+	CHECK(do_dedupe(src, 0, src, PAGE, 2 * PAGE, &done) == -EINVAL,
+	      "overlap");
+
+	/* A long range: several pieces. */
+	big = malloc(RANGE_BIG);
+	CHECK(big, "malloc");
+	pattern(big, RANGE_BIG, 5, 6, 0);
+	for (i = 0; i < RANGE_BIG; i += 16 * PAGE) {
+		write_all(src, big + i, 16 * PAGE, i, "big src");
+		write_all(dst, big + i, 16 * PAGE, i, "big dst");
+	}
+	CHECK(!fsync(src) && !fsync(dst), "fsync big");
+	sync();
+	CHECK(!statvfs(dir, &v0), "statvfs big");
+	/* All of it, or it says that it differs, also far behind the first piece. */
+	big[RANGE_BIG - 5] ^= 1;
+	write_all(dst, big + RANGE_BIG - 5, 1, RANGE_BIG - 5, "one byte");
+	ret = do_dedupe(src, 0, dst, 0, RANGE_BIG, &done);
+	CHECK(ret == FILE_DEDUPE_RANGE_DIFFERS && !done, "big, differs: %d", ret);
+	big[RANGE_BIG - 5] ^= 1;
+	write_all(dst, big + RANGE_BIG - 5, 1, RANGE_BIG - 5, "back");
+	ret = do_dedupe(src, 0, dst, 0, RANGE_BIG, &done);
+	CHECK(ret == FILE_DEDUPE_RANGE_SAME && done == RANGE_BIG,
+	      "big: %d, %llu bytes", ret, (unsigned long long)done);
+	CHECK(!fsync(dst), "fsync big dst");
+	sync();
+	CHECK(!statvfs(dir, &v1), "statvfs big 2");
+	CHECK(v1.f_bfree >= v0.f_bfree + RANGE_BIG / PAGE - 200,
+	      "big gave back %ld blocks", (long)(v1.f_bfree - v0.f_bfree));
+	CHECK(do_dedupe(src, 0, dst, PAGE, RANGE_BIG, &done) == -EINVAL,
+	      "big, behind the end");
+	CHECK(do_dedupe(src, 0, src, 9 << 20, 10 << 20, &done) == -EINVAL,
+	      "big overlap");
+	drop_caches();
+	for (i = 0; i < RANGE_BIG; i += 16 * PAGE)
+		CHECK(read_all(dst, got, 16 * PAGE, i, "big") == 16 * PAGE &&
+		      !memcmp(got, big + i, 16 * PAGE), "big data at %d", i);
+	free(big);
+	close(src);
+	close(dst);
+	printf("DEDUPE-OK\n");
 }
 
 /* --- privs-limits ---------------------------------------------------- */
@@ -1219,6 +1419,8 @@ int main(int argc, char **argv)
 		test_seek(dir);
 	else if (!strcmp(cmd, "clone"))
 		test_clone(dir);
+	else if (!strcmp(cmd, "dedupe"))
+		test_dedupe(dir);
 	else if (!strcmp(cmd, "privs-limits"))
 		test_privs_limits(dir);
 	else if (!strcmp(cmd, "mmap-race") && argc == 4)

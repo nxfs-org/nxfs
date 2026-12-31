@@ -468,14 +468,14 @@ fn snapshot_calls_without_memory_say_so() {
 
 fn read_stream(fs: *mut NxfsK, send: *mut NxfsKSend, room: usize) -> Result<Vec<u8>, i32> {
     let mut buf = alloc::vec![0; room];
-    let mut len = room;
-    loop {
+    let len = loop {
+        let mut len = room;
         match unsafe { nxfs_k_send_read(fs, send, buf.as_mut_ptr(), &mut len) } {
-            0 => break,
+            0 => break len,
             rc if rc == -EAGAIN => {}
             rc => return Err(rc),
         }
-    }
+    };
     buf.truncate(len);
     Ok(buf)
 }

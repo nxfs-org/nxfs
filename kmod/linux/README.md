@@ -190,7 +190,6 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 | `receive` and `fsck --online` on a mounted volume | `nxfs` reports an error; `receive` and `fsck` work on the unmounted volume |
 | `rw` on a volume whose newest commit is unusable, or that is read-only | mount: `EROFS` |
 | `fallocate` (`COLLAPSE_RANGE`, `INSERT_RANGE`, `UNSHARE_RANGE`, `NO_HIDE_STALE`, `PUNCH_HOLE` without `KEEP_SIZE`, `PUNCH_HOLE` with `ZERO_RANGE`) | `EOPNOTSUPP` |
-| `FIDEDUPERANGE` | `EOPNOTSUPP` |
 | `nex.*` attributes | readable; writing returns `EPERM` |
 | `chattr`, except `c`, `i` and `a` | `EOPNOTSUPP` |
 | Swap files, ID-mapped mounts | rejected by the kernel |

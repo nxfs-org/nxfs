@@ -54,7 +54,9 @@ the FUSE mount on Linux. Section 5 describes the maturity of the release.
 - **Existing data is not rebalanced across new members.** As a result, adding one drive to a full mirror provides
   no additional space ([`GUIDE.md`](GUIDE.md) 6).
 - **Modifications are serialised.** Reads run in parallel.
-- **Quotas, deduplication and case-insensitive directories** are not supported.
+- **Quotas and case-insensitive directories** are not supported.
+- **Deduplication** is available to programs such as `duperemove` through the kernel module only (`FIDEDUPERANGE`).
+  NXFS does not search for equal data itself, and compressed data cannot be shared in this way.
 - **Deleting files on a full volume with snapshots** can fail, because the snapshots still reference the data.
   Deleting a snapshot always succeeds.
 - **Truncating a file to an arbitrary size on a full volume** can fail with "no space", because a size that is not a
