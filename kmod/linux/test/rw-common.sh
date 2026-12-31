@@ -81,7 +81,7 @@ else
     --manifest-path "$repo/Cargo.toml" --target-dir "$w/target"
   nxfs="$w/target/release/nxfs"
 fi
-for prog in vm-rw-meta vm-rw-data vm-rw-mmap vm-rw-faults vm-rw-range vm-rw-model; do
+for prog in vm-rw-meta vm-rw-data vm-rw-mmap vm-rw-faults vm-rw-range vm-rw-model vm-rw-handles; do
   "${CC:-gcc}" -O2 -Wall -Wextra -Werror -Wno-error=format-truncation \
     -Wno-error=unused-result -static "$here/$prog.c" -o "$w/$prog"
 done
@@ -103,6 +103,7 @@ drop() { sync; echo 3 > /proc/sys/vm/drop_caches; }
 data() { /vm-rw-data "$@" || fail "vm-rw-data $*"; }
 mapped() { /vm-rw-mmap "$@" || fail "vm-rw-mmap $*"; }
 range() { /vm-rw-range "$@" || fail "vm-rw-range $*"; }
+handles() { /vm-rw-handles "$@" || fail "vm-rw-handles $*"; }
 model() { /vm-rw-model "$@" || fail "vm-rw-model $*"; }
 list() { drop; echo "=== LISTING BEGIN"; /listing.sh $N || fail listing; echo "=== LISTING END"; }
 end() {
@@ -119,7 +120,7 @@ initrd() {
   local out=$1 script=$2
   shift 2
   printf '%s\n%s\nend\n' "$guest_head" "$script" > "$out.sh"
-  EXTRA="$w/vm-rw-meta $w/vm-rw-data $w/vm-rw-mmap $w/vm-rw-faults $w/vm-rw-range $w/vm-rw-model $here/listing.sh $*" \
+  EXTRA="$w/vm-rw-meta $w/vm-rw-data $w/vm-rw-mmap $w/vm-rw-faults $w/vm-rw-range $w/vm-rw-model $w/vm-rw-handles $here/listing.sh $*" \
     "$here/mkinitrd.sh" "$out" "$out.sh" "$ko" < /dev/null
 }
 

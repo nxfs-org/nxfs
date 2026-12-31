@@ -10,6 +10,8 @@
 #   XFSTESTS=/path/to/xfstests-dev KERNEL=/path/to/vmlinuz \
 #     run-xfstests.sh [WORKDIR] [generic/NNN...]
 #
+# With GROUP=overlay its group for overlayfs, with all folders of overlayfs on NXFS.
+#
 # Without tests: all of the group "auto", in VMs of CHUNK tests (default 50), which
 # takes about two hours. If a VM ends before its last test, the next one goes on behind
 # the test at which it ended. The run fails for a test that fails and is not in KNOWN,
@@ -33,12 +35,13 @@ shift || true
 # See ../TODO.md for the reasons.
 KNOWN=${KNOWN-generic/372 generic/441 generic/546 generic/563}
 
+group=${GROUP:-generic}
 [ -x "$xfstests/ltp/fsx" ] || { echo "$xfstests is not built"; exit 1; }
 if [ $# -gt 0 ]; then
   tests=("$@")
 else
-  mapfile -t tests < <(awk '/^[0-9]/ && / auto( |$)/ { print "generic/" $1 }' \
-    "$xfstests/tests/generic/group.list")
+  mapfile -t tests < <(awk -v g="$group" '/^[0-9]/ && / auto( |$)/ { print g "/" $1 }' \
+    "$xfstests/tests/$group/group.list")
 fi
 [ ${#tests[@]} -gt 0 ] || { echo "no tests"; exit 1; }
 
@@ -136,6 +139,7 @@ run_vm() { # run_vm NAME TEST...: the console goes to NAME/console
   local out=$w/${1:?} d drives=()
   shift
   mkdir -p "$out"
+  [ "$group" != overlay ] || set -- -overlay "$@"
   printf 'MOPTS=%q\nKOPTS=%q\nTESTS=%q\n' "${MOPTS:-}" "${KOPTS:-}" "$*" > "$out/env"
   for d in a b c; do
     rm -f "$w/disk.$d"
@@ -171,7 +175,7 @@ while [ "$i" -lt "${#tests[@]}" ]; do
     complete=1
     i=$((i + chunk))
   else
-    last=$(grep -aoE '^generic/[0-9]+' "$log" | tail -n 1 || true)
+    last=$(grep -aoE "^$group/[0-9]+" "$log" | tail -n 1 || true)
     problem "$name ended at ${last:-its start}"
     n=1
     for j in "${!part[@]}"; do [ "${part[j]}" != "$last" ] || n=$((j + 1)); done
@@ -199,7 +203,7 @@ while [ "$i" -lt "${#tests[@]}" ]; do
   fi
   echo "$(date +%T) $name: ${#part[@]} tests from ${part[0]}, failed:${failed:- none}"
 done
-results=$(cat "$w"/vm-*/console | tr -d '\r' | grep -aE '^generic/[0-9]+ ' || true)
+results=$(cat "$w"/vm-*/console | tr -d '\r' | grep -aE "^$group/[0-9]+ " || true)
 skipped=$(grep -cE '\[not run\]|\[expunged\]' <<< "$results" || true)
 total=$(grep -c . <<< "$results" || true)
 [ "$total" -gt 0 ] || problem "no test has run"

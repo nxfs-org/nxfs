@@ -168,6 +168,7 @@ int nxfs_k_same_subvol(struct nxfs_k *fs, const struct nxfs_k_subvol *subvol,
 int nxfs_k_statfs(struct nxfs_k *fs, struct nxfs_k_statfs *out);
 /* The 16 bytes by which users and other programs know the volume. */
 int nxfs_k_public_uuid(struct nxfs_k *fs, unsigned char *out);
+/* With the name "..": the parent directory; the root is its own. */
 int nxfs_k_lookup(struct nxfs_k *fs, nxfs_u64_t dir_ino,
 		  const unsigned char *name, nxfs_size_t name_len,
 		  struct nxfs_k_attr *out);

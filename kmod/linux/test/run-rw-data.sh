@@ -390,7 +390,7 @@ echo again >> $N/g || fail "a refused remount changed something"
 try remount,ro,subvol=snap || fail "remount,ro"; try remount,rw || fail "remount,rw"
 data workload $N 7 1000
 um
-rw subvolid='"$id"'; shows changed; opts | grep -q ",subvolid='"$id"'" || fail "no option in $(opts)"
+rw subvolid=0'"$id"'; shows changed; opts | grep -q ",subvolid='"$id"'" || fail "no option in $(opts)"
 try remount,ro,subvolid='"$id"' || fail "remount by number"; list; um
 rw; shows new; [ -e $N/g ] && fail "g in the default subvolume"
 opts | grep -q subvol && fail "option in $(opts)"
@@ -403,7 +403,7 @@ try subvol=fixed || fail fixed; shows old; opts | grep -q " ro," || fail "fixed:
 try remount,rw; opts | grep -q " ro," || fail "fixed after remount,rw: $(opts)"
 (: > $N/new) 2> /dev/null && fail "fixed can be written"
 um
-for o in subvol=none subvol= subvol subvolid=0 subvolid=1 subvolid=x subvolid=99999 \
+for o in subvol=none subvol= subvol subvolid=0 subvolid=1 subvolid=x subvolid=99999 subvolid=0x101 \
     subvol=snap,subvolid='"$id"' subvolid='"$id"',subvol=snap subvol=snap,subvol=fixed \
     subvolid=256,subvolid='"$id"'; do
   try $o && fail "mounted with $o"
@@ -413,6 +413,37 @@ dmesg | grep -q "there is no such subvolume" || fail "no reason in the log"' "$1
   fsck_clean "$1" "$1/a.img"
   same_through_fuse "$1" "$1/a.img" -o subvol=snap
   detail="by name and by number, $(wc -l < "$1/vm.txt") files as through FUSE"
+}
+
+# File handles: while the inodes are in memory, after they left it, after a new mount,
+# in another boot, and in a snapshot, where the same numbers are other files.
+handles() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 16384 --force --lz4 > /dev/null
+  run_guest "$1" 'rw commit=1; handles make $N $N/saved; drop; handles check $N $N/saved
+data workload $N 7 1000; handles check $N $N/saved
+um; rw; handles check $N $N/saved; um' "$1/a.img"
+  want "$1" "HANDLES-OK make 81"
+  [ "$(grep -c 'HANDLES-OK check 81' "$1/vm.log")" = 3 ] || reasons+=("a check is missing")
+  "$nxfs" snapshot "$1/a.img" snap > /dev/null
+  run_guest "$1" 'rw; handles check $N $N/saved; um
+rw subvol=snap; ls -lR $N > /dev/null; handles stale $N $N/saved; list; um' "$1/a.img"
+  want "$1" "HANDLES-OK check 81"; want "$1" "HANDLES-OK stale 81"
+  fsck_clean "$1" "$1/a.img"
+  same_through_fuse "$1" "$1/a.img" -o subvol=snap
+  detail="81 files and directories"
+}
+
+# Handles of files that others make, move and delete at the same time.
+handles_race() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 32768 --force --lz4 > /dev/null
+  run_guest "$1" 'rw commit=1; handles race $N 25
+echo 1 > /sys/module/nxfs/parameters/no_stack; handles race $N 15
+list; um' "$1/a.img"
+  [ "$(grep -c 'HANDLES-OK race' "$1/vm.log")" = 2 ] || reasons+=("a race is missing")
+  # (Some of the files that were deleted last can be there: pending is fine.)
+  fsck_clean "$1" "$1/a.img" ""
+  same_through_fuse "$1" "$1/a.img"
+  detail=$(grep -a -o 'changed [0-9]* times\|found [0-9]*' "$1/vm.log" | paste -sd' ')
 }
 
 # With POSIX ACLs the VFS leaves the umask to the file system.
@@ -644,6 +675,8 @@ run_case 31-device-gone device_gone
 run_case 32-trim trim
 run_case 33-discard discard
 run_case 34-subvol subvol
+run_case 35-handles handles
+run_case 36-handles-race handles_race
 if have_fsx; then # with mappings: run-rw-mmap.sh
   run_case 10-fsx fsx 1 "-W -l 400000 -o 60000"
   run_case 12-fsx-busy fsx 3 "-W -l 300000 -o 50000" busy

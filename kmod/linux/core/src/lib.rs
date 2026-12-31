@@ -1115,14 +1115,18 @@ pub unsafe extern "C" fn nxfs_k_same_subvol(
         *id = fs.volume.selected_subvol();
         match number_of(&mut fs.volume, subvol) {
             Ok(which) if which == *id => 0,
-            Ok(_) => -EBUSY,
+            Ok(which) => match fs.volume.check_subvol(which) {
+                Ok(()) => -EBUSY,
+                Err(err) => linux_errno(err),
+            },
             Err(errno) => errno,
         }
     })
 }
 
 #[unsafe(no_mangle)]
-/// Look up one directory entry and return its attributes.
+/// Look up one directory entry and return its attributes; with the name `..`, those of the
+/// parent directory (for the root itself).
 ///
 /// # Safety
 /// `fs`, `out`, and the `name_len`-byte `name` slice must be valid for the call.
@@ -1151,11 +1155,13 @@ pub unsafe extern "C" fn nxfs_k_lookup(
             Ok(dir) => dir,
             Err(err) => return linux_errno(err),
         };
-        match fs
-            .volume
-            .lookup(dir, name)
-            .and_then(|child| fs.volume.getattr(child).map(|item| (child.ino, item)))
-        {
+        // (The VFS knows the parent itself, except for a directory that it got by a handle.)
+        let child = if name == b".." {
+            fs.volume.parent_of(dir)
+        } else {
+            fs.volume.lookup(dir, name)
+        };
+        match child.and_then(|child| fs.volume.getattr(child).map(|item| (child.ino, item))) {
             Ok((ino, item)) => {
                 *out = attr(ino, &item);
                 0

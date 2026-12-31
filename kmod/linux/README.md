@@ -141,6 +141,9 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
   `utimensat`.
 - `O_TMPFILE`: a file without a name, to which `linkat` can give one. After a
   crash, a file that has no name is removed.
+- File handles (`name_to_handle_at`, `open_by_handle_at`), which stay valid after a new
+  mount and belong to one subvolume. The kernel can export the volume over NFS with
+  them, which has not been tested.
 - overlayfs, with its upper and work directories on NXFS.
 - Extended attributes `user.*`, `trusted.*` and `security.*`, and POSIX ACLs,
   readable and writable. New files inherit the default ACL of their directory,
@@ -176,7 +179,7 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 | `FIDEDUPERANGE` | `EOPNOTSUPP` |
 | `nex.*` attributes | readable; writing returns `EPERM` |
 | `chattr`, except `+c` | `EOPNOTSUPP` |
-| Swap files, NFS export, ID-mapped mounts | rejected by the kernel |
+| Swap files, ID-mapped mounts | rejected by the kernel |
 
 `TODO.md` lists these and all other open items, including further kernel versions,
 packages, signed modules, and extended runs with the kernel debugging tools.

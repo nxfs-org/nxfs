@@ -9,9 +9,11 @@
 #include <linux/compat.h>
 #include <linux/completion.h>
 #include <linux/crc32.h>
+#include <linux/ctype.h>
 #include <linux/delayed_call.h>
 #include <linux/err.h>
 #include <linux/errseq.h>
+#include <linux/exportfs.h>
 #include <linux/falloc.h>
 #include <linux/fiemap.h>
 #include <linux/fileattr.h>
@@ -20,6 +22,7 @@
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
 #include <linux/fs_struct.h>
+#include <linux/hash.h>
 #include <linux/highmem.h>
 #include <linux/init.h>
 #include <linux/iversion.h>
@@ -76,6 +79,8 @@ static_assert(NXFS_K_FALLOC_ZERO_RANGE == FALLOC_FL_ZERO_RANGE);
 #define NXFS_DISCARD_RANGES		8U	/* discards in one step */
 /* Of these, the larger ones that come one after the other. */
 #define NXFS_RECLAIM_ROOMY_STEPS	2ULL
+/* The worker rests so many times as long as it took. */
+#define NXFS_RECLAIM_PAUSE		4ULL
 #define NXFS_UMOUNT_RECLAIM_BUDGET	64ULL
 /* How often a task makes room while others keep it from being all there is. */
 #define NXFS_ROOM_ROUNDS		20
@@ -254,6 +259,8 @@ struct nxfs_sb_info {
 	 * core are current while it has not moved.
 	 */
 	u64 change_seq;
+	/* The highest number of an inode that was looked up (under @lock). */
+	u64 highest_ino;
 
 	/* Space promised to dirty pages and calls (WRITE_DESIGN.md, section 5). */
 	struct nxfs_space space;
@@ -1424,7 +1431,9 @@ static void nxfs_commit_work_fn(struct work_struct *work)
 						struct nxfs_sb_info,
 						commit_work);
 	struct timespec64 ts;
+	unsigned long delay;
 	int ret, more = 0;
+	u64 start;
 
 	if (!READ_ONCE(sbi->writable) || atomic_read(&sbi->aborted) ||
 	    atomic_read(&sbi->frozen))
@@ -1438,6 +1447,7 @@ static void nxfs_commit_work_fn(struct work_struct *work)
 	 * clean pages itself.
 	 */
 	nxfs_lock(sbi);
+	start = ktime_get_ns();
 	if (READ_ONCE(sbi->writable) && !atomic_read(&sbi->aborted) &&
 	    !atomic_read(&sbi->frozen) && sbi->core) {
 		ret = nxfs_k_commit_batch(sbi->core, ts.tv_sec, ts.tv_nsec);
@@ -1452,13 +1462,17 @@ static void nxfs_commit_work_fn(struct work_struct *work)
 				nxfs_abort_sb(sbi, ret, "reclaim");
 		}
 	}
+	/* Deleted files take a fifth of the time, or more if there is little. */
+	delay = nsecs_to_jiffies(NXFS_RECLAIM_PAUSE * (ktime_get_ns() - start));
 	nxfs_unlock(sbi);
 
 	if (READ_ONCE(sbi->discard))
 		mod_delayed_work(sbi->wq, &sbi->discard_work, 0);
 	if (more && READ_ONCE(sbi->writable) && !atomic_read(&sbi->aborted) &&
 	    !atomic_read(&sbi->frozen))
-		queue_delayed_work(sbi->wq, &sbi->commit_work, HZ / 4);
+		/* (Also if a change has queued it already, for much later.) */
+		mod_delayed_work(sbi->wq, &sbi->commit_work,
+				 clamp(delay, 1UL, HZ / 4UL));
 }
 
 static void nxfs_inode_init_once(void *obj)
@@ -1566,6 +1580,22 @@ static void nxfs_apply_blocks(struct inode *inode,
 		   S_ISREG(inode->i_mode) && attr->blocks > need);
 }
 
+/*
+ * For file handles. No inode number is used twice, except one that was given
+ * out shortly before a crash, and got lost with its file. (With the number:
+ * files made in one tick of the clock have the same time.)
+ */
+static u32 nxfs_generation(const struct nxfs_k_attr *attr)
+{
+	struct timespec64 made = {
+		.tv_sec = attr->btime_sec,
+		.tv_nsec = attr->btime_nsec,
+	};
+
+	return hash_64((u64)timespec64_to_ns(&made) +
+		       attr->ino * GOLDEN_RATIO_64, 32);
+}
+
 /* Fill a new inode (I_NEW) from the core. */
 static int nxfs_apply_attr(struct inode *inode,
 			   const struct nxfs_k_attr *attr)
@@ -1594,6 +1624,7 @@ static int nxfs_apply_attr(struct inode *inode,
 	ni->flags = attr->flags;
 	ni->btime.tv_sec = attr->btime_sec;
 	ni->btime.tv_nsec = attr->btime_nsec;
+	inode->i_generation = nxfs_generation(attr);
 	nxfs_apply_blocks(inode, attr);
 	inode->i_rdev = new_decode_dev((u32)attr->rdev);
 	inode_set_atime(inode, attr->atime_sec, attr->atime_nsec);
@@ -1666,12 +1697,23 @@ static void nxfs_touch_ctime(struct inode *inode, const struct timespec64 *ts)
 }
 
 /*
- * @attr was read from the core when sbi->change_seq was @seq. An older inode
- * of the same file may have been written back and evicted since; nobody but
- * us can change the file once we hold the new one (I_NEW).
+ * nxfs_iget_any() is going to be called with @attr, which was just read. Under
+ * the same sbi->lock: nxfs_hash_made() must know of it.
  */
-static struct inode *nxfs_iget(struct super_block *sb,
-			       struct nxfs_k_attr *attr, u64 seq)
+static u64 nxfs_seen(struct nxfs_sb_info *sbi, const struct nxfs_k_attr *attr)
+{
+	sbi->highest_ino = max(sbi->highest_ino, attr->ino);
+	return sbi->change_seq;
+}
+
+/*
+ * @attr was read from the core when nxfs_seen() returned @seq. An older inode
+ * of the same file may have been written back and evicted since; nobody but
+ * us can change the file once we hold the new one (I_NEW). -ESTALE: the file
+ * was deleted since. One that was deleted and is still open is returned.
+ */
+static struct inode *nxfs_iget_any(struct super_block *sb,
+				   struct nxfs_k_attr *attr, u64 seq)
 {
 	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
 	struct inode *inode;
@@ -1680,17 +1722,15 @@ static struct inode *nxfs_iget(struct super_block *sb,
 	inode = iget_locked(sb, attr->ino);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
-	if (!(inode_state_read_once(inode) & I_NEW)) {
-		if (inode->i_nlink)
-			return inode;
-		/* Deleted and still open, but with a name: a count too low. */
-		iput(inode);
-		return ERR_PTR(-EUCLEAN);
-	}
+	if (!(inode_state_read_once(inode) & I_NEW))
+		return inode;
 
 	nxfs_lock(sbi);
-	if (sbi->change_seq != seq)
+	if (sbi->change_seq != seq) {
 		ret = nxfs_k_getattr(sbi->core, inode->i_ino, attr);
+		if (ret == -ENOENT || (!ret && !attr->nlink))
+			ret = -ESTALE;
+	}
 	if (!ret)
 		ret = nxfs_apply_attr(inode, attr);
 	nxfs_unlock(sbi);
@@ -1699,6 +1739,22 @@ static struct inode *nxfs_iget(struct super_block *sb,
 		return ERR_PTR(ret);
 	}
 	unlock_new_inode(inode);
+	return inode;
+}
+
+/* The same for a file that has a name, and nobody can take it away now. */
+static struct inode *nxfs_iget(struct super_block *sb,
+			       struct nxfs_k_attr *attr, u64 seq)
+{
+	struct inode *inode = nxfs_iget_any(sb, attr, seq);
+
+	if (inode == ERR_PTR(-ESTALE))
+		return ERR_PTR(-EUCLEAN);
+	if (!IS_ERR(inode) && !inode->i_nlink) {
+		/* Deleted, but with a name: a count too low. */
+		iput(inode);
+		return ERR_PTR(-EUCLEAN);
+	}
 	return inode;
 }
 
@@ -1717,7 +1773,7 @@ static struct dentry *nxfs_lookup(struct inode *dir, struct dentry *dentry,
 	ret = nxfs_k_lookup(sbi->core, dir->i_ino,
 			    (const unsigned char *)dentry->d_name.name,
 			    dentry->d_name.len, &attr);
-	seq = sbi->change_seq;
+	seq = ret ? 0 : nxfs_seen(sbi, &attr);
 	nxfs_unlock(sbi);
 	if (ret == -ENOENT)
 		return d_splice_alias(NULL, dentry);
@@ -1728,6 +1784,189 @@ static struct dentry *nxfs_lookup(struct inode *dir, struct dentry *dentry,
 		return ERR_CAST(inode);
 	return d_splice_alias(inode, dentry);
 }
+
+struct nxfs_fsync_args {
+	u64 ino;
+	struct timespec64 ts;
+};
+
+static int nxfs_do_fsync(struct nxfs_sb_info *sbi, void *opaque)
+{
+	struct nxfs_fsync_args *a = opaque;
+
+	return nxfs_k_fsync(sbi->core, a->ino, a->ts.tv_sec, a->ts.tv_nsec);
+}
+
+/*
+ * File handles, for NFS, open_by_handle_at(2) and overlayfs. The same number is
+ * the same file in another state in each snapshot: so the subvolume is a part.
+ */
+#define NXFS_FILEID			0xa1
+#define NXFS_FILEID_WITH_PARENT		0xa2
+
+struct nxfs_fid {
+	__le32 ino[2];
+	__le32 subvol[2];
+	__le32 generation;
+	/* With NXFS_FILEID_WITH_PARENT only: */
+	__le32 parent_ino[2];
+	__le32 parent_generation;
+};
+
+/* (Signed, as the lengths that they are compared with.) */
+#define NXFS_FID_WORDS	((int)(offsetof(struct nxfs_fid, parent_ino) / 4))
+#define NXFS_FID_WORDS_WITH_PARENT	((int)(sizeof(struct nxfs_fid) / 4))
+
+static void nxfs_fid_put(__le32 *to, u64 v)
+{
+	to[0] = cpu_to_le32(lower_32_bits(v));
+	to[1] = cpu_to_le32(upper_32_bits(v));
+}
+
+static u64 nxfs_fid_get(const __le32 *from)
+{
+	return (u64)le32_to_cpu(from[1]) << 32 | le32_to_cpu(from[0]);
+}
+
+static int nxfs_encode_fh(struct inode *inode, __u32 *fh, int *max_len,
+			  struct inode *parent)
+{
+	int words = parent ? NXFS_FID_WORDS_WITH_PARENT : NXFS_FID_WORDS;
+	struct nxfs_fid *fid = (struct nxfs_fid *)fh;
+	bool fits = *max_len >= words;
+
+	*max_len = words;
+	if (!fits)
+		return FILEID_INVALID;
+	nxfs_fid_put(fid->ino, inode->i_ino);
+	nxfs_fid_put(fid->subvol, nxfs_sbi(inode->i_sb)->subvol);
+	fid->generation = cpu_to_le32(inode->i_generation);
+	if (!parent)
+		return NXFS_FILEID;
+	nxfs_fid_put(fid->parent_ino, parent->i_ino);
+	fid->parent_generation = cpu_to_le32(parent->i_generation);
+	return NXFS_FILEID_WITH_PARENT;
+}
+
+static struct inode *nxfs_iget_by_handle(struct super_block *sb, u64 ino,
+					 u32 generation)
+{
+	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
+	struct nxfs_k_attr attr;
+	struct inode *inode;
+	u64 seq;
+	int ret;
+
+	/* A deleted file that is still open is here, and only here. */
+	inode = ilookup(sb, ino);
+	if (!inode) {
+		nxfs_lock(sbi);
+		ret = nxfs_k_getattr(sbi->core, ino, &attr);
+		seq = ret ? 0 : nxfs_seen(sbi, &attr);
+		nxfs_unlock(sbi);
+		/* (A guess can also hit a file that is just being made.) */
+		if (ret == -ENOENT ||
+		    (!ret && (!attr.nlink ||
+			      nxfs_generation(&attr) != generation)))
+			return ERR_PTR(-ESTALE);
+		if (ret)
+			return ERR_PTR(ret);
+		inode = nxfs_iget_any(sb, &attr, seq);
+		if (IS_ERR(inode))
+			return inode;
+	}
+	/* (Nothing can be done with a directory that was removed.) */
+	if (inode->i_generation != generation ||
+	    (S_ISDIR(inode->i_mode) && !inode->i_nlink)) {
+		iput(inode);
+		return ERR_PTR(-ESTALE);
+	}
+	return inode;
+}
+
+static struct dentry *nxfs_fh_to_dentry(struct super_block *sb, struct fid *fh,
+					int fh_len, int fh_type)
+{
+	const struct nxfs_fid *fid = (const struct nxfs_fid *)fh->raw;
+
+	if (!(fh_type == NXFS_FILEID && fh_len >= NXFS_FID_WORDS) &&
+	    !(fh_type == NXFS_FILEID_WITH_PARENT &&
+	      fh_len >= NXFS_FID_WORDS_WITH_PARENT))
+		return NULL;
+	if (nxfs_fid_get(fid->subvol) != nxfs_sbi(sb)->subvol)
+		return ERR_PTR(-ESTALE);
+	return d_obtain_alias(nxfs_iget_by_handle(sb, nxfs_fid_get(fid->ino),
+						  le32_to_cpu(fid->generation)));
+}
+
+static struct dentry *nxfs_fh_to_parent(struct super_block *sb, struct fid *fh,
+					int fh_len, int fh_type)
+{
+	const struct nxfs_fid *fid = (const struct nxfs_fid *)fh->raw;
+
+	if (fh_type != NXFS_FILEID_WITH_PARENT ||
+	    fh_len < NXFS_FID_WORDS_WITH_PARENT)
+		return NULL;
+	if (nxfs_fid_get(fid->subvol) != nxfs_sbi(sb)->subvol)
+		return ERR_PTR(-ESTALE);
+	return d_obtain_alias(nxfs_iget_by_handle(sb,
+				nxfs_fid_get(fid->parent_ino),
+				le32_to_cpu(fid->parent_generation)));
+}
+
+static struct dentry *nxfs_get_parent(struct dentry *child)
+{
+	struct super_block *sb = child->d_sb;
+	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
+	struct nxfs_k_attr attr;
+	struct inode *inode;
+	u64 seq;
+	int ret;
+
+	nxfs_lock(sbi);
+	ret = nxfs_k_lookup(sbi->core, d_inode(child)->i_ino,
+			    (const unsigned char *)"..", 2, &attr);
+	seq = ret ? 0 : nxfs_seen(sbi, &attr);
+	nxfs_unlock(sbi);
+	if (ret == -ENOENT && !d_inode(child)->i_nlink)
+		return ERR_PTR(-ESTALE);
+	if (ret)
+		return ERR_PTR(ret);
+	/* Meanwhile @child can be moved, and its old parent removed. */
+	inode = nxfs_iget_any(sb, &attr, seq);
+	if (!IS_ERR(inode) && !inode->i_nlink) {
+		iput(inode);
+		return ERR_PTR(-ESTALE);
+	}
+	return d_obtain_alias(inode);
+}
+
+/* A change that the server of NFS has made, before it answers. */
+static int nxfs_commit_metadata(struct inode *inode)
+{
+	struct nxfs_sb_info *sbi = nxfs_sbi(inode->i_sb);
+	struct nxfs_fsync_args args = { .ino = inode->i_ino };
+	int ret;
+
+	if (nxfs_is_over(sbi))
+		return -EIO;
+	if (sb_rdonly(inode->i_sb))
+		return 0;
+	ret = sync_inode_metadata(inode, 1);
+	if (!ret) {
+		ktime_get_coarse_real_ts64(&args.ts);
+		ret = nxfs_run_changing(sbi, nxfs_do_fsync, &args);
+	}
+	return nxfs_is_over(sbi) ? -EIO : ret;
+}
+
+static const struct export_operations nxfs_export_ops = {
+	.encode_fh = nxfs_encode_fh,
+	.fh_to_dentry = nxfs_fh_to_dentry,
+	.fh_to_parent = nxfs_fh_to_parent,
+	.get_parent = nxfs_get_parent,
+	.commit_metadata = nxfs_commit_metadata,
+};
 
 static int nxfs_getattr(struct mnt_idmap *idmap, const struct path *path,
 			struct kstat *stat, u32 request_mask,
@@ -4152,7 +4391,35 @@ struct nxfs_make_args {
 	struct nxfs_acl_bytes acls;
 	struct nxfs_init_xattrs xattrs;
 	struct nxfs_k_attr child_attr;
+	struct inode *inode;	/* for the new file */
+	bool hashed;
+	int inode_ret;
 };
+
+/*
+ * The core has made the file. Its inode must be in the hash before sbi->lock
+ * is released: from then on a file handle, also one that is only a guess, can
+ * lead to its number. Numbers are never used twice: it is alone.
+ *
+ * But on a damaged volume the next number can be too low. Then another task can
+ * have an inode with this number, which it is still filling: to wait for it
+ * under sbi->lock would be a deadlock. Later, in nxfs_make_node().
+ */
+static int nxfs_hash_made(struct nxfs_sb_info *sbi, struct nxfs_make_args *a)
+{
+	struct inode *inode = a->inode;
+	int ret;
+
+	inode->i_ino = a->child_attr.ino;
+	/* The core has pinned it: nxfs_evict_inode() deletes it. */
+	nxfs_i(inode)->pinned_open = a->kind == NXFS_MK_TMPFILE;
+	ret = nxfs_apply_attr(inode, &a->child_attr);
+	if (ret || a->child_attr.ino <= sbi->highest_ino)
+		return ret;
+	nxfs_seen(sbi, &a->child_attr);
+	a->hashed = true;
+	return WARN_ON_ONCE(insert_inode_locked(inode)) ? -EIO : 0;
+}
 
 static int nxfs_do_make(struct nxfs_sb_info *sbi, void *opaque)
 {
@@ -4201,6 +4468,7 @@ static int nxfs_do_make(struct nxfs_sb_info *sbi, void *opaque)
 		return ret;
 	if (a->kind != NXFS_MK_TMPFILE)
 		nxfs_refresh_dir(sbi, a->dir, a->kind == NXFS_MK_DIR, &a->ts);
+	a->inode_ret = nxfs_hash_made(sbi, a);
 	return 0;
 }
 
@@ -4296,6 +4564,7 @@ static int nxfs_make_node(struct mnt_idmap *idmap, struct inode *dir,
 		iput(inode);
 		goto out;
 	}
+	args->inode = inode;
 	ret = nxfs_run_using_space(sbi, nxfs_do_make, args, false);
 	if (ret) {
 		iput(inode);
@@ -4304,15 +4573,11 @@ static int nxfs_make_node(struct mnt_idmap *idmap, struct inode *dir,
 			d_drop(dentry);
 		goto out;
 	}
-	/* Numbers are never used twice, and @dir is locked: it is alone. */
-	inode->i_ino = args->child_attr.ino;
-	/* The core has pinned it: nxfs_evict_inode() deletes it. */
-	nxfs_i(inode)->pinned_open = !!file;
 	set_cached_acl(inode, ACL_TYPE_ACCESS, acl);
 	set_cached_acl(inode, ACL_TYPE_DEFAULT, dacl);
-	ret = nxfs_apply_attr(inode, &args->child_attr);
-	if (!ret && WARN_ON_ONCE(insert_inode_locked(inode)))
-		ret = -EIO;
+	ret = args->inode_ret;
+	if (!ret && !args->hashed && insert_inode_locked(inode))
+		ret = -EUCLEAN;
 	if (ret) {
 		iput(inode);
 		d_drop(dentry);
@@ -4989,18 +5254,6 @@ out:
 	nxfs_free_acl_bytes(&args->acls);
 	kfree(args);
 	return ret;
-}
-
-struct nxfs_fsync_args {
-	u64 ino;
-	struct timespec64 ts;
-};
-
-static int nxfs_do_fsync(struct nxfs_sb_info *sbi, void *opaque)
-{
-	struct nxfs_fsync_args *a = opaque;
-
-	return nxfs_k_fsync(sbi->core, a->ino, a->ts.tv_sec, a->ts.tv_nsec);
 }
 
 static int nxfs_fsync(struct file *file, loff_t start, loff_t end,
@@ -5701,7 +5954,7 @@ static const struct fs_parameter_spec nxfs_fs_parameters[] = {
 	fsparam_flag("nodiratime", Opt_nodiratime),
 	fsparam_flag("norecovery", Opt_norecovery),
 	fsparam_string("subvol", Opt_subvol),
-	fsparam_u64("subvolid", Opt_subvolid),
+	fsparam_string("subvolid", Opt_subvolid),
 	{}
 };
 
@@ -5709,6 +5962,7 @@ static int nxfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 {
 	struct nxfs_fs_context *ctx = fc->fs_private;
 	struct fs_parse_result result;
+	u64 id;
 	int opt;
 
 	opt = fs_parse(fc, nxfs_fs_parameters, param, &result);
@@ -5761,12 +6015,14 @@ static int nxfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		param->string = NULL;
 		return 0;
 	case Opt_subvolid:
-		if (!result.uint_64)
-			return invalf(fc, "nxfs: no subvolume has the number 0");
-		if (ctx->subvol_name ||
-		    (ctx->subvol_id && ctx->subvol_id != result.uint_64))
+		/* Always decimal: for fsparam_u64, 0400 is an octal number. */
+		if (!isdigit(param->string[0]) ||
+		    kstrtou64(param->string, 10, &id) || !id)
+			return invalf(fc, "nxfs: no subvolume has the number %s",
+				      param->string);
+		if (ctx->subvol_name || (ctx->subvol_id && ctx->subvol_id != id))
 			return invalf(fc, "nxfs: a mount shows one subvolume");
-		ctx->subvol_id = result.uint_64;
+		ctx->subvol_id = id;
 		return 0;
 	default:
 		return -EINVAL;
@@ -5892,6 +6148,7 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_time_gran = 1;
 	sb->s_op = &nxfs_super_ops;
 	sb->s_xattr = nxfs_xattr_handlers;
+	sb->s_export_op = &nxfs_export_ops;
 	sb->s_flags |= SB_POSIXACL;
 	sb->s_iflags |= SB_I_NOIDMAP;
 

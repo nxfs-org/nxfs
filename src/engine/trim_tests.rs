@@ -10,6 +10,8 @@ use alloc::vec;
 use super::format::*;
 use super::fs::*;
 use super::fs_tests::{clean, vol};
+use super::pool_test_help::new_pool;
+use super::store::BackRef;
 use crate::error::NxfsError;
 use crate::format::slot::slot_blocks;
 use crate::storage::{BlockDevice, MemoryDisk};
@@ -230,25 +232,40 @@ fn what_waits_for_a_discard_is_free_when_discards_are_switched_off() {
     clean(&mut v);
 }
 
-/// A long range that waits is discarded in parts, and all of it.
+/// A long range that waits is discarded in parts, and all of it, also if it is most of the
+/// volume. Until then its blocks are there for who finds no others.
 #[test]
 fn a_long_range_is_discarded_in_steps() {
+    const LONG: u64 = 500_000;
     let mut v = vol(600_000, 65_536);
     v.set_discards(Discards::OnRequest);
     let root = v.root().unwrap();
     let f = v.create(root, b"long", 0o644).unwrap();
     // (Not written, and still blocks that are freed.)
-    v.fallocate(f, 0, 0, 60_000 * BLOCK as u64).unwrap();
+    v.fallocate(f, 0, 0, LONG * BLOCK as u64).unwrap();
     v.sync().unwrap();
-    v.unlink(root, b"long").unwrap();
-    v.reclaim(1000).unwrap();
-    v.store.dev.record_discards(true);
-    for i in 0..8 {
-        v.create(root, format!("n{i}").as_bytes(), 0o644).unwrap();
-        v.sync().unwrap();
-    }
+    let delete = |v: &mut Volume<_>, name: &[u8]| {
+        v.unlink(root, name).unwrap();
+        v.reclaim(1000).unwrap();
+        for i in 0..8 {
+            let new = [name, b"-", &[b'0' + i]].concat();
+            v.create(root, &new, 0o644).unwrap();
+            v.sync().unwrap();
+        }
+        let waiting = v.store.undiscarded_blocks();
+        assert!(waiting >= LONG, "{waiting}");
+        waiting
+    };
+    delete(&mut v, b"long");
+    let f = v.create(root, b"again", 0o644).unwrap();
+    v.fallocate(f, 0, 0, LONG * BLOCK as u64).unwrap();
+    v.sync().unwrap();
     let waiting = v.store.undiscarded_blocks();
-    assert!(waiting >= 60_000, "{waiting}");
+    assert!(waiting < 100, "{waiting}");
+    clean(&mut v);
+
+    v.store.dev.record_discards(true);
+    let waiting = delete(&mut v, b"again");
     let mut left = waiting;
     while left > 0 {
         v.discard_pending(8);
@@ -259,6 +276,76 @@ fn a_long_range_is_discarded_in_steps() {
     let told = &v.store.dev.discard_log;
     assert_eq!(told.iter().map(|r| r.1).sum::<u64>(), waiting);
     clean(&mut v);
+}
+
+/// Compressed data needs its blocks in one piece. If all such pieces wait for a discard, it
+/// takes some of them, and the others go on waiting.
+#[test]
+fn compressed_data_takes_blocks_that_wait_for_a_discard() {
+    const LONG: u64 = 100_000;
+    let mut v = vol(200_000, 65_536);
+    v.set_discards(Discards::OnRequest);
+    let root = v.root().unwrap();
+    let f = v.create(root, b"long", 0o644).unwrap();
+    v.fallocate(f, 0, 0, LONG * BLOCK as u64).unwrap();
+    // The rest is full, but for single blocks between others.
+    let rest = v.create(root, b"rest", 0o644).unwrap();
+    v.sync().unwrap();
+    let free: u64 = v.store.free_runs().unwrap().iter().map(|r| r.1).sum();
+    v.fallocate(rest, 0, 0, (free - 3000) * BLOCK as u64)
+        .unwrap();
+    v.unlink(root, b"long").unwrap();
+    v.reclaim(1000).unwrap();
+    for i in 0..8 {
+        v.create(root, format!("n{i}").as_bytes(), 0o644).unwrap();
+        v.sync().unwrap();
+    }
+    assert!(v.store.undiscarded_blocks() >= LONG);
+    let owner = BackRef::Data {
+        subvol: FIRST_SUBVOL,
+        ino: rest.ino,
+        offset: 0,
+    };
+    v.store.begin().unwrap();
+    // More than what did not wait.
+    for i in 0..1000 {
+        let got = v.store.alloc_data_contig(8, None, owner);
+        assert!(got.is_ok(), "piece {i}: {got:?}");
+    }
+    let waiting = v.store.undiscarded_blocks();
+    assert!(waiting > LONG / 2 && waiting < LONG, "{waiting}");
+    // What is longer than all that wait gets nothing, and takes none of them away.
+    let got = v.store.alloc_data_contig(LONG, None, owner);
+    assert_eq!(got, Err(NxfsError::NoSpace));
+    assert_eq!(v.store.undiscarded_blocks(), waiting);
+    v.store.abort();
+    clean(&mut v);
+}
+
+/// The same in pools: there a range that waits can go on in a chunk of another kind.
+#[test]
+fn compressed_data_takes_blocks_that_wait_in_a_pool() {
+    for profile in [PROFILE_SINGLE, PROFILE_RAIDZ1] {
+        let mut v = new_pool(4, profile);
+        let root = v.root().unwrap();
+        let f = v.create(root, b"f", 0o644).unwrap();
+        v.write_at(f, 0, &vec![1; 200 * BLOCK]).unwrap();
+        v.sync().unwrap();
+        let ranges = v.store.test_all_wait();
+        let waiting = v.store.undiscarded_blocks();
+        let owner = BackRef::Data {
+            subvol: FIRST_SUBVOL,
+            ino: f.ino,
+            offset: 0,
+        };
+        // (Metadata that is allocated first would give up all.)
+        v.store.begin().unwrap();
+        let got = v.store.alloc_data_contig(6, None, owner);
+        assert!(got.is_ok(), "{got:?}: {waiting} blocks in {ranges} ranges");
+        assert!(v.store.undiscarded_blocks() < waiting);
+        v.store.abort();
+        clean(&mut v);
+    }
 }
 
 #[test]

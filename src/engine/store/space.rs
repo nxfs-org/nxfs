@@ -46,11 +46,14 @@ impl<D: BlockDevice> Store<D> {
                 // its ring hold has already ended, then give up the oldest
                 // deferred frees (and with them the deepest older-slot
                 // fallback) before failing.
-                // (Not for a run that must be in one piece: its caller has
-                // another way, and the space may be there in pieces.)
-                Err(NxfsError::NoSpace) if min == 1 && !self.undiscarded.is_empty() => {
+                // (For compressed data, which must be in one piece, only what
+                // is long enough: its caller has another way.)
+                Err(NxfsError::NoSpace)
+                    if (min == 1 || mode != MODE_DATA) && !self.undiscarded.is_empty() =>
+                {
                     self.use_held_back(false);
                 }
+                Err(NxfsError::NoSpace) if min > 1 && self.use_waiting_runs(mode, min) => {}
                 // Give up an online-check pin before dipping into the 4-commit
                 // crash recovery ring (`deferred`), so full-volume writes and
                 // deletions never fail due to an online check.
@@ -271,8 +274,11 @@ impl<D: BlockDevice> Store<D> {
         for f in &mut self.full {
             if !f.is_empty() {
                 f.remove(start, len);
-                if f.0.len() > MAX_RANGES {
-                    *f = RangeSet::default();
+                // The long ones save the most.
+                let mut shortest = 2;
+                while f.0.len() > MAX_RANGES {
+                    f.0.retain(|a, e| *e - *a >= shortest);
+                    shortest *= 2;
                 }
             }
         }

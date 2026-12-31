@@ -22,6 +22,16 @@ impl<D: BlockDevice> Store<D> {
         )
     }
 
+    /// As if all free blocks waited for a discard. Returns how many ranges they are.
+    #[cfg(test)]
+    pub(crate) fn test_all_wait(&mut self) -> usize {
+        for (s, len) in self.free_runs().unwrap() {
+            self.undiscarded.insert(s, len);
+            self.deferred_all.insert(s, len);
+        }
+        self.undiscarded.len()
+    }
+
     /// As if the volume had a feature that this version does not know.
     /// Take the checksum tree, which must be empty, away: its root item too, or
     /// only what the item points to.

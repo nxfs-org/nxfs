@@ -37,7 +37,7 @@ or programs and devices that the virtual machine does not have.
 | Snapshots of a mounted volume | Available through the control socket of FUSE; the module has no call for them yet. |
 | Pools | The module opens a single device. Pools require the member set, degraded reads, and repair. |
 | Encrypted subvolumes | Require a mechanism for passing the key, and the kernel ciphers. |
-| NFS export | Inode numbers are never reused, which simplifies the implementation. Requires file handles and a lookup from an inode to its parent. |
+| NFS export | File handles are there and tested with `open_by_handle_at`. The server of NFS itself has not been tested with a volume. |
 | `O_DIRECT` without a copy | Such reads and writes pass through the page cache. A read could go directly into the memory of the program where the file is not compressed. |
 | A failed write of file data | It ends the mount, like a failed commit: the core has mapped the new blocks before the device has written them. Other filesystems lose only the data of that file. |
 | Writeback of control groups | Writes to the device are not charged to the control group that has written the data, so `io.max` and `io.weight` do not limit them exactly. |

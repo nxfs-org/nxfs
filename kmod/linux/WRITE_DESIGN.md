@@ -217,8 +217,9 @@ ordinary writes can use, less what the open batch needs for its commit.
 Changes collect in one batch of the core. What ends a batch:
 
 - **The timer**: `commit=` seconds after the first change (5 by default). After
-  the commit the worker reclaims removed files in up to 16 steps, and comes back
-  after a quarter of a second if some are left.
+  the commit the worker reclaims removed files in up to 16 steps. If some are
+  left, it comes back after four times the time it took, at most a quarter of a
+  second, also while other changes are being made.
 - **`syncfs`** and `sync`: commit now. Without `wait` only the timer is moved.
 - **`fsync`**: write back the range, write the inode if needed, then
   `nxfs_k_fsync()`. `fdatasync` leaves out changes of the times.
@@ -383,7 +384,7 @@ writes and flushes.
 | An encrypted subvolume | the engine: `ENOKEY` |
 | A second mount, or a remount, with another subvolume | `nxfs_check_subvol()`: `EBUSY`. `get_tree_bdev()` returns the superblock that is there for the device, whatever the options say |
 | Swap files | no `swap_activate` or `bmap` in `nxfs_aops` |
-| Export over NFS | no `s_export_op` |
+| A file handle of another subvolume, or of a file that was deleted | `nxfs_fh_to_dentry()`: `ESTALE` |
 | Unknown flags of `renameat2` | `nxfs_rename()`: `EINVAL` |
 | `fallocate` (unsupported modes) | `nxfs_fallocate()`: `EOPNOTSUPP` |
 | `FIDEDUPERANGE` | `nxfs_remap_file_range()`: `EOPNOTSUPP` |

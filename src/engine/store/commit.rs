@@ -664,13 +664,53 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
+    /// There is no free run of `min` blocks for `mode`: use some that only wait for a
+    /// discard, again without telling the device. Returns whether there were any.
+    #[inline(never)]
+    pub(super) fn use_waiting_runs(&mut self, mode: usize, min: u64) -> bool {
+        // Not all, and enough that this is not done for each extent.
+        const RUNS: usize = 64;
+        let mut runs = Vec::new();
+        if runs.try_reserve_exact(RUNS).is_err() {
+            return false;
+        }
+        // A range can go on in a chunk of another kind: the first part that is of use.
+        let other = &self.zones.excl[mode];
+        let part = |(&a, &e): (&u64, &u64)| {
+            let mut s = a;
+            while e.saturating_sub(s) >= min {
+                match other.first_overlap(s, e) {
+                    None => return Some((s, e)),
+                    Some((x, _)) if x.saturating_sub(s) >= min => return Some((s, x)),
+                    Some((_, y)) => s = y,
+                }
+            }
+            None
+        };
+        runs.extend(self.undiscarded.0.iter().filter_map(part).take(RUNS));
+        let mut blocks = 0;
+        for &(a, e) in &runs {
+            // (Not in a pool: see `discard_pending`.)
+            let e = match self.is_pool() {
+                true => e,
+                false => e.min(a.saturating_add(DISCARD_STEP.max(min))),
+            };
+            self.usable_again(a, e);
+            blocks += e - a;
+            if blocks >= DISCARD_STEP {
+                break;
+            }
+        }
+        blocks > 0
+    }
+
     /// Release what commit `newest - 3` or one before it freed, now that `newest`
     /// is done (FORMAT 8, "Reuse"): the newest 4 commits stay complete.
     /// Also drains any remaining `undiscarded` backlog up to the shared
     /// per-commit `DISCARD_RANGES_PER_COMMIT` cap.
     ///
-    /// With `Discards::OnRequest` they wait, but not so many that they take the
-    /// place of new data.
+    /// With `Discards::OnRequest` they wait, however many blocks they are: who finds no
+    /// other space takes them (`use_held_back`). Only their list has a limit.
     pub(super) fn release_deferred_upto(&mut self, newest: u64) {
         // More when commits free more than that all the time: the backlog
         // would grow until it holds all free space.
@@ -685,11 +725,7 @@ impl<D: BlockDevice> Store<D> {
         }
         self.discard_some(&mut budget);
         if self.discards == Discards::OnRequest {
-            let free = self.capacity().saturating_sub(self.used_blocks());
             let mut over = self.undiscarded.len().saturating_sub(MAX_WAITING_DISCARDS);
-            if self.undiscarded.blocks() > free / 8 {
-                over = usize::MAX;
-            }
             self.let_go(&mut over, false);
         }
     }

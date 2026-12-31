@@ -93,6 +93,7 @@ fn a_mount_shows_the_subvolume_that_was_asked_for() {
             }
             assert_eq!(same(fs, ptr::null()), (-EBUSY, id));
             assert_eq!(same(fs, &named(b"s")), (-ENOENT, id));
+            assert_eq!(same(fs, &numbered(1)), (-ENOENT, id));
             unsafe { nxfs_k_umount(fs) };
         }
     }
@@ -114,6 +115,8 @@ fn a_mount_shows_the_subvolume_that_was_asked_for() {
         (named(b""), EINVAL),
         (both, EINVAL),
         (numbered(1), ENOENT),
+        (numbered(1 << 47), EINVAL),
+        (numbered(1 << 62 | FIRST_SUBVOL), EINVAL),
         (numbered(ids[SNAPSHOTS as usize - 1] + 1), ENOENT),
     ] {
         assert_eq!(try_mount(&mut img, ro, &which), Err(-errno), "{which:?}");
@@ -201,6 +204,9 @@ fn the_default_can_change_and_a_deleted_snapshot_is_gone() {
     assert_eq!(same(fs, ptr::null()), (-EBUSY, FIRST_SUBVOL));
     unsafe { nxfs_k_umount(fs) };
     for which in [named(b"s6"), numbered(ids[6])] {
+        let fs = try_mount(&mut img, ro, ptr::null()).unwrap();
+        assert_eq!(same(fs, &which), (-ENOENT, ids[4]));
+        unsafe { nxfs_k_umount(fs) };
         assert_eq!(try_mount(&mut img, ro, &which), Err(-ENOENT));
     }
 }

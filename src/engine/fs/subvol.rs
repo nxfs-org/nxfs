@@ -92,7 +92,8 @@ impl<D: BlockDevice> Volume<D> {
 
     /// Flags and `last_snapshot` of subvolume `id`, to open it.
     fn flags_to_open(&self, id: u64) -> Result<(u32, u64)> {
-        if id & super::super::store::TAG_TREE_BIT != 0 {
+        // (From there on, numbers are those of internal trees, and one stands for "none".)
+        if id >= crate::format::END_SUBVOL {
             return Err(NxfsError::Invalid);
         }
         self.store
@@ -127,11 +128,22 @@ impl<D: BlockDevice> Volume<D> {
         self.store.selected() != crate::format::END_SUBVOL
     }
 
-    pub(crate) fn select_inner(&mut self, id: u64) -> Result<()> {
+    /// `flags_to_open`, and `NotFound` for one that is being deleted or received.
+    fn flags_to_select(&self, id: u64) -> Result<(u32, u64)> {
         let (flags, last_snapshot) = self.flags_to_open(id)?;
         if flags & (SUBVOL_DELETING | SUBVOL_RECEIVING) != 0 {
             return Err(NxfsError::NotFound);
         }
+        Ok((flags, last_snapshot))
+    }
+
+    /// Whether `select_subvol` finds a subvolume with this number (it can need a key).
+    pub fn check_subvol(&self, id: u64) -> Result<()> {
+        self.flags_to_select(id).map(|_| ())
+    }
+
+    pub(crate) fn select_inner(&mut self, id: u64) -> Result<()> {
+        let (flags, last_snapshot) = self.flags_to_select(id)?;
         if flags & SUBVOL_F_ENCRYPTED != 0 {
             if !self.store.is_root_unlocked(id) {
                 return Err(NxfsError::Locked);
@@ -251,10 +263,11 @@ impl<D: BlockDevice> Volume<D> {
         loop {
             let items = self.store.range_shared(ROOT_TREE, from, Key::MAX, STEP)?;
             for (k, v) in items.iter().filter(|(k, _)| is_subvol_key(k)) {
-                if let Ok(item) = SubvolRef::parse(v)
-                    && item.name() == name
-                    && !item.has(SUBVOL_RECEIVING)
-                {
+                let receiving = || {
+                    SubvolItem::validate(v, k.objectid, self.store.later())
+                        .is_ok_and(|(_, flags)| flags & SUBVOL_RECEIVING != 0)
+                };
+                if SubvolRef::parse(v).is_ok_and(|item| item.name() == name) && !receiving() {
                     return Ok(k.objectid);
                 }
             }
