@@ -33,7 +33,7 @@ shift || true
 . "$(dirname "$0")/rw-common.sh"
 
 # See ../TODO.md for the reasons.
-KNOWN=${KNOWN-generic/372 generic/441 generic/546 generic/563}
+KNOWN=${KNOWN-generic/372 generic/441 generic/500 generic/546 generic/563}
 
 group=${GROUP:-generic}
 [ -x "$xfstests/ltp/fsx" ] || { echo "$xfstests is not built"; exit 1; }
@@ -45,10 +45,11 @@ else
 fi
 [ ${#tests[@]} -gt 0 ] || { echo "no tests"; exit 1; }
 
-# The tree, with the one change that it needs: mkfs with a size.
+# The tree, with the changes that it needs: mkfs with a size, and which file system has
+# no journal that a mount replays (generic/050).
 rm -rf "${w:?}/tree"
 cp -a "$xfstests" "$w/tree"
-python3 - "$w/tree/common/rc" <<'P'
+python3 - "$w/tree/common/rc" "$w/tree/tests/generic/050" <<'P'
 import sys
 path = sys.argv[1]
 text = open(path).read()
@@ -57,6 +58,13 @@ if "\n\tnxfs)" not in text:
     assert text.count(place) == 1, "common/rc has changed: no place for mkfs of nxfs"
     text = text.replace(place, "\tnxfs)\n\t\t${MKFS_PROG} -t $FSTYP $MKFS_OPTIONS \"$@\" "
                         "$SCRATCH_DEV $((fssize / 4096))\n\t\t;;\n" + place)
+    open(path, "w").write(text)
+path = sys.argv[2]
+text = open(path).read()
+place = 'elif [ "$FSTYP" = "f2fs" ]; then\n'
+if '"nxfs"' not in text:
+    assert text.count(place) == 1, "generic/050 has changed"
+    text = text.replace(place, 'elif [ "$FSTYP" = "f2fs" ] || [ "$FSTYP" = "nxfs" ]; then\n')
     open(path, "w").write(text)
 P
 

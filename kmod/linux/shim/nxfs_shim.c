@@ -6695,6 +6695,9 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	if (!rdonly && bdev_read_only(sb->s_bdev))
 		return -EACCES;
+	/* After -EACCES, for which mount(8) tries again with "ro". */
+	if (ctx->norecovery && !rdonly)
+		return invalf(fc, "nxfs: norecovery requires ro");
 
 	ret = sb_set_blocksize(sb, NXFS_K_BLOCK_SIZE);
 	if (!ret)
@@ -6897,9 +6900,6 @@ static int nxfs_get_tree(struct fs_context *fc)
 	struct super_block *sb;
 	int ret;
 
-	/* Here, as the volume can be mounted already. */
-	if (ctx->norecovery && !(fc->sb_flags & SB_RDONLY))
-		return invalf(fc, "nxfs: norecovery requires ro");
 	ret = get_tree_bdev(fc, nxfs_fill_super);
 	if (ret || ctx->filled)
 		return ret;
@@ -6908,7 +6908,10 @@ static int nxfs_get_tree(struct fs_context *fc)
 	 * which shows one subvolume: never another one than asked for.
 	 */
 	sb = fc->root->d_sb;
-	ret = nxfs_check_subvol(fc, nxfs_sbi(sb));
+	if (ctx->norecovery && !(fc->sb_flags & SB_RDONLY))
+		ret = invalf(fc, "nxfs: norecovery requires ro");
+	else
+		ret = nxfs_check_subvol(fc, nxfs_sbi(sb));
 	if (ret) {
 		dput(fc->root);
 		fc->root = NULL;

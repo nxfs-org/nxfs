@@ -20,6 +20,7 @@ that must be met before the module can leave preview status.
 |---|---|
 | `generic/372` | `FIEMAP` marks an extent as shared as a whole. The test clones the middle of an extent and expects separate entries for its shared and unshared parts. |
 | `generic/441` | After a failed write of file data the mount is read-only, so the test cannot open its files for writing again. |
+| `generic/500` | The test fills a thin device that promises more space than it has. After a failed write the mount is read-only, so the test cannot remove its file. The test leaves out Btrfs for the same reason. |
 | `generic/546` | On a full volume, a clone needs space for its metadata and fails with `ENOSPC`. |
 | `generic/563` | Writes to the device are not charged to the control group that has written the data. |
 

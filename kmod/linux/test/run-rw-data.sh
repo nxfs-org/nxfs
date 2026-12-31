@@ -324,7 +324,13 @@ cp /tmp/r $N/r || fail "cp r"
 data workload $N 7 '"$ops"'
 : > /tmp/stop; wait
 cmp /tmp/r $N/r || fail r
+mkdir /tmp/m; mount -t nxfs -o norecovery /dev/vda /tmp/m 2> /dev/null && fail "norecovery beside a writable mount"
 um; mount -t nxfs -o norecovery /dev/vda $N 2> /dev/null && fail "norecovery without ro"
+blockdev --setro /dev/vda || fail setro
+mount -t nxfs -o norecovery /dev/vda $N || fail "norecovery on a write-protected device"
+grep -q " $N nxfs ro," /proc/mounts || fail "not read-only: $(grep $N /proc/mounts)"
+cmp /tmp/r $N/r || fail "r on a write-protected device"
+um; blockdev --setrw /dev/vda || fail setrw
 mount -t nxfs -o ro,norecovery /dev/vda $N || fail "ro,norecovery"
 mount -o remount,rw,norecovery $N 2> /dev/null && fail "norecovery with remount,rw"
 fstrim $N 2> /dev/null && fail "read-only"
