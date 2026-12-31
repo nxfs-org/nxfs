@@ -167,7 +167,7 @@ fn remaining_metadata_tree_operations_are_bounded() {
             .unwrap();
     });
     v.write_at(attr, 0, &[1; 32]).unwrap();
-    measured(&mut v, "truncate", ops(7, 2, 4, 2, 5), |v| {
+    measured(&mut v, "truncate", ops(7, 2, 5, 1, 5), |v| {
         v.truncate(attr, 16).unwrap();
     });
 

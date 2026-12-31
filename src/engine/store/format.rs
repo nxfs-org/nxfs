@@ -180,6 +180,7 @@ impl<D: BlockDevice> Store<D> {
             meta_cursor: first_free,
             data_cursor: first_free,
             new_chunks: Vec::new(),
+            known: Default::default(),
             undo: None,
         });
         // Contents written directly into the empty leaves (no allocation).

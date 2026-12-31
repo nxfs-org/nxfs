@@ -23,6 +23,7 @@
  */
 #include "vm-common.h"
 #include <linux/fiemap.h>
+#include <linux/fs.h>
 
 /* (<linux/fs.h> does not go with <sys/mount.h> everywhere.) */
 #ifndef FS_IOC_GETFLAGS
@@ -1167,8 +1168,17 @@ static void abort_data(const char *dir, const char *mode)
 	write_all(other, buf, 50 * PAGE, 0, "abort");
 	pattern(buf, sizeof(buf), 1, 2, 0);
 	write_all(saved, buf, sizeof(buf), 0, "abort");
-	if (!strcmp(mode, "io"))
+	if (!strcmp(mode, "io") || !strcmp(mode, "direct"))
 		set_param("fail_bio_after", "1");
+	if (!strcmp(mode, "direct")) {
+		int fd = open_ok(p, O_RDWR | O_DIRECT);
+
+		/* It must not succeed and leave the error to the next commit. */
+		errno = 0;
+		CHECK(pwrite(fd, buf, 8 * PAGE, 0) < 0 && errno == EIO,
+		      "O_DIRECT did not tell of the error: errno %d", errno);
+		close(fd);
+	}
 	CHECK(!sync_file_range(other, 0, 0, SYNC_FILE_RANGE_WRITE |
 			       SYNC_FILE_RANGE_WAIT_AFTER), "writeback");
 	CHECK(!sync_file_range(saved, 0, 0, SYNC_FILE_RANGE_WRITE |
@@ -1177,7 +1187,7 @@ static void abort_data(const char *dir, const char *mode)
 	path_to(p, dir, "other");
 	CHECK(!rename(p, q), "rename");
 	/* Make the commit fail: of fsync, which has nothing to write. */
-	if (strcmp(mode, "io"))
+	if (strcmp(mode, "io") && strcmp(mode, "direct"))
 		set_param(!strcmp(mode, "flush") ? "fail_flush_after" :
 			  "fail_write_after", "1");
 	CHECK(fsync(other) && errno == EIO, "fsync of the lost batch");
@@ -2102,6 +2112,70 @@ static void shut_down(const char *dir, uint32_t how, bool again)
 	close(fd);
 }
 
+/*
+ * Files whose new size the volume gets at once while their data is only in the page
+ * cache: truncate to the size they have and to a larger one, fallocate and clone
+ * behind the data. After a crash the size must not be there without the data.
+ */
+static void sizes(const char *dir, bool verify)
+{
+	enum { DATA = 40000, MORE = 1 << 16 };
+	static const char *const names[] = {
+		"same", "larger", "fallocate", "clone", "source",
+	};
+	static unsigned char buf[DATA], got[2 * MORE + 1];
+	char p[PATH_MAX];
+	unsigned int i;
+	int fd, src = -1;
+
+	path_to(p, dir, "source");
+	if (!verify) {
+		pattern(buf, sizeof(buf), 4, 4, 0);
+		src = open_ok(p, O_RDWR | O_CREAT);
+		write_all(src, buf, sizeof(buf), 0, p);
+		CHECK(!ftruncate(src, MORE) && !fsync(src), "prepare %s", p);
+	}
+	for (i = 0; i < (verify ? 5u : 4u); i++) {
+		struct file_clone_range range = {
+			.src_fd = src, .src_length = MORE, .dest_offset = MORE,
+		};
+		size_t size = i == 0 ? DATA : i == 1 || i == 4 ? MORE : 2 * MORE;
+		size_t at;
+
+		path_to(p, dir, names[i]);
+		pattern(buf, sizeof(buf), i, i, 0);
+		if (verify) {
+			ssize_t n;
+
+			fd = open_ok(p, O_RDONLY);
+			n = read_all(fd, got, sizeof(got), 0, p);
+			CHECK((size_t)n == size, "%s: %zd bytes", p, n);
+			CHECK(!memcmp(got, buf, DATA), "%s: lost data", p);
+			if (i == 3)
+				pattern(buf, sizeof(buf), 4, 4, 0);
+			for (at = DATA; at < size; at++)
+				CHECK(got[at] == (i == 3 && at >= MORE &&
+						  at < MORE + DATA ?
+						  buf[at - MORE] : 0),
+				      "%s: byte %zu", p, at);
+			close(fd);
+			continue;
+		}
+		fd = open_ok(p, O_RDWR | O_CREAT);
+		write_all(fd, buf, sizeof(buf), 0, p);
+		if (i < 2)
+			CHECK(!ftruncate(fd, size), "truncate %s", p);
+		else if (i == 2)
+			CHECK(!fallocate(fd, 0, MORE, MORE), "fallocate");
+		else
+			CHECK(!ioctl(fd, FICLONERANGE, &range), "clone");
+		close(fd);
+	}
+	if (src >= 0)
+		close(src);
+	printf("SIZES-OK\n");
+}
+
 int main(int argc, char **argv)
 {
 	const char *cmd = argc > 2 ? argv[1] : "";
@@ -2133,6 +2207,8 @@ int main(int argc, char **argv)
 		append_full(dir, atoi(argv[3]));
 	else if (!strcmp(cmd, "shutdown") && argc >= 4)
 		shut_down(dir, strtoul(argv[3], NULL, 0), argc == 5);
+	else if (!strcmp(cmd, "sizes") && argc == 4)
+		sizes(dir, !strcmp(argv[3], "verify"));
 	else if (!strcmp(cmd, "fsync-readonly"))
 		fsync_readonly(dir);
 	else if (!strcmp(cmd, "forced-release") && argc == 4)

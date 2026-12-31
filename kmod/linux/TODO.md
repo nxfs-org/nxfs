@@ -8,8 +8,8 @@ that must be met before the module can leave preview status.
 
 | Item | Reason | Completion criteria |
 |---|---|---|
-| Long-term tests | The suites run for minutes. Races and leaks can take days to appear. | Several days of mixed load with interspersed power loss; each volume passes `nxfs fsck` and matches the record of written data. |
-| Debugging kernels | All write suites pass on a kernel with lockdep, `DEBUG_VM`, slab debugging and `failslab`. With KASAN, only four of the data cases have been run. KMSAN, UBSAN and kmemleak have not been used. | All suites run on such kernels without reports. |
+| Long-term tests | The suites run for minutes. Races and leaks can take days to appear. `test/run-rw-soak.sh` runs for any time; no run of several days has been made. | Several days of mixed load with interspersed power loss; each volume passes `nxfs fsck` and matches the record of written data. |
+| Debugging kernels | All write suites pass on a kernel with lockdep, `DEBUG_VM`, slab debugging and `failslab`. With KASAN, all suites pass, but only the C part is instrumented, not the Rust core. KMSAN, UBSAN and kmemleak have not been used. | All suites run on such kernels without reports. |
 | xfstests | Only `fsx` is used so far. | The generic group runs; every excluded test is listed with its reason. |
 | Physical devices | All tests use a virtual disk. | Power loss and disconnection tests with a USB drive, an SSD and a hard disk. |
 | Review by a VFS expert | No review so far has been carried out by a kernel developer. | All findings are resolved. |
@@ -24,6 +24,7 @@ that must be met before the module can leave preview status.
 | Encrypted subvolumes | Require a mechanism for passing the key, and the kernel ciphers. |
 | NFS export | Inode numbers are never reused, which simplifies the implementation. Requires file handles and a lookup from an inode to its parent. |
 | `O_DIRECT` without a copy | Such reads and writes pass through the page cache. A read could go directly into the memory of the program where the file is not compressed. |
+| A failed write of file data | It ends the mount, like a failed commit: the core has mapped the new blocks before the device has written them. Other filesystems lose only the data of that file. |
 | Names after a failed commit | Reads continue from the last commit, but names and attributes that the kernel has cached can still show the lost changes until the volume is mounted again. |
 
 ## Performance

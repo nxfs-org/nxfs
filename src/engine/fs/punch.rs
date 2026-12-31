@@ -14,8 +14,24 @@ impl<D: BlockDevice> Volume<D> {
             && let Some((fb, x)) = self.next_extent(ino, at, e)?
         {
             at = self.end_of_step(fb, &x, at, s, e)?;
-            freed += self.punch_one(ino, fb, &x, s, e)?;
+            freed += self.punch_one(ino, fb, &x, s, e, None)?;
         }
+        Ok(freed)
+    }
+
+    /// Map the file blocks from `fb` on to `new`, in the place of what was there.
+    /// Returns as `punch`.
+    pub(super) fn map_over(&mut self, ino: u64, fb: u64, new: &FileExtent) -> Result<u64> {
+        let end = fb.checked_add(new.lblocks()).ok_or(NxfsError::Corrupted)?;
+        // Mostly this is all in one extent: then one step does both.
+        if let Some((s, x)) = self.extent_any_at(ino, fb)?
+            && self.end_of_step(s, &x, fb, fb, end)? == end
+        {
+            return self.punch_one(ino, s, &x, fb, end, Some(new));
+        }
+        let freed = self.punch(ino, fb, end)?;
+        let key = Key::new(ino, T_EXTENT_DATA, fb * BLOCK as u64);
+        self.store.insert(SV, key, &new.encode())?;
         Ok(freed)
     }
 
@@ -51,7 +67,7 @@ impl<D: BlockDevice> Volume<D> {
                 // What stays behind the hole needs a new item.
                 let keys = [key, inode_key(ino)];
                 match self.may_free(&keys, &(Cost::punched(1) + *close))? {
-                    true => Freed::All(self.punch_one(ino, fb, &x, s, e)?),
+                    true => Freed::All(self.punch_one(ino, fb, &x, s, e, None)?),
                     false => Freed::Nothing,
                 }
             };
@@ -83,19 +99,37 @@ impl<D: BlockDevice> Volume<D> {
         Ok(end)
     }
 
-    /// Take [s, e) out of the extent `x` at file block `fb`. Returns the number of
-    /// blocks of the file that this was; lost ones do not count.
-    fn punch_one(&mut self, ino: u64, fb: u64, x: &FileExtent, s: u64, e: u64) -> Result<u64> {
+    /// Take [s, e) out of the extent `x` at file block `fb`; `new` comes there. Returns
+    /// the number of blocks of the file that this was; lost ones do not count.
+    fn punch_one(
+        &mut self,
+        ino: u64,
+        fb: u64,
+        x: &FileExtent,
+        s: u64,
+        e: u64,
+        new: Option<&FileExtent>,
+    ) -> Result<u64> {
         let n = x.lblocks();
         let (os, oe) = (fb.max(s), (fb + n).min(e));
         let key = |b: u64| Key::new(ino, T_EXTENT_DATA, b * BLOCK as u64);
         // (The item first: see `free_from`. What stays in front keeps its key.)
-        if fb < os {
-            let l = x.part(0, os - fb)?;
-            self.store.insert(SV, key(fb), &l.encode())?;
-        } else {
-            self.store.delete_existing(SV, &key(fb))?;
+        let front = match fb < os {
+            true => Some((key(fb), x.part(0, os - fb)?.encode())),
+            false => None,
+        };
+        let new = new.map(|new| (key(os), new.encode()));
+        let behind = match fb + n > oe {
+            true => Some((key(oe), x.part(oe - fb, fb + n - oe)?.encode())),
+            false => None,
+        };
+        let mut items = [(Key::MIN, &[][..]); 3];
+        let mut count = 0;
+        for (k, v) in [&front, &new, &behind].into_iter().flatten() {
+            items[count] = (*k, &v[..]);
+            count += 1;
         }
+        self.store.replace(SV, &key(fb), &items[..count])?;
         let remaining = i64::from(fb < os) + i64::from(fb + n > oe);
         let mapping = x.mapping();
         if let Some(m) = mapping
@@ -112,10 +146,6 @@ impl<D: BlockDevice> Volume<D> {
             // freed with the last reference.
             let key_owner = self.store.key_owner();
             self.store.add_data_ref(&m, key_owner, remaining - 1)?;
-        }
-        if fb + n > oe {
-            let r = x.part(oe - fb, fb + n - oe)?;
-            self.store.insert(SV, key(oe), &r.encode())?;
         }
         Ok(match mapping {
             Some(_) => oe - os,

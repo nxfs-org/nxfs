@@ -245,6 +245,7 @@ for how in 0 1 2; do
   rw commit=60
   mkdir $N/old$how; cp /tmp/r $N/old$how/f; sync
   mkdir $N/new$how; cp /tmp/r $N/new$how/f
+  [ $how != 1 ] || { mkdir $N/sizes; data sizes $N/sizes write; }
   data shutdown $N $how
   grep -q " $N nxfs ro," /proc/mounts || fail "$how: still read-write"
   mkdir $N/more 2> /dev/null && fail "$how: a change after it"
@@ -255,7 +256,8 @@ for how in 0 1 2; do
   cmp /tmp/r $N/old$how/f || fail "$how: data from before"
   case $how in
     0) cmp /tmp/r $N/new0/f || fail "0: new data" ;;
-    1) [ -e $N/new1/f ] || fail "1: a new name" ;;
+    1) [ -e $N/new1/f ] || fail "1: a new name"
+       data sizes $N/sizes verify || fail "1: a size without its data" ;;
     2) [ ! -e $N/new2 ] || fail "2: a name that was not committed" ;;
   esac
   um
@@ -427,7 +429,8 @@ for i in $(seq 1 5 1500); do dd if=/tmp/b of=$N/f$i conv=notrunc bs=9000 2> /dev
 sync; um; mount -t nxfs /dev/vda $N || fail mount
 lost=0
 for i in $(seq 1 5 1500); do cmp -s $N/f$i /tmp/b || lost=$((lost + 1)); done
-um; told=$(dmesg | grep -c "nxfs.*data lost")
+# (The commit can meet the leaf before a write does: then all is lost at once.)
+um; told=$(dmesg | grep -cE "nxfs.*(data lost|changes could not be written)")
 [ $lost -gt 0 ] || fail "nothing was lost: the test is wrong"
 [ $told -gt 0 ] || fail "$lost files lost what was written, and the log says nothing"
 echo "LOST-WRITE-OK lost=$lost"' "$1/b.img"
@@ -474,7 +477,7 @@ run_case 07-fill-fuse fill_fuse
 run_case 08-lifecycle lifecycle
 run_case 14-reclaim-order reclaim_order
 run_case 15-atime-full atime_full
-for mode in write flush io writeback dirty; do
+for mode in write flush io direct writeback dirty; do
   run_case "09-abort-$mode" abort "$mode"
 done
 run_case 20-umask umask_applied

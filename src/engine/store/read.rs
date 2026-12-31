@@ -126,6 +126,13 @@ impl<D: BlockDevice> Store<D> {
             Leaf(R),
             Child(Expect),
         }
+        // (Not for an older root of the tree.)
+        if let Some(t) = &self.txn
+            && t.roots.get(&tree).is_some_and(|p| p.block == root.block)
+            && let Some(block) = self.known_leaf(tree, key)
+        {
+            return f(&self.peek(block)?.node);
+        }
         let mut exp = self.root_expect_for(tree, root)?;
         let mut f = Some(f);
         // The root and at most MAX_TREE_DEPTH levels below it.

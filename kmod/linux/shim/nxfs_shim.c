@@ -60,6 +60,7 @@ static_assert(sizeof(struct nxfs_k_attr) == 120);
 static_assert(sizeof(struct nxfs_k_mount_opts) == 24);
 static_assert(sizeof(struct nxfs_k_setattr) == 72);
 static_assert(sizeof(struct nxfs_k_run) == 32);
+static_assert(sizeof(struct nxfs_k_piece) == 16);
 static_assert(sizeof(struct nxfs_k_xattr) == 4 * sizeof(size_t));
 static_assert(NXFS_K_FALLOC_KEEP_SIZE == FALLOC_FL_KEEP_SIZE);
 static_assert(NXFS_K_FALLOC_PUNCH_HOLE == FALLOC_FL_PUNCH_HOLE);
@@ -113,6 +114,7 @@ static_assert(NXFS_K_FALLOC_ZERO_RANGE == FALLOC_FL_ZERO_RANGE);
 
 /* Pages of one writeback run, and of the run a mount keeps for low memory. */
 #define NXFS_WB_PAGES			256U
+#define NXFS_WB_MIN_PAGES		16U
 #define NXFS_WB_RESERVE_PAGES		32U
 
 /*
@@ -185,14 +187,16 @@ struct nxfs_inode_info {
 	struct timespec64 btime;
 };
 
-/* One run of consecutive pages on the way to the core. */
+/* Pages on the way to the core, in ascending order. */
 struct nxfs_wb_run {
 	unsigned char *buf;
 	unsigned int max;	/* pages */
 	unsigned int nr;	/* folios that end with this run */
 	unsigned int admitted;	/* pages of the run that hold a charge */
-	loff_t pos;
+	unsigned int pages;	/* in the run, at most @max */
+	unsigned int pieces;	/* pages that follow each other are one */
 	size_t len;
+	struct nxfs_k_piece *piece;	/* behind folio[], as many */
 	struct folio *folio[] __counted_by(max);
 };
 
@@ -2474,10 +2478,12 @@ static struct nxfs_wb_run *nxfs_wb_run_alloc(unsigned int pages, gfp_t gfp)
 {
 	struct nxfs_wb_run *run;
 
-	run = kvmalloc(struct_size(run, folio, pages), gfp);
+	run = kvmalloc(size_add(struct_size(run, folio, pages),
+				size_mul(sizeof(*run->piece), pages)), gfp);
 	if (!run)
 		return NULL;
 	run->max = pages;
+	run->piece = (void *)((char *)run + struct_size(run, folio, pages));
 	run->buf = kvmalloc((size_t)pages << PAGE_SHIFT, gfp);
 	if (!run->buf) {
 		kvfree(run);
@@ -2520,22 +2526,46 @@ static int nxfs_do_write_run(struct nxfs_sb_info *sbi, void *opaque)
 	struct nxfs_write_args *a = opaque;
 	struct nxfs_inode_info *ni = nxfs_i(a->inode);
 	struct nxfs_wb_run *run = a->run;
-	size_t done = 0, step = run->len;
+	/* @done bytes are written: @first pieces, and @part of the next one. */
+	size_t done = 0, part = 0, step = run->len;
+	unsigned int first = 0;
 	bool committed = false;
 	u32 flags = 0;
 	int ret = 0;
 
 	nxfs_set_times(&a->times, a->inode);
-	while (done < run->len) {
-		size_t n = min(step, run->len - done);
+	while (first < run->pieces) {
+		const struct nxfs_k_piece *p = &run->piece[first];
+		size_t n = min_t(size_t, step, p->len - part);
+		u32 all = 0;
 
-		ret = nxfs_k_write(sbi->core, a->inode->i_ino, run->pos + done,
-				   run->buf + done, n, &a->times, flags,
-				   a->ts.tv_sec, a->ts.tv_nsec, &a->attr);
+		if (n == p->len)
+			ret = nxfs_k_write_pieces(sbi->core, a->inode->i_ino, p,
+						  run->pieces - first,
+						  run->buf + done,
+						  run->len - done, &a->times,
+						  flags, a->ts.tv_sec,
+						  a->ts.tv_nsec, &a->attr,
+						  &all);
+		else
+			ret = nxfs_k_write(sbi->core, a->inode->i_ino,
+					   p->off + part, run->buf + done, n,
+					   &a->times, flags, a->ts.tv_sec,
+					   a->ts.tv_nsec, &a->attr);
 		if (!ret) {
 			ni->core_size = a->attr.size;
 			nxfs_apply_blocks(a->inode, &a->attr);
-			done += n;
+			if (all) {
+				while (all--)
+					done += run->piece[first++].len;
+			} else {
+				done += n;
+				part += n;
+				if (part == p->len) {
+					part = 0;
+					first++;
+				}
+			}
 			committed = false;
 			continue;
 		}
@@ -2591,7 +2621,8 @@ static int nxfs_submit_run(struct inode *inode, struct nxfs_write_args *args,
 		if (!atomic_read(&sbi->aborted))
 			pr_err_ratelimited("nxfs (%s): inode %lu: error %d writing %zu bytes at %lld, data lost\n",
 					   inode->i_sb->s_id, inode->i_ino, ret,
-					   (size_t)run->len, run->pos);
+					   (size_t)run->len,
+					   (loff_t)run->piece[0].off);
 	}
 	/* Also after an error: the first part of the run may be in the core. */
 	nxfs_arm_after_mutation(sbi);
@@ -2601,14 +2632,16 @@ static int nxfs_submit_run(struct inode *inode, struct nxfs_write_args *args,
 	}
 	run->nr = 0;
 	run->admitted = 0;
+	run->pages = 0;
+	run->pieces = 0;
 	run->len = 0;
 	return ret;
 }
 
 /*
  * Copy the pages of @folio, locked and under writeback, that are to be written
- * into @run, and write the run when it is full or they do not continue it. The
- * folio stays under writeback until the core has them all.
+ * into @run, and write the run when it is full. The folio stays under writeback
+ * until the core has them all.
  */
 static int nxfs_write_folio(struct inode *inode, struct nxfs_write_args *args,
 			    struct nxfs_wb_run *run, struct folio *folio)
@@ -2625,6 +2658,7 @@ static int nxfs_write_folio(struct inode *inode, struct nxfs_write_args *args,
 	nxfs_set_charged(folio, 0);
 	for (i = 0; i < nr; i++) {
 		loff_t pos = folio_pos(folio) + (loff_t)i * PAGE_SIZE;
+		struct nxfs_k_piece *last;
 		size_t len;
 
 		if (pos >= size) {
@@ -2633,12 +2667,15 @@ static int nxfs_write_folio(struct inode *inode, struct nxfs_write_args *args,
 		}
 		if (!all && !(charged & BIT(i)))
 			continue;
-		if (run->len && (pos != run->pos + run->len ||
-				 run->len == (size_t)run->max * PAGE_SIZE)) {
+		last = run->pieces ? &run->piece[run->pieces - 1] : NULL;
+		/* (Pages come in order. The core counts on that.) */
+		if (last && (pos < last->off + last->len ||
+			     run->pages == run->max)) {
 			ret = nxfs_submit_run(inode, args, run);
 			if (ret)
 				error = ret;
 			open = false;
+			last = NULL;
 		}
 		len = min_t(loff_t, PAGE_SIZE, size - pos);
 		/*
@@ -2649,8 +2686,14 @@ static int nxfs_write_folio(struct inode *inode, struct nxfs_write_args *args,
 		if (len < PAGE_SIZE)
 			folio_zero_segment(folio, i * PAGE_SIZE + len,
 					   (i + 1) * PAGE_SIZE);
-		if (!run->len)
-			run->pos = pos;
+		if (last && pos == last->off + last->len)
+			last->len += len;
+		else
+			run->piece[run->pieces++] = (struct nxfs_k_piece){
+				.off = pos,
+				.len = len,
+			};
+		run->pages++;
 		memcpy_from_folio(run->buf + run->len, folio, i * PAGE_SIZE,
 				  len);
 		run->len += len;
@@ -2669,8 +2712,8 @@ static int nxfs_write_folio(struct inode *inode, struct nxfs_write_args *args,
 
 /*
  * Collect dirty pages into runs and hand each run to the core. A folio is
- * locked only while it is copied, or, when it does not continue the run, while
- * the run before it is written (the core takes no folio lock).
+ * locked only while it is copied, or, when the run is full, while that is
+ * written (the core takes no folio lock).
  *
  * Two tasks may write the same file and wait for each other's pages. Both take
  * them in ascending order and only WB_SYNC_ALL, which never wraps around,
@@ -2690,8 +2733,9 @@ static int nxfs_writepages(struct address_space *mapping,
 	int ret, error = 0;
 
 	down_read(&ni->wb_sem);
-	pages = clamp_t(unsigned long, READ_ONCE(mapping->nrpages), 1,
-			NXFS_WB_PAGES);
+	/* (Too small a run is written in parts.) */
+	pages = clamp_t(unsigned long, READ_ONCE(ni->dirty_pages),
+			NXFS_WB_MIN_PAGES, NXFS_WB_PAGES);
 	nofs = memalloc_nofs_save();
 	run = nxfs_wb_run_alloc(pages, GFP_KERNEL | __GFP_NOWARN |
 				__GFP_NORETRY);
@@ -2702,6 +2746,8 @@ static int nxfs_writepages(struct address_space *mapping,
 	}
 	run->nr = 0;
 	run->admitted = 0;
+	run->pages = 0;
+	run->pieces = 0;
 	run->len = 0;
 
 	while ((folio = writeback_iter(mapping, wbc, folio, &error))) {
@@ -2858,13 +2904,26 @@ static ssize_t nxfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	return generic_file_read_iter(iocb, to);
 }
 
-/* A write with O_DIRECT is on the device when it returns, and says if not. */
+/*
+ * A write with O_DIRECT is on the device when it returns, and says if not. The core
+ * has the data when the pages are written back. Its writes to the device are not
+ * complete then, and else only the next commit would learn that one has failed.
+ */
 static int nxfs_write_through(struct kiocb *iocb, size_t len, int since)
 {
 	struct address_space *mapping = iocb->ki_filp->f_mapping;
+	struct nxfs_sb_info *sbi = nxfs_sbi(mapping->host->i_sb);
 	loff_t start = iocb->ki_pos - len, end = iocb->ki_pos - 1;
 	int ret = nxfs_flush_since(mapping, start, end, since);
+	u64 sent;
 
+	if (!ret) {
+		nxfs_lock(sbi);
+		nxfs_io_send(&sbi->io);
+		sent = sbi->io.sent;
+		nxfs_unlock(sbi);
+		ret = nxfs_io_wait_sent(&sbi->io, sent);
+	}
 	/* Such a program has its own cache. */
 	if (!ret)
 		invalidate_mapping_pages(mapping, start >> PAGE_SHIFT,
@@ -2987,6 +3046,22 @@ static int nxfs_settle_size(struct inode *inode, loff_t end)
 	return nxfs_flush_range(inode->i_mapping,
 				(loff_t)round_down((u64)end - 1, PAGE_SIZE),
 				LLONG_MAX);
+}
+
+/*
+ * Before a call that gives the core a file size of @end at once. The core has only
+ * the size up to which data was written back. If cached data in front of @end has not
+ * gone there, a crash would leave zeros in a file of the right size: write it first.
+ * The caller holds the inode lock.
+ */
+static int nxfs_data_before_size(struct inode *inode, loff_t end)
+{
+	loff_t from = READ_ONCE(nxfs_i(inode)->core_size);
+
+	end = min(end, i_size_read(inode));
+	if (from >= end)
+		return 0;
+	return nxfs_flush_range(inode->i_mapping, from, end - 1);
 }
 
 static loff_t nxfs_llseek(struct file *file, loff_t offset, int whence)
@@ -3156,6 +3231,8 @@ static long nxfs_fallocate(struct file *file, int mode, loff_t offset,
 	} else if (offset < size) {
 		ret = nxfs_flush_range(mapping, offset, min(end, size) - 1);
 	}
+	if (!ret && !keep && end > size)
+		ret = nxfs_data_before_size(inode, end);
 	if (ret)
 		goto out_unlock;
 
@@ -3329,6 +3406,8 @@ static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
 	if (ret < 0 || !len)
 		goto out_unlock;
 	ret = nxfs_settle_size(inode_in, pos_in + len);
+	if (!ret && pos_out + len > i_size_read(inode_out))
+		ret = nxfs_data_before_size(inode_out, pos_out);
 	if (ret)
 		goto out_unlock;
 
@@ -4435,6 +4514,9 @@ static int nxfs_resize(struct inode *inode, struct nxfs_setattr_args *args)
 	bool retried = false;
 	int ret;
 
+	ret = nxfs_data_before_size(inode, size);
+	if (ret)
+		return ret;
 again:
 	/* Making room writes pages back: not with the locks below. */
 	ret = nxfs_reserve_call(sbi, size <= i_size_read(inode));

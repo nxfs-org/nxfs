@@ -65,11 +65,14 @@ impl<D: BlockDevice> Store<D> {
             let first = Window::<M, N>::start(at);
             let to = first.saturating_add(Window::<M, N>::BLOCKS).min(end);
             let key = Key::new(first, ty, 0);
-            let old = self.get(tree, &key)?;
-            match spliced::<M, N>(key, old.as_deref(), at, to, new)? {
-                Some(v) if old.as_ref() == Some(&v) => {}
-                Some(v) => self.insert(tree, key, &v)?,
-                None if old.is_some() => self.delete_existing(tree, &key)?,
+            // (`None`: it stays as it is.)
+            let change = self.get_with_shared(tree, &key, |old| {
+                let v = spliced::<M, N>(key, old, at, to, new)?;
+                Ok((v.as_deref() != old).then_some(v))
+            })?;
+            match change {
+                Some(Some(v)) => self.insert_vec(tree, key, v)?,
+                Some(None) => self.delete_existing(tree, &key)?,
                 None => {}
             }
             at = to;

@@ -250,6 +250,24 @@ int nxfs_k_write(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t off,
 		 const unsigned char *buf, nxfs_size_t len,
 		 const struct nxfs_k_setattr *times, nxfs_u32_t flags,
 		 nxfs_s64_t sec, nxfs_u32_t nsec, struct nxfs_k_attr *out);
+
+struct nxfs_k_piece {
+	nxfs_u64_t off;
+	nxfs_u64_t len;
+};
+
+/*
+ * nxfs_k_write() for @nr pieces of the file, in ascending order and without overlap.
+ * Their data is in @buf, one behind the other, @len bytes. Writes the first ones, at
+ * least one, as many as go together: all of these or none. Their number goes to
+ * @done; the caller goes on behind them. An error is one of the first piece.
+ */
+int nxfs_k_write_pieces(struct nxfs_k *fs, nxfs_u64_t ino,
+			const struct nxfs_k_piece *pieces, nxfs_u32_t nr,
+			const unsigned char *buf, nxfs_size_t len,
+			const struct nxfs_k_setattr *times, nxfs_u32_t flags,
+			nxfs_s64_t sec, nxfs_u32_t nsec, struct nxfs_k_attr *out,
+			nxfs_u32_t *done);
 /*
  * Preallocate, punch or zero at most NXFS_K_RANGE_MAX bytes; mode is made of
  * NXFS_K_FALLOC_*. out may be NULL. For a punch, the bytes that

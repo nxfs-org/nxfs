@@ -721,6 +721,7 @@ use super::fsck::Report;
 mod cached;
 mod crypt;
 mod lost;
+pub use cached::Piece;
 pub use crypt::UnlockedRoot;
 mod pool;
 mod pool_change;

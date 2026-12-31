@@ -100,6 +100,7 @@ skipped by setting its variable to 0.
 | `run-rw-panic.sh` | `RUN_RW_PANIC` | A panic of the Rust core at a random allocation, during writing, reading, mounting and unmounting: the call fails, the mount turns read-only, nothing hangs, and a new mount in the same kernel holds all data confirmed by `fsync`. |
 | `run-rw-range.sh` | `RUN_RW_RANGE` | `fallocate` (default, `KEEP_SIZE`, `PUNCH_HOLE`, `ZERO_RANGE`), `SEEK_DATA`/`SEEK_HOLE`, and `FICLONE`/`FICLONERANGE`, including dirty pages, shared mappings, `RLIMIT_FSIZE`, privilege stripping, two-inode locking, full volumes, abort/read-only behavior, and FUSE parity. |
 | `run-rw-model.sh` | `RUN_RW_MODEL` | Reserved-space writes on full volumes beside concurrent `fsync`, `sync`, and another writer; stale-error isolation (`old-errors`); and randomized file operations against an in-memory model on roomy and nearly full volumes. |
+| `run-rw-soak.sh` | not part of `run-tests.sh` | Mixed load for `HOURS`, with power loss at random times and a check after each. |
 
 `fsx` requires `FSX_SRC=.../xfstests-dev/ltp/fsx.c`. To test with a lockdep
 kernel, run the suites individually, with its image as `KERNEL` and a module

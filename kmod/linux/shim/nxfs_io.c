@@ -30,6 +30,7 @@ struct nxfs_write {
 	struct list_head list;
 	struct nxfs_io *io;
 	u64 start;
+	u64 number;
 	unsigned int count;
 	struct bio bio;		/* must be the last member */
 };
@@ -54,7 +55,9 @@ int nxfs_io_init(struct nxfs_io *io, struct block_device *bdev)
 	spin_lock_init(&io->lock);
 	INIT_LIST_HEAD(&io->writes);
 	io->blocks = 0;
+	io->sent = 0;
 	io->error = 0;
+	io->first_error = 0;
 	init_waitqueue_head(&io->wait);
 	io->max_blocks = clamp_t(unsigned long, totalram_pages() / 64,
 				 BIO_MAX_VECS, NXFS_IO_MAX_BYTES / PAGE_SIZE);
@@ -87,6 +90,25 @@ void nxfs_io_wait(struct nxfs_io *io)
 {
 	nxfs_io_send(io);
 	wait_event(io->wait, nxfs_io_idle(io));
+}
+
+static bool nxfs_io_is_past(struct nxfs_io *io, u64 sent)
+{
+	struct nxfs_write *w;
+	bool past;
+
+	/* The list is in the order of the numbers. */
+	spin_lock_irq(&io->lock);
+	w = list_first_entry_or_null(&io->writes, struct nxfs_write, list);
+	past = !w || w->number > sent;
+	spin_unlock_irq(&io->lock);
+	return past;
+}
+
+int nxfs_io_wait_sent(struct nxfs_io *io, u64 sent)
+{
+	wait_event(io->wait, nxfs_io_is_past(io, sent));
+	return READ_ONCE(io->first_error);
 }
 
 /* Forget the writes that are not on their way yet: their commit has failed. */
@@ -144,6 +166,8 @@ static void nxfs_write_end_io(struct bio *bio)
 		error = -EIO;
 	if (error && !io->error)
 		io->error = error;
+	if (error && !io->first_error)
+		WRITE_ONCE(io->first_error, error);
 	bio_put(bio);
 	wake_up(&io->wait);
 	spin_unlock_irqrestore(&io->lock, flags);
@@ -159,6 +183,7 @@ void nxfs_io_send(struct nxfs_io *io)
 	io->open = NULL;
 	w = nxfs_write_of(bio);
 	spin_lock_irq(&io->lock);
+	w->number = ++io->sent;
 	list_add_tail(&w->list, &io->writes);
 	io->blocks += w->count;
 	spin_unlock_irq(&io->lock);

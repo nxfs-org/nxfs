@@ -38,6 +38,7 @@ impl<D: BlockDevice> Store<D> {
         }
         let t = self.txn()?;
         t.roots.remove(&mut t.undo, &CSUM_TREE);
+        t.known.forget(CSUM_TREE);
         t.loaded_roots.remove(&mut t.undo, &CSUM_TREE);
         self.commit((5, 0))
     }

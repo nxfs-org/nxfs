@@ -240,13 +240,8 @@ impl<D: BlockDevice> Volume<D> {
         }
         self.store.write_data_run(ds, &buf)?;
         self.csum_insert(ds, crcs)?;
-        let freed = self.punch(ctx.ino, fb, fb + n)?;
         let e = FileExtent::compressed(ds, stored, n, self.store.txn_gen());
-        self.store.insert(
-            SV,
-            Key::new(ctx.ino, T_EXTENT_DATA, fb * BLOCK as u64),
-            &e.encode(),
-        )?;
+        let freed = self.map_over(ctx.ino, fb, &e)?;
         i.blocks = i
             .blocks
             .checked_add(n)
@@ -370,13 +365,8 @@ impl<D: BlockDevice> Volume<D> {
                 }
             }
             self.csum_insert(ds, &crcs)?;
-            let freed = self.punch(ino, fb, fb + n)?;
             let e = FileExtent::written(ds, n, self.store.txn_gen());
-            self.store.insert(
-                SV,
-                Key::new(ino, T_EXTENT_DATA, fb * BLOCK as u64),
-                &e.encode(),
-            )?;
+            let freed = self.map_over(ino, fb, &e)?;
             i.blocks = i
                 .blocks
                 .checked_add(n)
@@ -559,13 +549,8 @@ impl<D: BlockDevice> Volume<D> {
                         self.store.write_data_run(ds, &buf)?;
                         self.csum_insert(ds, &crcs)?;
                         self.store.tag_insert(root, ds, &tags)?;
-                        let freed = self.punch(ino, fb, fb + n)?;
                         let e = FileExtent::compressed(ds, stored, n, tg);
-                        self.store.insert(
-                            SV,
-                            Key::new(ino, T_EXTENT_DATA, fb * BLOCK as u64),
-                            &e.encode(),
-                        )?;
+                        let freed = self.map_over(ino, fb, &e)?;
                         i.blocks = i
                             .blocks
                             .checked_add(n)
@@ -605,13 +590,8 @@ impl<D: BlockDevice> Volume<D> {
             }
             self.csum_insert(ds, &crcs)?;
             self.store.tag_insert(root, ds, &tags)?;
-            let freed = self.punch(ino, fb, fb + n)?;
             let e = FileExtent::written(ds, n, tg);
-            self.store.insert(
-                SV,
-                Key::new(ino, T_EXTENT_DATA, fb * BLOCK as u64),
-                &e.encode(),
-            )?;
+            let freed = self.map_over(ino, fb, &e)?;
             i.blocks = i
                 .blocks
                 .checked_add(n)

@@ -562,3 +562,37 @@ fn the_partial_end_of_a_clone_is_copied_unless_it_is_a_hole() {
         }
     }
 }
+
+/// A clone up to the end of the source shares also the last block, if the destination
+/// has nothing behind it. What comes behind either end later stays apart.
+#[test]
+fn a_clone_of_a_whole_file_shares_its_last_block() {
+    let mut v = vol(4096, 1024);
+    let root = v.root().unwrap();
+    let want = data()[..9000].to_vec();
+    for (old, shared) in [(0, true), (9000, true), (8500, true), (9001, false)] {
+        let src = v.create(root, b"src", 0o644).unwrap();
+        v.write_at(src, 0, &want).unwrap();
+        let dst = v.create(root, b"dst", 0o644).unwrap();
+        v.write_at(dst, 0, &vec![0xee; old]).unwrap();
+        assert_eq!(v.clone_range(src, 0, dst, 0, 9000), Ok(9000));
+        let a = v.getattr(dst).unwrap();
+        assert_eq!((a.size, a.blocks), (old.max(9000) as u64, 3));
+        let same = extent_starts(&mut v, src.ino) == extent_starts(&mut v, dst.ino);
+        assert_eq!(same, shared, "{old}");
+        assert!(read(&mut v, dst)[..9000] == want[..]);
+        clean(&mut v);
+        v.write_at(dst, 9100, b"x").unwrap();
+        let got = read(&mut v, dst);
+        assert!(got[..9000] == want[..] && got[9100] == b'x');
+        assert!(got[old.max(9000)..9100].iter().all(|&b| b == 0));
+        v.truncate(src, 3 * BLOCK as u64).unwrap();
+        let got = read(&mut v, src);
+        assert!(got[..9000] == want[..] && got[9000..].iter().all(|&b| b == 0));
+        v.unlink(root, b"dst").unwrap();
+        clean(&mut v);
+        assert!(read(&mut v, src)[..9000] == want[..]);
+        v.unlink(root, b"src").unwrap();
+        clean(&mut v);
+    }
+}

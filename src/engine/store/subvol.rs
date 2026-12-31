@@ -38,6 +38,7 @@ impl<D: BlockDevice> Store<D> {
         self.free_blocks(root.block, 1)?;
         let t = self.txn()?;
         t.roots.remove(&mut t.undo, &tree);
+        t.known.forget(tree);
         t.loaded_roots.remove(&mut t.undo, &tree);
         Ok(())
     }

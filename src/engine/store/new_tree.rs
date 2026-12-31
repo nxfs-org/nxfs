@@ -125,6 +125,7 @@ impl<D: BlockDevice> Store<D> {
     pub(crate) fn forget_root(&mut self, tree: u64) -> Result<()> {
         let t = self.txn()?;
         t.roots.remove(&mut t.undo, &tree);
+        t.known.forget(tree);
         t.loaded_roots.remove(&mut t.undo, &tree);
         Ok(())
     }

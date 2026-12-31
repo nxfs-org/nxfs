@@ -1260,6 +1260,7 @@ mod txn_undo {
         /// event did not fit the state: the transaction is then unusable.
         pub(super) fn rollback(mut self, txn: &mut Txn) -> (Vec<ChunkItem>, bool) {
             let mut intact = true;
+            txn.known = Default::default();
             while let Some(event) = self.events.pop() {
                 match event {
                     UndoEvent::LeafItem(block, key, old) => {
@@ -1337,6 +1338,88 @@ pub(crate) struct CommitBudget {
 /// batch it is in has already changed much.
 pub(crate) const COMMIT_MIN_FREES: usize = 4;
 
+/// The nodes from the root of a tree to a leaf, and the child taken at each inner one.
+struct Path {
+    blocks: [u64; MAX_TREE_DEPTH as usize],
+    idx: [u16; MAX_TREE_DEPTH as usize],
+    len: usize,
+}
+
+impl Path {
+    fn new(root: u64) -> Self {
+        let mut path = Self {
+            blocks: [0; MAX_TREE_DEPTH as usize],
+            idx: [0; MAX_TREE_DEPTH as usize],
+            len: 1,
+        };
+        path.blocks[0] = root;
+        path
+    }
+
+    /// Go down to `block`, child `i` of the last node.
+    fn push(&mut self, i: usize, block: u64) -> Result<()> {
+        *self.blocks.get_mut(self.len).ok_or(NxfsError::Corrupted)? = block;
+        self.idx[self.len - 1] = u16::try_from(i).map_err(|_| NxfsError::Corrupted)?;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn blocks(&self) -> &[u64] {
+        &self.blocks[..self.len]
+    }
+
+    fn leaf(&self) -> u64 {
+        self.blocks[self.len - 1]
+    }
+
+    /// Which child of node `level` (0: the root) is on the path.
+    fn child(&self, level: usize) -> usize {
+        self.idx[level].into()
+    }
+}
+
+/// A leaf of `tree` that this transaction has copied, with its limits. While it is
+/// there and has them, a change of a key between them needs no way from the root.
+#[derive(Clone, Copy)]
+struct KnownLeaf {
+    tree: u64,
+    block: u64,
+    low: Key,
+    high: Option<Key>,
+}
+
+/// Those used last. A write changes the tree of the file, the extent tree, and the
+/// checksum tree in two places. (On the heap: a transaction is moved on the stack.)
+#[derive(Clone, Default)]
+struct KnownLeaves {
+    leaves: Vec<KnownLeaf>,
+    next: usize,
+}
+
+impl KnownLeaves {
+    const MOST: usize = 4;
+
+    /// (Without memory for it, the leaf is looked up again.)
+    fn add(&mut self, leaf: KnownLeaf) {
+        if let Some(old) = self.leaves.get_mut(self.next) {
+            *old = leaf;
+        } else {
+            let full = self.leaves.len() == self.leaves.capacity();
+            if full && self.leaves.try_reserve_exact(Self::MOST).is_err() {
+                return;
+            }
+            self.leaves.push(leaf);
+        }
+        self.next = (self.next + 1) % Self::MOST;
+    }
+
+    /// `tree` gets another root, or goes.
+    fn forget(&mut self, tree: u64) {
+        self.leaves.retain(|l| l.tree != tree);
+        self.next = self.leaves.len() % Self::MOST;
+    }
+}
+
 /// Running transaction.
 #[derive(Clone)]
 struct Txn {
@@ -1383,6 +1466,7 @@ struct Txn {
     counts: TreeCounts,
     /// Dynamic pool: chunks this transaction made (POOLS 7).
     new_chunks: Vec<ChunkItem>,
+    known: KnownLeaves,
     undo: Option<txn_undo::Undo>,
 }
 
@@ -1510,6 +1594,7 @@ impl Txn {
             kind_pinned: actual_kind_pinned,
             counts: actual_counts,
             new_chunks: actual_new_chunks,
+            known: _,
             undo: actual_undo,
         } = self;
         let Txn {
@@ -1536,6 +1621,7 @@ impl Txn {
             kind_pinned: expected_kind_pinned,
             counts: expected_counts,
             new_chunks: expected_new_chunks,
+            known: _,
             undo: expected_undo,
         } = expected;
         assert!(actual_undo.is_none(), "{context}: Txn.undo");

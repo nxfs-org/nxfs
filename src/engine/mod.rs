@@ -151,6 +151,8 @@ mod opening_tests;
 #[cfg(test)]
 mod own_nodes_tests;
 #[cfg(test)]
+mod pieces_tests;
+#[cfg(test)]
 mod pointer_tests;
 #[cfg(test)]
 mod pool_cases_tests;

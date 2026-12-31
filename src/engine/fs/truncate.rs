@@ -25,13 +25,7 @@ impl<D: BlockDevice> Volume<D> {
         self.store.write_data(nb, blk)?;
         self.csum_insert(nb, &[crc])?;
         self.store.tag_insert(root, nb, &[tag])?;
-        let f = self.punch(ino, fb, fb + 1)?;
-        let ne = FileExtent::written(nb, 1, tg);
-        self.store.insert(
-            SV,
-            Key::new(ino, T_EXTENT_DATA, fb * BLOCK as u64),
-            &ne.encode(),
-        )?;
+        let f = self.map_over(ino, fb, &FileExtent::written(nb, 1, tg))?;
         i.blocks = i
             .blocks
             .checked_add(1)
@@ -161,7 +155,8 @@ impl<D: BlockDevice> Volume<D> {
             false => cost.without_mark(),
         };
         let inline = v.inline_truncate(r.ino, &mut i, size)?;
-        if size < i.size && !inline {
+        // (To the same size: what was preallocated behind the end goes.)
+        if size <= i.size && !inline {
             let keep = size.div_ceil(BLOCK as u64);
             // Bounded shrink (FORMAT 7.5): at most K extents
             // here; the rest stay as tail extents under a marker and are
@@ -179,6 +174,7 @@ impl<D: BlockDevice> Volume<D> {
             }
             let tail = (size % BLOCK as u64) as usize;
             if tail != 0
+                && size < i.size
                 && let Some((s, e)) = v.good_extent_at(r.ino, keep - 1)?
             {
                 let fb = keep - 1;
@@ -199,13 +195,8 @@ impl<D: BlockDevice> Volume<D> {
                     v.store.write_data(nb, io(&mut v.io_block))?;
                     let crc = crc32c(io(&mut v.io_block).as_ref());
                     v.csum_insert(nb, &[crc])?;
-                    let f = v.punch(r.ino, fb, fb + 1)?;
                     let ne = FileExtent::written(nb, 1, v.store.txn_gen());
-                    v.store.insert(
-                        SV,
-                        Key::new(r.ino, T_EXTENT_DATA, fb * BLOCK as u64),
-                        &ne.encode(),
-                    )?;
+                    let f = v.map_over(r.ino, fb, &ne)?;
                     i.blocks = i
                         .blocks
                         .checked_add(1)

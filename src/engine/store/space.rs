@@ -603,6 +603,43 @@ impl<D: BlockDevice> Store<D> {
         Ok((s, len.min(want)))
     }
 
+    /// Allocate up to `want` contiguous blocks behind the data written last, for several
+    /// extents: `note_data` for each of them has to follow, until all are given away.
+    /// Not for a pool with RAID-Z.
+    pub(crate) fn alloc_for_pieces(&mut self, want: u64) -> Result<(u64, u64)> {
+        if !self.zones.raidz.is_empty() {
+            return Err(NxfsError::Invalid);
+        }
+        #[cfg(test)]
+        self.test_check_full("alloc_for_pieces");
+        let t = self.txn()?;
+        t.zone_mode = MODE_DATA;
+        let hint = t.data_cursor;
+        let r = self.alloc_run(want, 1, hint);
+        let t = self.txn()?;
+        t.zone_mode = MODE_META;
+        let (start, len) = r?;
+        t.data_cursor = start + len;
+        Ok((start, len))
+    }
+
+    /// `[start, start + len)`, from `alloc_for_pieces`, is an extent of its own.
+    pub(crate) fn note_data(&mut self, start: u64, len: u64, backref: BackRef) -> Result<()> {
+        self.check_new_backref(&backref)?;
+        self.txn()?.push_pending_alloc(AllocEvent {
+            start,
+            len,
+            flags: EXT_DATA,
+            backref,
+        });
+        Ok(())
+    }
+
+    /// Whether `alloc_for_pieces` can be used.
+    pub(crate) fn has_raidz(&self) -> bool {
+        !self.zones.raidz.is_empty()
+    }
+
     /// Fail closed: data of an encrypted root never gets an owner that shows
     /// its inode and offset, nor that of a plain root the other kind.
     fn check_new_backref(&mut self, b: &BackRef) -> Result<()> {

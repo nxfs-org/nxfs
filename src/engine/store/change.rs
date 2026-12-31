@@ -12,6 +12,11 @@ pub(crate) fn must_join(tree: u64) -> bool {
     matches!(tree, EXTENT_TREE | DEVICE_TREE)
 }
 
+/// (`Key::MAX` is reserved: its encoding is the +infinity fence, FORMAT.md 4.)
+fn can_be_item(key: &Key, val: &[u8]) -> bool {
+    val.len() <= super::super::node::MAX_ITEM && *key != Key::MAX
+}
+
 impl<D: BlockDevice> Store<D> {
     /// Make the node behind `exp` writable in this transaction; returns its
     /// (possibly new) block.
@@ -372,7 +377,7 @@ impl<D: BlockDevice> Store<D> {
     }
 
     /// A node of the running transaction, to read.
-    fn peek(&self, block: u64) -> Result<&DirtyNode> {
+    pub(super) fn peek(&self, block: u64) -> Result<&DirtyNode> {
         self.txn
             .as_ref()
             .and_then(|t| t.dirty.get(&block))
@@ -421,15 +426,49 @@ impl<D: BlockDevice> Store<D> {
         let kind = self.sort_of(tree).kind();
         let t = self.txn()?;
         let tgen = t.tgen;
+        t.known.forget(tree);
         t.roots
             .insert(&mut t.undo, tree, TreePtr::open(block, tgen, level, kind));
         Ok(())
     }
 
-    /// CoW the path from the root to the leaf for `key`. Returns blocks
-    /// root..leaf and the child index taken at each internal level.
+    /// The leaf for `key`, copied. The path to it only if this had to go it.
+    fn cow_leaf(&mut self, tree: u64, key: &Key) -> Result<(u64, Option<Path>)> {
+        if let Some(block) = self.known_leaf(tree, key) {
+            #[cfg(test)]
+            assert_eq!(self.copied_path(tree, key)?.leaf(), block, "a stale leaf");
+            return Ok((block, None));
+        }
+        let path = self.cow_path(tree, key)?;
+        let block = path.leaf();
+        let n = &self.peek(block)?.node;
+        let leaf = KnownLeaf {
+            tree,
+            block,
+            low: n.low,
+            high: n.high,
+        };
+        self.txn()?.known.add(leaf);
+        Ok((block, Some(path)))
+    }
+
+    pub(super) fn known_leaf(&self, tree: u64, key: &Key) -> Option<u64> {
+        let holds = |low: &Key, high: &Option<Key>| low <= key && high.is_none_or(|h| *key < h);
+        let t = self.txn.as_ref()?;
+        let known = t.known.leaves.iter();
+        known
+            .filter(|l| l.tree == tree && holds(&l.low, &l.high))
+            .map(|l| l.block)
+            .find(|b| {
+                t.dirty
+                    .get(b)
+                    .is_some_and(|dn| dn.node.is_leaf() && holds(&dn.node.low, &dn.node.high))
+            })
+    }
+
+    /// CoW the path from the root to the leaf for `key`.
     #[inline(never)]
-    pub(super) fn cow_path(&mut self, tree: u64, key: &Key) -> Result<(Vec<u64>, Vec<usize>)> {
+    pub(super) fn cow_path(&mut self, tree: u64, key: &Key) -> Result<Path> {
         #[cfg(any(test, feature = "test-internals"))]
         count_tree_op(4);
         if is_tag_tree_id(tree) {
@@ -442,13 +481,12 @@ impl<D: BlockDevice> Store<D> {
         if rb != root.block || root.generation != self.txn()?.tgen {
             self.set_root(tree, rb, root.level)?;
         }
-        let mut blocks = alloc::vec![rb];
-        let mut idx = Vec::new();
+        let mut path = Path::new(rb);
         loop {
-            let cur = *blocks.last().ok_or(NxfsError::Invalid)?;
+            let cur = path.leaf();
             let n = &self.peek(cur)?.node;
             if n.is_leaf() {
-                break;
+                return Ok(path);
             }
             let i = Self::child_index(n, key);
             let e = Self::child_expect(n, i)?;
@@ -464,13 +502,8 @@ impl<D: BlockDevice> Store<D> {
                     Ok(())
                 })?;
             }
-            blocks.push(cb);
-            idx.push(i);
-            if blocks.len() > MAX_TREE_DEPTH as usize {
-                return Err(NxfsError::Corrupted);
-            }
+            path.push(i, cb)?;
         }
-        Ok((blocks, idx))
     }
 
     /// Insert or replace an item.
@@ -478,8 +511,83 @@ impl<D: BlockDevice> Store<D> {
         #[cfg(any(test, feature = "test-internals"))]
         count_tree_op(2);
         let tree = self.map_tree(tree);
+        let new = try_vec_from_slice(val);
+        let r = new.and_then(|new| self.insert_inner(tree, key, new, None).map(|_| ()));
+        self.poison_on(r)
+    }
+
+    /// `insert` for a value that nobody else needs.
+    pub(crate) fn insert_vec(&mut self, tree: u64, key: Key, val: Vec<u8>) -> Result<()> {
+        #[cfg(any(test, feature = "test-internals"))]
+        count_tree_op(2);
+        let tree = self.map_tree(tree);
         let r = self.insert_inner(tree, key, val, None).map(|_| ());
         self.poison_on(r)
+    }
+
+    /// Put `items` in the place of the item `old`, which must be there. They are in
+    /// order, `old` itself may be one of them, and the tree has no other item from the
+    /// first to the last of them: `Corrupted` if it has.
+    pub(crate) fn replace(&mut self, tree: u64, old: &Key, items: &[(Key, &[u8])]) -> Result<()> {
+        #[cfg(any(test, feature = "test-internals"))]
+        count_tree_op(2);
+        let tree = self.map_tree(tree);
+        let r = self.replace_inner(tree, old, items);
+        self.poison_on(r)
+    }
+
+    fn replace_inner(&mut self, tree: u64, old: &Key, items: &[(Key, &[u8])]) -> Result<()> {
+        debug_assert!(items.is_sorted_by(|a, b| a.0 < b.0));
+        if items.iter().any(|(k, v)| !can_be_item(k, v)) {
+            return Err(NxfsError::Invalid);
+        }
+        #[cfg(test)]
+        if TEST_NO_NEW_ITEMS.with(core::cell::Cell::get)
+            && tree >= 256
+            && items.iter().any(|(k, _)| k != old)
+        {
+            return Err(NxfsError::NoSpace);
+        }
+        let (leaf, path) = self.cow_leaf(tree, old)?;
+        let (low, high) = {
+            let n = &self.peek(leaf)?.node;
+            (n.low, n.high)
+        };
+        // Those that belong into this leaf; for the others see below.
+        let from = items.partition_point(|(k, _)| *k < low);
+        let to = items.partition_point(|(k, _)| high.is_none_or(|h| *k < h));
+        let here = items.get(from..to).ok_or(NxfsError::Corrupted)?;
+        let stays = here.iter().any(|(k, _)| k == old);
+        let was = self.use_in_leaf(leaf, tree, old)?;
+        if !stays {
+            if !self.set_leaf_item(leaf, *old, None)? {
+                return Err(NxfsError::Corrupted);
+            }
+            self.count_use(was, FeatureUse::default())?;
+        }
+        for (k, v) in here {
+            let replaced = self.set_leaf_item(leaf, *k, Some(try_vec_from_slice(v)?))?;
+            if replaced != (k == old) {
+                return Err(NxfsError::Corrupted);
+            }
+            let was = if k == old { was } else { FeatureUse::default() };
+            self.count_use(was, feature_use(tree, k, v))?;
+        }
+        if tree == EXTENT_TREE {
+            let n = &mut self.txn()?.counts.extents;
+            *n = n.saturating_add(here.len() as u64).saturating_sub(1);
+        }
+        if !self.peek(leaf)?.node.fits() {
+            self.split_leaf(tree, old, path)?;
+        } else if !stays || must_join(tree) {
+            self.tidy_leaf(tree, old, path)?;
+        }
+        for (k, v) in items[..from].iter().chain(&items[to..]) {
+            if self.insert_inner(tree, *k, try_vec_from_slice(v)?, None)? {
+                return Err(NxfsError::Corrupted);
+            }
+        }
+        Ok(())
     }
 
     /// Insert an item, or change the first `known` bytes of the one that is there:
@@ -494,7 +602,8 @@ impl<D: BlockDevice> Store<D> {
         #[cfg(any(test, feature = "test-internals"))]
         count_tree_op(2);
         let tree = self.map_tree(tree);
-        let r = self.insert_inner(tree, key, val, Some(known)).map(|_| ());
+        let new = try_vec_from_slice(val);
+        let r = new.and_then(|new| self.insert_inner(tree, key, new, Some(known)).map(|_| ()));
         self.poison_on(r)
     }
 
@@ -503,7 +612,8 @@ impl<D: BlockDevice> Store<D> {
         #[cfg(any(test, feature = "test-internals"))]
         count_tree_op(2);
         let tree = self.map_tree(tree);
-        let r = match self.insert_inner(tree, key, val, None) {
+        let new = try_vec_from_slice(val);
+        let r = match new.and_then(|new| self.insert_inner(tree, key, new, None)) {
             Ok(true) => Err(NxfsError::Corrupted),
             r => r.map(|_| ()),
         };
@@ -515,16 +625,13 @@ impl<D: BlockDevice> Store<D> {
         &mut self,
         tree: u64,
         key: Key,
-        val: &[u8],
+        mut new: Vec<u8>,
         known: Option<usize>,
     ) -> Result<bool> {
-        // Key::MAX is reserved: its encoding is the +infinity fence
-        // (FORMAT.md 4).
-        if val.len() > super::super::node::MAX_ITEM || key == Key::MAX {
+        if !can_be_item(&key, &new) {
             return Err(NxfsError::Invalid);
         }
-        let (blocks, idx) = self.cow_path(tree, &key)?;
-        let leaf_b = *blocks.last().ok_or(NxfsError::Invalid)?;
+        let (leaf_b, path) = self.cow_leaf(tree, &key)?;
         #[cfg(test)]
         if TEST_NO_NEW_ITEMS.with(core::cell::Cell::get)
             && tree >= 256
@@ -533,7 +640,6 @@ impl<D: BlockDevice> Store<D> {
         {
             return Err(NxfsError::NoSpace);
         }
-        let mut new = try_vec_from_slice(val)?;
         if let Some(known) = known
             && let Body::Leaf(items) = &self.peek(leaf_b)?.node.body
             && let Ok(i) = items.binary_search_by(|(k, _)| k.cmp(&key))
@@ -548,16 +654,9 @@ impl<D: BlockDevice> Store<D> {
         let replaced = self.set_leaf_item(leaf_b, key, Some(new))?;
         self.count_use(old, now)?;
         if !self.peek(leaf_b)?.node.fits() {
-            let parts = self.fix_overflow(tree, &blocks, &idx)?;
-            if must_join(tree) {
-                // Each half may fit together with a neighbour of the whole one.
-                for key in parts {
-                    let (blocks, idx) = self.copied_path(tree, &key)?;
-                    self.tidy(tree, &blocks, &idx)?;
-                }
-            }
+            self.split_leaf(tree, &key, path)?;
         } else if replaced && must_join(tree) {
-            self.tidy(tree, &blocks, &idx)?; // it may be shorter now
+            self.tidy_leaf(tree, &key, path)?; // it may be shorter now
         }
         if tree == EXTENT_TREE && !replaced {
             self.txn()?.counts.extents += 1;
@@ -656,8 +755,7 @@ impl<D: BlockDevice> Store<D> {
     }
 
     fn delete_existing_inner(&mut self, tree: u64, key: &Key) -> Result<()> {
-        let (blocks, idx) = self.cow_path(tree, key)?;
-        let leaf_b = *blocks.last().ok_or(NxfsError::Invalid)?;
+        let (leaf_b, path) = self.cow_leaf(tree, key)?;
         let old = self.use_in_leaf(leaf_b, tree, key)?;
         if !self.set_leaf_item(leaf_b, *key, None)? {
             return Err(NxfsError::Corrupted);
@@ -667,15 +765,42 @@ impl<D: BlockDevice> Store<D> {
             let n = &mut self.txn()?.counts.extents;
             *n = n.saturating_sub(1);
         }
-        self.tidy(tree, &blocks, &idx)
+        self.tidy_leaf(tree, key, path)
+    }
+
+    /// The leaf with `key` has too many items.
+    fn split_leaf(&mut self, tree: u64, key: &Key, path: Option<Path>) -> Result<()> {
+        let path = match path {
+            Some(path) => path,
+            None => self.copied_path(tree, key)?,
+        };
+        let parts = self.fix_overflow(tree, &path)?;
+        if must_join(tree) {
+            // Each half may fit together with a neighbour of the whole one.
+            for key in parts {
+                let path = self.copied_path(tree, &key)?;
+                self.tidy(tree, &path)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `tidy` for the leaf with `key`, which can have got smaller.
+    fn tidy_leaf(&mut self, tree: u64, key: &Key, path: Option<Path>) -> Result<()> {
+        let path = match path {
+            Some(path) => path,
+            None => self.copied_path(tree, key)?,
+        };
+        self.tidy(tree, &path)
     }
 
     /// Split over-full nodes bottom-up along the path. Returns the first key of
     /// each part, also of those that stay where they are.
     #[inline(never)]
-    fn fix_overflow(&mut self, tree: u64, blocks: &[u64], idx: &[usize]) -> Result<Vec<Key>> {
+    fn fix_overflow(&mut self, tree: u64, path: &Path) -> Result<Vec<Key>> {
         let sort = self.sort_of(tree);
         let kind = sort.kind();
+        let blocks = path.blocks();
         let mut level = blocks.len() - 1;
         let mut lows = Vec::new();
         loop {
@@ -735,7 +860,7 @@ impl<D: BlockDevice> Store<D> {
                 return Ok(lows);
             }
             let pb = blocks[level - 1];
-            let i = idx[level - 1];
+            let i = path.child(level - 1);
             let mut parent = self.take_dirty(pb)?;
             if let Body::Internal(v) = &mut parent.node.body {
                 make_room(v, news.len(), sort);
@@ -748,31 +873,31 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
-    /// The path from the root to `key` as far as this transaction has copied it:
-    /// blocks, and the child taken at each inner level.
-    fn copied_path(&mut self, tree: u64, key: &Key) -> Result<(Vec<u64>, Vec<usize>)> {
-        let mut block = self.root_of(tree)?.block;
-        let (mut blocks, mut idx) = (Vec::new(), Vec::new());
-        while let Ok(dn) = self.peek(block) {
-            blocks.push(block);
-            let Body::Internal(children) = &dn.node.body else {
-                break;
+    /// The path from the root to `key` as far as this transaction has copied it.
+    fn copied_path(&mut self, tree: u64, key: &Key) -> Result<Path> {
+        let mut path = Path::new(self.root_of(tree)?.block);
+        loop {
+            let node = &self.peek(path.leaf())?.node;
+            let Body::Internal(children) = &node.body else {
+                return Ok(path);
             };
-            let i = Self::child_index(&dn.node, key);
-            block = children.get(i).ok_or(NxfsError::Corrupted)?.1.block;
-            idx.push(i);
+            let i = Self::child_index(node, key);
+            let block = children.get(i).ok_or(NxfsError::Corrupted)?.1.block;
+            if self.peek(block).is_err() {
+                return Ok(path);
+            }
+            path.push(i, block)?;
         }
-        idx.truncate(blocks.len().saturating_sub(1));
-        Ok((blocks, idx))
     }
 
     /// After a change that made the nodes on a copied path smaller: take away the
     /// empty ones and join neighbours, from the bottom to the root (FORMAT 5,
     /// SPACE 3 and 5).
     #[inline(never)]
-    fn tidy(&mut self, tree: u64, blocks: &[u64], idx: &[usize]) -> Result<()> {
+    fn tidy(&mut self, tree: u64, path: &Path) -> Result<()> {
+        let blocks = path.blocks();
         for level in (1..blocks.len()).rev() {
-            let (parent, i) = (blocks[level - 1], idx[level - 1]);
+            let (parent, i) = (blocks[level - 1], path.child(level - 1));
             if self.peek(blocks[level])?.node.is_empty() {
                 self.drop_empty_child(parent, i)?;
                 continue;

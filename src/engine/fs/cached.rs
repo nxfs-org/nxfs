@@ -14,6 +14,27 @@
 
 use super::*;
 
+/// So many at most are written together: what is kept to undo it stays small.
+const MOST_PIECES: usize = 64;
+
+/// A part of a file: `len` bytes at `off`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Piece {
+    pub off: u64,
+    pub len: u64,
+}
+
+impl Piece {
+    /// Its first block and the one behind its last, if it is made of whole blocks.
+    fn blocks(self) -> Option<core::ops::Range<u64>> {
+        let end = self.off.checked_add(self.len)?;
+        let whole = |n: u64| n.is_multiple_of(BLOCK as u64);
+        (self.len > 0 && whole(self.off) && whole(end))
+            .then_some(self.off / BLOCK as u64..end / BLOCK as u64)
+    }
+}
+
 impl<D: BlockDevice> Volume<D> {
     /// Write at most `WRITE_TXN_BLOCKS` blocks of `data` at `off` and set the
     /// attributes of `a` in the same transaction: all or nothing. The times
@@ -52,6 +73,155 @@ impl<D: BlockDevice> Volume<D> {
             v.put_inode(r.ino, &mut i)?;
             Ok(i)
         })
+    }
+
+    /// `write_cached` for several pieces of the file, whose data is in `data` one behind
+    /// the other. They are in order and have nothing in common.
+    /// Writes the first ones, as many as can be written together, at least one: all of
+    /// these or none. Returns the inode and their number.
+    pub fn write_cached_pieces(
+        &mut self,
+        r: InodeRef,
+        pieces: &[Piece],
+        data: &[u8],
+        a: &SetAttr,
+        promised: bool,
+    ) -> Result<(InodeItem, usize)> {
+        let (first, rest) = pieces.split_first().ok_or(NxfsError::Invalid)?;
+        if !rest.is_empty() && a.times_valid() {
+            let class = match promised {
+                true => Class::Giving,
+                false => Class::Adding,
+            };
+            let (n, bytes, cost) = self.scattered(r, pieces, class)?;
+            if n > 1 {
+                let data = data.get(..bytes).ok_or(NxfsError::Invalid)?;
+                let done = self.txn(class, cost, |v| {
+                    let mut i = v.writable(r)?;
+                    v.write_scattered(r.ino, &mut i, &pieces[..n], data)?;
+                    a.apply(&mut i);
+                    v.strip_in(r.ino, &mut i)?;
+                    i.ctime = a.ctime.unwrap_or(i.ctime);
+                    v.put_inode(r.ino, &mut i)?;
+                    Ok(i)
+                });
+                match done {
+                    Ok(i) => return Ok((i, n)),
+                    // (The cost was a guess.)
+                    Err(NxfsError::NoSpace) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        let len = usize::try_from(first.len).map_err(|_| NxfsError::Invalid)?;
+        let data = data.get(..len).ok_or(NxfsError::Invalid)?;
+        Ok((self.write_cached(r, first.off, data, a, promised)?, 1))
+    }
+
+    /// How many of `pieces` `write_scattered` can take, from the first one on, their
+    /// bytes, and what that costs. Not more than there is room for as it is.
+    fn scattered(
+        &mut self,
+        r: InodeRef,
+        pieces: &[Piece],
+        class: Class,
+    ) -> Result<(usize, usize, Cost)> {
+        let i = self.writable(r)?;
+        let (mut n, mut total, mut end) = (0, 0, 0);
+        let mut cost = (Cost::INODE + self.strip_cost(r.ino)?).guessed();
+        if self.selected_is_encrypted()
+            || self.store.has_raidz()
+            || self.is_read_only()
+            || self.changes_lost()
+            || self.inline_data(r.ino)?.is_some()
+        {
+            return Ok((0, 0, cost));
+        }
+        self.store.refresh_blocked();
+        for piece in pieces.iter().take(MOST_PIECES) {
+            // Whole blocks in front of the end of the file that go to new places as
+            // they are.
+            let Some(at) = piece.blocks() else { break };
+            let blocks = at.end - at.start;
+            if at.start < end
+                || at.end > i.size / BLOCK as u64
+                || blocks > 1 && self.compress_on(&i)
+                || total + blocks > WRITE_TXN_BLOCKS
+            {
+                break;
+            }
+            let there = self.prealloc_blocks_in(r.ino, at.start, at.end)?;
+            if there.blocks > 0 {
+                break;
+            }
+            let old = there.others;
+            // (One piece for each run. `Cost::punched` would count checksums for the
+            // largest extents, which this cannot free: only what it writes over.)
+            let with = cost
+                + Cost::items(old + 1, 2)
+                + Cost::written(blocks, 1)
+                + Cost::freed(blocks, old)
+                + Cost::cut(old.min(2));
+            if !self.store.has_room_with_chunk(class, &with) {
+                break;
+            }
+            (cost, end) = (with, at.end);
+            (n, total) = (n + 1, total + blocks);
+        }
+        Ok((n, total as usize * BLOCK, cost))
+    }
+
+    /// Write the `pieces` that `scattered` has chosen: new blocks for all of them, next
+    /// to each other as far as possible, then the mappings.
+    fn write_scattered(
+        &mut self,
+        ino: u64,
+        i: &mut InodeItem,
+        pieces: &[Piece],
+        data: &[u8],
+    ) -> Result<()> {
+        let blocks = data.as_chunks::<BLOCK>().0;
+        let subvol = self.store.selected();
+        let mut crcs = Vec::new();
+        let mut left = pieces.iter().filter_map(|p| p.blocks());
+        let mut piece = 0..0;
+        let mut done = 0;
+        while done < blocks.len() {
+            let want = (blocks.len() - done) as u64;
+            let (start, len) = self.store.alloc_for_pieces(want)?;
+            let part = &blocks[done..done + len as usize];
+            crcs.clear();
+            crcs.try_reserve_exact(part.len()).map_err(|_| no_mem())?;
+            crcs.extend(part.iter().map(|b| crc32c(b)));
+            for (k, run) in part.chunks(IO_RUN_BLOCKS as usize).enumerate() {
+                let to = start + k as u64 * IO_RUN_BLOCKS;
+                self.store.write_data_run(to, run.as_flattened())?;
+            }
+            self.csum_insert(start, &crcs)?;
+            let (mut at, end) = (start, start + len);
+            while at < end {
+                if piece.is_empty() {
+                    piece = left.next().ok_or(NxfsError::Invalid)?;
+                }
+                let n = (piece.end - piece.start).min(end - at);
+                let backref = BackRef::Data {
+                    subvol,
+                    ino,
+                    offset: piece.start * BLOCK as u64,
+                };
+                self.store.note_data(at, n, backref)?;
+                let new = FileExtent::written(at, n, self.store.txn_gen());
+                let freed = self.map_over(ino, piece.start, &new)?;
+                i.blocks = i
+                    .blocks
+                    .checked_add(n)
+                    .and_then(|b| b.checked_sub(freed))
+                    .ok_or(NxfsError::Corrupted)?;
+                (piece.start, at) = (piece.start + n, at + n);
+            }
+            done += len as usize;
+        }
+        Ok(())
     }
 
     /// Whether a write of `len` bytes at `off` goes only to blocks that `fallocate` has

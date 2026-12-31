@@ -94,6 +94,7 @@ impl<D: BlockDevice> Volume<D> {
         let aligned = src_off.is_multiple_of(BLOCK as u64) && dst_off.is_multiple_of(BLOCK as u64);
         // An inline destination is copied, not shared.
         let copied = !aligned || self.inline_data(dst.ino)?.is_some();
+        let last = !copied && self.shares_last_block(src, src_off, dst, dst_off, len)?;
         let (n, cost) = if copied {
             let blocks = (WRITE_TXN_BLOCKS / self.reclaim_items_per_txn as u64).max(1) * most;
             let n = len.min(blocks.min(WRITE_TXN_BLOCKS) * BLOCK as u64);
@@ -101,7 +102,7 @@ impl<D: BlockDevice> Volume<D> {
             let (b0, b1) = (dst_off / BLOCK as u64, to.div_ceil(BLOCK as u64));
             (n, self.write_cost(dst.ino, b0, b1)?.0)
         } else {
-            self.clone_step(src.ino, src_off, dst.ino, dst_off, len, most)?
+            self.clone_step((src.ino, src_off), (dst.ino, dst_off), len, last, most)?
         };
         self.txn(Class::Adding, cost.guessed(), |v| {
             let mut out = v.checked(dst)?;
@@ -113,7 +114,11 @@ impl<D: BlockDevice> Volume<D> {
             if copied {
                 v.copy_bytes_inner(src.ino, src_off, dst.ino, &mut out, dst_off, n)?;
             } else {
-                v.clone_aligned_inner(src.ino, src_off, dst.ino, &mut out, dst_off, n)?;
+                let whole = match last && n == len {
+                    true => n.next_multiple_of(BLOCK as u64),
+                    false => n / BLOCK as u64 * BLOCK as u64,
+                };
+                v.clone_aligned_inner((src.ino, src_off), dst.ino, &mut out, dst_off, n, whole)?;
             }
             v.strip_in(dst.ino, &mut out)?;
             v.put_inode(dst.ino, &mut out)?;
@@ -121,16 +126,31 @@ impl<D: BlockDevice> Volume<D> {
         })
     }
 
-    /// The part of an aligned clone for one transaction, and what it changes: at
-    /// most `most` extents of the source are shared, as many of the destination
-    /// replaced, and as large a part of `WRITE_TXN_BLOCKS` blocks copied.
-    fn clone_step(
-        &mut self,
-        src: u64,
+    /// Whether an aligned clone that ends inside a block can share that block: both
+    /// files end there. (Behind the end there are zeros.)
+    fn shares_last_block(
+        &self,
+        src: InodeRef,
         src_off: u64,
-        dst: u64,
+        dst: InodeRef,
         dst_off: u64,
         len: u64,
+    ) -> Result<bool> {
+        Ok(!len.is_multiple_of(BLOCK as u64)
+            && src_off + len == self.checked(src)?.size
+            && dst_off + len >= self.checked(dst)?.size)
+    }
+
+    /// The part of an aligned clone for one transaction, and what it changes: at
+    /// most `most` extents of the source are shared, as many of the destination
+    /// replaced, and as large a part of `WRITE_TXN_BLOCKS` blocks copied. `last`:
+    /// `shares_last_block`.
+    fn clone_step(
+        &mut self,
+        (src, src_off): (u64, u64),
+        (dst, dst_off): (u64, u64),
+        len: u64,
+        last: bool,
         most: u64,
     ) -> Result<(u64, Cost)> {
         let dst_run = match self.inode(dst) {
@@ -138,7 +158,10 @@ impl<D: BlockDevice> Volume<D> {
             _ => IO_RUN_BLOCKS,
         };
         let copied = (WRITE_TXN_BLOCKS / self.reclaim_items_per_txn as u64).max(1) * most;
-        let whole = len / BLOCK as u64;
+        let whole = match last {
+            true => len.div_ceil(BLOCK as u64),
+            false => len / BLOCK as u64,
+        };
         let sb = src_off / BLOCK as u64;
         let (mut n, mut shared, mut holes, mut copies, mut copied_runs) = (0, 0, 0, 0, 0);
         while n < whole && shared < most && holes < most && copies < copied && copied_runs < most {
@@ -164,9 +187,9 @@ impl<D: BlockDevice> Volume<D> {
                 }
             };
         }
-        // Whole blocks only: a partial tail is copied.
+        // A part of a block is copied.
         let db = dst_off / BLOCK as u64;
-        if n == whole && !len.is_multiple_of(BLOCK as u64) && copies < copied {
+        if !last && n == whole && !len.is_multiple_of(BLOCK as u64) && copies < copied {
             match self.extent_at(src, sb + n) {
                 Err(NxfsError::Io) if n > 0 => {}
                 r => {
@@ -309,27 +332,26 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
+    /// `whole`: `len` without the part of the last block that is to be copied, in whole
+    /// blocks.
     fn clone_aligned_inner(
         &mut self,
-        src: u64,
-        src_off: u64,
+        (src, src_off): (u64, u64),
         dst_ino: u64,
         dst: &mut InodeItem,
         dst_off: u64,
         len: u64,
+        whole: u64,
     ) -> Result<()> {
         let block = BLOCK as u64;
-        let aligned = len / block * block;
-        let end = dst_off
-            .checked_add(aligned)
-            .ok_or(NxfsError::FileTooLarge)?;
+        let end = dst_off.checked_add(whole).ok_or(NxfsError::FileTooLarge)?;
         let b0 = dst_off / block;
         let b1 = end / block;
         if b1 > b0 {
             let freed = self.punch(dst_ino, b0, b1)?;
             dst.blocks = dst.blocks.checked_sub(freed).ok_or(NxfsError::Corrupted)?;
         }
-        let mut left = aligned;
+        let mut left = whole;
         let mut src_at = src_off;
         let mut dst_at = dst_off;
 
@@ -351,13 +373,14 @@ impl<D: BlockDevice> Volume<D> {
             } else if let Part::Copied = part {
                 // (What is shared already is no rest of a truncate: `expose`.)
                 dst.size = dst.size.max(dst_at);
+                let bytes = bytes.min(dst_off + len - dst_at);
                 self.copy_bytes_inner(src, src_at, dst_ino, dst, dst_at, bytes)?;
             }
             src_at += bytes;
             dst_at += bytes;
             left -= bytes;
         }
-        let tail = len - aligned;
+        let tail = len.saturating_sub(whole);
         if tail != 0 && !(self.is_hole(src, src_at / block)? && self.is_hole(dst_ino, b1)?) {
             dst.size = dst.size.max(dst_at);
             self.copy_bytes_inner(src, src_at, dst_ino, dst, dst_at, tail)?;

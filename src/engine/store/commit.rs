@@ -48,27 +48,38 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
-    /// Take `[start, start + len)` out of the extent item that holds it.
+    /// Take the blocks of `frees`, (start, length) in order, out of the extent items
+    /// that hold them. All that is freed of one item goes in one step.
     #[inline(never)]
-    fn apply_free(&mut self, start: u64, len: u64) -> Result<()> {
-        let (ek, ev) = self.extent_containing(start)?;
-        let end = self.run_end(start, len)?;
-        let ext_end = self.run_end(ek.objectid, ek.offset)?;
-        if ek.objectid > start || ext_end < end {
-            return Err(NxfsError::Corrupted);
-        }
-        // What stays keeps its item as it is, also the offset: that says where
-        // the first creator had the beginning (FORMAT 7.2).
-        self.delete(EXTENT_TREE, &ek)?;
-        if ek.objectid < start {
-            self.insert(
-                EXTENT_TREE,
-                Key::new(ek.objectid, T_EXTENT, start - ek.objectid),
-                &ev,
-            )?;
-        }
-        if end < ext_end {
-            self.insert(EXTENT_TREE, Key::new(end, T_EXTENT, ext_end - end), &ev)?;
+    fn apply_frees(&mut self, mut frees: &[(u64, u64)]) -> Result<()> {
+        /// So many at most in one step: the leaf gets too full only by that.
+        const MOST: usize = 32;
+        while let Some(&(first, _)) = frees.first() {
+            let (ek, ev) = self.extent_containing(first)?;
+            let ext_end = self.run_end(ek.objectid, ek.offset)?;
+            let key = |from: u64, to: u64| Key::new(from, T_EXTENT, to - from);
+            // What stays keeps its item as it is, also the offset: that says where
+            // the first creator had the beginning (FORMAT 7.2).
+            let mut stays = Vec::new();
+            let (mut at, mut n) = (ek.objectid, 0);
+            for &(start, len) in frees.iter().take(MOST) {
+                let end = self.run_end(start, len)?;
+                if start >= ext_end && n > 0 {
+                    break;
+                }
+                if start < at || end > ext_end {
+                    return Err(NxfsError::Corrupted);
+                }
+                if at < start {
+                    stays.push((key(at, start), &ev[..]));
+                }
+                (at, n) = (end, n + 1);
+            }
+            if at < ext_end {
+                stays.push((key(at, ext_end), &ev[..]));
+            }
+            self.replace(EXTENT_TREE, &ek, &stays)?;
+            frees = &frees[n..];
         }
         Ok(())
     }
@@ -94,7 +105,8 @@ impl<D: BlockDevice> Store<D> {
         for _round in 0..10_000 {
             let allocs = core::mem::take(&mut self.txn()?.pending_alloc);
             self.txn()?.pending_alloc_index = PendingAllocIndex::default();
-            let frees = core::mem::take(&mut self.txn()?.pending_free);
+            let mut frees = core::mem::take(&mut self.txn()?.pending_free);
+            frees.sort_unstable();
             let mut changed = !allocs.is_empty() || !frees.is_empty();
             #[cfg(test)]
             self.test_check_full("settle");
@@ -104,9 +116,7 @@ impl<D: BlockDevice> Store<D> {
             // Frees (splits) first: every delta is keyed by the start of a
             // live piece, which is then the start of an extent item (applied before the split, a delta counted for both
             // pieces).
-            for (s, l) in frees {
-                self.apply_free(s, l)?;
-            }
+            self.apply_frees(&frees)?;
             let refs = core::mem::take(&mut self.txn()?.ref_delta);
             changed |= !refs.is_empty();
             for (start, d) in refs {

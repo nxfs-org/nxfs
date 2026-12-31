@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use nxfs::engine::format::MAX_NAME;
 use nxfs::engine::fs::{
     AtimeMode, Class, Cost, Durability, FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE,
-    INODE_COMPRESS, InodeItem, MAX_INLINE, MountOptions, RENAME_EXCHANGE, RENAME_NOREPLACE,
+    INODE_COMPRESS, InodeItem, MAX_INLINE, MountOptions, Piece, RENAME_EXCHANGE, RENAME_NOREPLACE,
     RENAME_WHITEOUT, S_IFDIR, S_IFMT, S_IFREG, SetAttr, XATTR_VALUE_MAX,
 };
 use nxfs::{BlockDevice, InodeRef, NxfsError, Volume};
@@ -344,6 +344,7 @@ const _: () = assert!(core::mem::size_of::<NxfsKAttr>() == 120);
 const _: () = assert!(core::mem::size_of::<NxfsKMountOpts>() == 24);
 const _: () = assert!(core::mem::size_of::<NxfsKSetAttr>() == 72);
 const _: () = assert!(core::mem::size_of::<NxfsKRun>() == 32);
+const _: () = assert!(core::mem::size_of::<Piece>() == 16);
 const _: () = assert!(core::mem::size_of::<NxfsKXattr>() == 4 * core::mem::size_of::<usize>());
 
 pub type NxfsKDirCb = Option<
@@ -2521,6 +2522,85 @@ pub unsafe extern "C" fn nxfs_k_write(
         let promised = flags & NXFS_K_WRITE_PROMISED != 0;
         match fs.volume.write_cached(target, off, data, &sa, promised) {
             Ok(item) => {
+                if !out.is_null() {
+                    // SAFETY: caller supplied a writable `NxfsKAttr` output pointer.
+                    unsafe { *out = attr(ino, &item) };
+                }
+                0
+            }
+            Err(err) => linux_errno(err),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+/// [`nxfs_k_write`] for `nr` pieces of the file, in ascending order, whose data is in
+/// `buf` one behind the other. Writes the first ones, at least one, as many as go
+/// together: all of these or none. `done` gets their number.
+///
+/// # Safety
+/// `fs` must be valid, `pieces` must address `nr` pieces and `buf` `len` readable
+/// bytes, and `done` must be writable; `times` and `out` may be null or valid.
+pub unsafe extern "C" fn nxfs_k_write_pieces(
+    fs: *mut NxfsK,
+    ino: u64,
+    pieces: *const Piece,
+    nr: u32,
+    buf: *const u8,
+    len: usize,
+    times: *const NxfsKSetAttr,
+    flags: u32,
+    sec: i64,
+    nsec: u32,
+    out: *mut NxfsKAttr,
+    done: *mut u32,
+) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(errno) => return errno,
+        };
+        let fs = match checked_mut(fs) {
+            Ok(fs) => fs,
+            Err(errno) => return errno,
+        };
+        let data = match checked_bytes(buf, len) {
+            Ok(data) => data,
+            Err(errno) => return errno,
+        };
+        let done = match checked_mut(done) {
+            Ok(done) => done,
+            Err(errno) => return errno,
+        };
+        if pieces.is_null()
+            || !pieces.is_aligned()
+            || nr == 0
+            || flags & !NXFS_K_WRITE_PROMISED != 0
+        {
+            return -EINVAL;
+        }
+        // SAFETY: the caller has `nr` pieces there, which nobody changes meanwhile.
+        let pieces = unsafe { core::slice::from_raw_parts(pieces, nr as usize) };
+        let sa = match checked_ref(times) {
+            Ok(times) if times.valid & !NXFS_K_ATTR_TIMES != 0 => return -EINVAL,
+            Ok(times) => set_attr(times),
+            Err(_) => SetAttr::default(),
+        };
+        if let Err(errno) = prepare_mutation(fs, sec, nsec) {
+            return errno;
+        }
+        let target = match fs.volume.inode_ref(ino) {
+            Ok(target) => target,
+            Err(err) => return linux_errno(err),
+        };
+        let promised = flags & NXFS_K_WRITE_PROMISED != 0;
+        let res = fs
+            .volume
+            .write_cached_pieces(target, pieces, data, &sa, promised);
+        match res {
+            Ok((item, n)) => {
+                *done = n as u32;
                 if !out.is_null() {
                     // SAFETY: caller supplied a writable `NxfsKAttr` output pointer.
                     unsafe { *out = attr(ino, &item) };

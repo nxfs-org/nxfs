@@ -76,7 +76,9 @@ struct nxfs_io {
 	spinlock_t lock;		/* the fields below */
 	struct list_head writes;	/* sent and not complete */
 	unsigned int blocks;		/* of these writes */
+	u64 sent;			/* number of the last one that was sent */
 	int error;			/* the first since the last flush */
+	int first_error;		/* the first of all */
 	wait_queue_head_t wait;
 	unsigned int max_blocks;
 };
@@ -96,6 +98,11 @@ int nxfs_io_write(struct nxfs_io *io, u64 start, size_t count,
 int nxfs_io_flush(struct nxfs_io *io);
 /* Wait for all writes. An error stays for the next flush. */
 void nxfs_io_wait(struct nxfs_io *io);
+/*
+ * Wait for the writes up to number @sent of @io->sent, but not for later ones. Needs
+ * no lock. Returns the first error that any write of this mount had.
+ */
+int nxfs_io_wait_sent(struct nxfs_io *io, u64 sent);
 int nxfs_io_discard(struct nxfs_io *io, u64 start, u64 count);
 /* Send what is still being collected. */
 void nxfs_io_send(struct nxfs_io *io);

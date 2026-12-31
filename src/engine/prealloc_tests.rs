@@ -481,7 +481,7 @@ fn random_unaligned_prealloc_operations_keep_the_volume_consistent() {
 }
 
 /// All runs of a file, as FIEMAP asks for them.
-fn runs(v: &Volume<MemoryDisk>, f: InodeRef) -> alloc::vec::Vec<FileRun> {
+fn runs(v: &mut Volume<MemoryDisk>, f: InodeRef) -> alloc::vec::Vec<FileRun> {
     let mut all = alloc::vec::Vec::new();
     let mut off = 0;
     while let Some(run) = v.next_run(f, off).unwrap() {
@@ -523,7 +523,7 @@ fn next_run_names_holes_prealloc_and_the_place_on_the_device() {
     v.fallocate(f, 0, 16 * B, 4 * B).unwrap();
     v.write_at(f, 40 * B, &vec![2; BLOCK + 100]).unwrap();
     v.sync().unwrap();
-    let all = runs(&v, f);
+    let all = runs(&mut v, f);
     let shape: alloc::vec::Vec<_> = all
         .iter()
         .map(|r| (r.start / B, r.len / B, r.unwritten, r.shared))
@@ -562,12 +562,12 @@ fn next_run_tells_shared_blocks_from_others() {
     // The middle only: what is shared is counted for the extent as a whole.
     assert_eq!(v.clone_range(f, 4 * B, g, 0, 8 * B).unwrap(), 8 * B);
     v.sync().unwrap();
-    let shape: alloc::vec::Vec<_> = runs(&v, f)
+    let shape: alloc::vec::Vec<_> = runs(&mut v, f)
         .iter()
         .map(|r| (r.start / B, r.len / B, r.shared))
         .collect();
     assert_eq!(shape, [(0, 16, true)]);
-    let other = runs(&v, g);
+    let other = runs(&mut v, g);
     assert!(other.iter().all(|r| r.shared));
     assert_eq!(
         other[0].device,
@@ -578,12 +578,12 @@ fn next_run_tells_shared_blocks_from_others() {
 
     v.unlink(root, b"g").unwrap();
     v.sync().unwrap();
-    assert!(runs(&v, f).iter().all(|r| !r.shared));
+    assert!(runs(&mut v, f).iter().all(|r| !r.shared));
     // A snapshot shares all that is older than it.
     v.snapshot(b"s", true).unwrap();
     v.write_at(f, 0, &data[..BLOCK]).unwrap();
     v.sync().unwrap();
-    let after = runs(&v, f);
+    let after = runs(&mut v, f);
     assert!(!after[0].shared && after[0].len == B);
     assert!(after[1..].iter().all(|r| r.shared));
     runs_hold_the_data(&mut v, f);
@@ -612,10 +612,64 @@ fn next_run_of_small_and_compressed_files() {
     v.set_compression(g, true).unwrap();
     v.write_at(g, 0, &vec![7; 64 * BLOCK]).unwrap();
     v.sync().unwrap();
-    let all = runs(&v, g);
+    let all = runs(&mut v, g);
     assert!(all.iter().all(|r| r.compressed && r.device.is_some()));
     assert_eq!(all.iter().map(|r| r.len).sum::<u64>(), 64 * B);
     // A place inside a compressed extent has no address: the whole extent.
     let mid = v.next_run(g, 5 * B).unwrap().unwrap();
     assert_eq!(mid, all[0]);
+}
+
+/// A truncate to the size that the file has frees what is preallocated behind the end,
+/// and a longer file keeps it.
+#[test]
+fn a_truncate_to_the_same_size_frees_preallocated_blocks_behind_it() {
+    let mut v = vol(4096, 1024);
+    let root = v.root().unwrap();
+    let f = v.create(root, b"f", 0o644).unwrap();
+    for size in [5 * B, 5 * B + 7, 0] {
+        v.truncate(f, 0).unwrap();
+        v.fallocate(f, FALLOC_KEEP_SIZE, 0, 10 * B).unwrap();
+        let data = vec![7; size as usize];
+        v.write_at(f, 0, &data).unwrap();
+        assert_eq!(v.getattr(f).unwrap().blocks, 10);
+        v.truncate(f, size).unwrap();
+        assert_eq!(v.getattr(f).unwrap().blocks, size.div_ceil(B), "{size}");
+        assert!(read(&mut v, f, 0, 11 * BLOCK) == data);
+        clean(&mut v);
+        v.fallocate(f, FALLOC_KEEP_SIZE, 6 * B, 4 * B).unwrap();
+        v.truncate(f, 8 * B).unwrap();
+        assert_eq!(v.getattr(f).unwrap().blocks, size.div_ceil(B) + 4);
+        clean(&mut v);
+    }
+}
+
+/// A truncate frees many extents later, step by step. Until then they are not shown.
+#[test]
+fn runs_that_a_truncate_has_cut_off_are_not_shown() {
+    for deleted in [false, true] {
+        let mut v = vol(8192, 1024);
+        let root = v.root().unwrap();
+        v.reclaim_on_request = true;
+        let f = v.create(root, b"f", 0o644).unwrap();
+        for k in 0..400 {
+            v.write_at(f, 2 * k * B, &[1; BLOCK]).unwrap();
+        }
+        if deleted {
+            v.open(f).unwrap();
+            v.unlink(root, b"f").unwrap();
+        }
+        v.truncate(f, 0).unwrap();
+        assert!(v.getattr(f).unwrap().blocks > 0, "nothing is left to free");
+        assert_eq!(v.next_run(f, 0).unwrap(), None);
+        v.write_at(f, 3 * B, &[2; BLOCK]).unwrap();
+        let run = v.next_run(f, 0).unwrap().unwrap();
+        assert_eq!((run.start, run.len), (3 * B, B));
+        assert_eq!(v.next_run(f, 4 * B).unwrap(), None);
+        // What is reserved behind the end is the file's.
+        v.fallocate(f, FALLOC_KEEP_SIZE, 10 * B, B).unwrap();
+        let run = v.next_run(f, 4 * B).unwrap().unwrap();
+        assert_eq!((run.start, run.len, run.unwritten), (10 * B, B, true));
+        assert_eq!(v.next_run(f, 11 * B).unwrap(), None);
+    }
 }

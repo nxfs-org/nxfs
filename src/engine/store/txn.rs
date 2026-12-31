@@ -45,6 +45,7 @@ impl<D: BlockDevice> Store<D> {
             meta_cursor: self.meta_cursor,
             data_cursor: self.data_cursor,
             new_chunks: Vec::new(),
+            known: Default::default(),
             undo: None,
         });
         // Readers take `&self` and do not record roots in the transaction:

@@ -330,7 +330,7 @@ impl<D: BlockDevice> Volume<D> {
     /// that ends behind `off`, preallocated space behind the end of the file too.
     /// `None`: only holes follow. Space that a batch still changes counts as at
     /// the last commit.
-    pub fn next_run(&self, r: InodeRef, off: u64) -> Result<Option<FileRun>> {
+    pub fn next_run(&mut self, r: InodeRef, off: u64) -> Result<Option<FileRun>> {
         let i = self.checked(r)?;
         if i.mode & S_IFMT != S_IFREG {
             return Err(NxfsError::Invalid);
@@ -361,6 +361,16 @@ impl<D: BlockDevice> Volume<D> {
             if !e.is_mapped() {
                 fb = end; // lost: it has no place
                 continue;
+            }
+            // Behind the end: what a truncate has not freed yet is not the file's.
+            if fb >= i.size.div_ceil(BLOCK as u64) {
+                if self.has_marked_tail(r.ino, &i)? {
+                    return Ok(None);
+                }
+                if i.nlink == 0 && e.kind != EXT_PREALLOC {
+                    fb = end;
+                    continue;
+                }
             }
             let compressed = e.compression != 0;
             let (from, skip) = if compressed { (s, 0) } else { (fb, fb - s) };

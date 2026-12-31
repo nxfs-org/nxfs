@@ -80,13 +80,21 @@ up completely.
 `O_SYNC`, `sync` mounts and `IOCB_DSYNC` write back and `fsync` after the copy.
 `O_DIRECT` goes through the page cache as well, because copy-on-write and
 checksums need pages that do not change meanwhile. A write then waits for its
-writeback, returns its error, and drops the pages (`nxfs_write_through()`); it is
-durable after `fsync`, as with other filesystems.
+writeback and for all writes to the device that were sent until then
+(`nxfs_io_wait_sent()`), returns their error, and drops the pages
+(`nxfs_write_through()`). It is durable after `fsync`, as with other filesystems.
+Without `O_DIRECT` only the commit waits for the device: an error of the device
+then ends the mount (section 7), and the next `fsync` reports it.
 
 ### 4.2 Writeback
 
-`nxfs_writepages()` collects pages that follow each other into runs of up to
-1 MiB, *copies* them, and gives each run to the core as one `nxfs_k_write()`.
+`nxfs_writepages()` collects pages into runs of up to 1 MiB, *copies* them, and
+gives each run to the core. The pages of a run are in ascending order, but need
+not follow each other: those that do are one piece. `nxfs_k_write_pieces()` writes
+as many pieces in one transaction as it can, up to 64, to blocks that follow each
+other on the device. This is what makes random writes fast. It takes only pieces
+of whole blocks inside the file, and none that replace preallocated blocks or that
+would be compressed; the others are written one by one, as by `nxfs_k_write()`.
 
 - The copy is why a page may be stored to again at once: no task waits for stable
   pages. The promise moves from the folio to the run, under the folio lock, so
@@ -119,9 +127,14 @@ delayed would wipe what another thread has stored behind a longer end.
 
 ### 4.4 A new size
 
+A crash must not leave a file whose size is there and whose data is not. The size of
+the core moves with the data, but `truncate`, `fallocate` and a clone set it at once.
+Therefore they first write the pages between the size of the core and the new size
+(`nxfs_data_before_size()`), before they take any lock that writeback needs.
+
 `nxfs_setattr()` with a size: `invalidate_lock` and `wb_sem` exclusively, then
 the core, then `truncate_setsize()`. The core frees the end of a large file in
-steps, after the call. Closing a file that was cut to zero starts its writeback,
+steps, after the call; `FIEMAP` does not show what is left. Closing a file that was cut to zero starts its writeback,
 and a rename over a file waits for the data of the new one, and fails if that
 could not be written. So programs that replace a file without `fsync` do not
 leave an empty one.

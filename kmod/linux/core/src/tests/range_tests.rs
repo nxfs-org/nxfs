@@ -126,6 +126,35 @@ impl Mount {
         }
     }
 
+    /// The result and how many of the pieces were written.
+    fn write_pieces(&mut self, ino: u64, pieces: &[Piece], data: &[u8]) -> (i32, u32, NxfsKAttr) {
+        let t = self.tick();
+        let times = NxfsKSetAttr {
+            valid: NXFS_K_ATTR_MTIME | NXFS_K_ATTR_CTIME,
+            mtime_sec: t,
+            ctime_sec: t,
+            ..NxfsKSetAttr::default()
+        };
+        let (mut a, mut done) = (NxfsKAttr::default(), 0);
+        let rc = unsafe {
+            nxfs_k_write_pieces(
+                self.fs,
+                ino,
+                pieces.as_ptr(),
+                pieces.len() as u32,
+                data.as_ptr(),
+                data.len(),
+                &times,
+                0,
+                t,
+                0,
+                &mut a,
+                &mut done,
+            )
+        };
+        (rc, done, a)
+    }
+
     fn read_all(&self, ino: u64) -> Vec<u8> {
         let a = self.getattr(ino);
         let mut buf = alloc::vec![0u8; a.size as usize];
@@ -585,6 +614,17 @@ fn range_ops_fit_kernel_stack_budgets() {
                 Ok(None) => 1,
                 Err(e) => e,
             });
+            measure("pieces", &mut || {
+                let at = |k: usize| Piece {
+                    off: (2 * k * PAGE) as u64,
+                    len: PAGE as u64,
+                };
+                let pieces: Vec<Piece> = (0..16).map(at).collect();
+                match m.write_pieces(src, &pieces, &pat[..16 * PAGE]) {
+                    (0, done, _) => (done != 16) as i32,
+                    (rc, ..) => rc,
+                }
+            });
             measure("clone", &mut || {
                 m.clone_range(src, 0, dst, 0, (32 * PAGE) as u64).0
             });
@@ -666,7 +706,7 @@ fn compression_is_a_flag_of_regular_files() {
     let mut m = Mount::new(formatted_disk(8192), 0);
     let f = m.create(b"f");
     let data = alloc::vec![0x5c; 64 * PAGE];
-    let mut set = |m: &mut Mount, ino, on| {
+    let set = |m: &mut Mount, ino, on| {
         let mut a = NxfsKAttr::default();
         let t = m.tick();
         let rc = unsafe { nxfs_k_set_compression(m.fs, ino, on, t, 0, &mut a) };
@@ -685,4 +725,51 @@ fn compression_is_a_flag_of_regular_files() {
     let root = m.root;
     assert_eq!(set(&mut m, root, true).0, -EINVAL);
     assert_eq!(set(&mut m, 999_999, true).0, -ENOENT);
+}
+
+/// Pages of a file that do not follow each other, in as few calls as they allow.
+#[test]
+fn scattered_pages_are_written_together() {
+    reset_write_hook();
+    let mut m = Mount::new(formatted_disk(16384), 0);
+    let f = m.create(b"f");
+    let mut file = alloc::vec![1; 300 * PAGE + 50];
+    assert_eq!(m.write(f, 0, &file[..200 * PAGE]), 0);
+    assert_eq!(m.write(f, 200 * PAGE as u64, &file[200 * PAGE..]), 0);
+    // 100 pages, and the end of the file.
+    let mut pieces: Vec<Piece> = (0..100)
+        .map(|k| Piece {
+            off: (3 * k * PAGE) as u64,
+            len: PAGE as u64,
+        })
+        .collect();
+    pieces.push(Piece {
+        off: 300 * PAGE as u64,
+        len: 50,
+    });
+    let data: Vec<u8> = (0..100 * PAGE + 50).map(|k| (k / 100) as u8).collect();
+    let (mut first, mut from, mut calls) = (0, 0, 0);
+    while first < pieces.len() {
+        let (rc, done, a) = m.write_pieces(f, &pieces[first..], &data[from..]);
+        assert_eq!((rc, a.size), (0, file.len() as u64));
+        assert!(done > 0);
+        for p in &pieces[first..first + done as usize] {
+            let (off, len) = (p.off as usize, p.len as usize);
+            file[off..off + len].copy_from_slice(&data[from..from + len]);
+            from += len;
+        }
+        assert!(m.read_all(f) == file);
+        first += done as usize;
+        calls += 1;
+    }
+    assert!(calls <= 3, "{calls}");
+
+    assert_eq!(m.write_pieces(f, &[], &data).0, -EINVAL);
+    assert_eq!(m.write_pieces(f, &pieces, &data[..PAGE - 1]).0, -EINVAL);
+    assert_eq!(m.write_pieces(1 << 40, &pieces, &data).0, -ENOENT);
+    assert!(m.read_all(f) == file);
+    m.umount_clean();
+    let again = Mount::new(m.disk(), 0);
+    let a = lookup(again.fs, again.root, b"f");
+    assert!(again.read_all(a.ino) == file);
 }
