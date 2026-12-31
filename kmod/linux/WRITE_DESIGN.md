@@ -31,7 +31,7 @@ Per mount (`struct nxfs_sb_info`):
 | `times_short` | The last commit did not make room for access times. |
 | `wb_reserve`, `wb_reserve_lock` | A writeback run of 128 KiB for when there is no memory. |
 | `wq`, `commit_work` | One worker with a fresh stack; the periodic commit. |
-| `stack_wq` | Reading calls, I/O and allocations for tasks that have little stack left (section 8). |
+| `call_wq`, `stack_wq` | For tasks that have little stack left: reading calls; I/O and allocations of the core (section 8). |
 | `gone`, `gone_work` | The device was removed: every call fails, and the core is shut down. |
 | `shrinker`, `cache_nodes` | Per-mount shrinker for clean tree nodes, and their last count. |
 
@@ -305,14 +305,15 @@ writes and flushes.
     (`NXFS_CALL_STACK`) and the task is not in memory reclaim; otherwise on the
     worker.
   - A reading call can come from a page fault deep inside another subsystem. It
-    needs 10.5 KiB (`NXFS_READ_STACK`), and moves to the workqueue `stack_wq` of
+    needs 10.5 KiB (`NXFS_READ_STACK`), and moves to the workqueue `call_wq` of
     the mount if they are not there.
   - What the core calls has no such bound: the block layer with the driver of the
     device, and memory reclaim. If the core has left less than 5 KiB
-    (`NXFS_IO_STACK`), I/O and allocations go to `stack_wq`, too, and the core waits.
+    (`NXFS_IO_STACK`), I/O and allocations go to `stack_wq`, and the core waits.
     That takes up to 1.9 KiB, which the script counts. What runs there waits for
     nothing of this mount but writes that are on their way. Each mount has its own
-    queue, because a mount on a loop device can wait for the one that has its file.
+    two queues, because a mount on a loop device can wait for the one that has its file,
+    and a reading call can wait for its own I/O.
   - Workers take over `PF_MEMALLOC_NOFS` and `PF_MEMALLOC_NOIO` from the caller.
   - The script also refuses a function that takes more than 3 KiB, one that calls
     itself, also through others, and is not known to stop, and a sort of the standard

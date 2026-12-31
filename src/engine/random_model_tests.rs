@@ -472,7 +472,14 @@ impl<D: BlockDevice> ModelVolume<D> {
             }
             (29, _) => {
                 let count = 1 + self.rng.below(64) as usize;
-                self.volume.discard_pending(count);
+                if self.rng.below(2) == 0 {
+                    self.volume.discard_pending(count);
+                } else {
+                    let from = self.rng.below(self.volume.statfs().0);
+                    let min = self.rng.below(8);
+                    let r = self.volume.trim(from, u64::MAX, min).map(|_| ());
+                    self.expect_ok(r, true);
+                }
             }
             (30, Some(f)) => {
                 let r = self.volume.fsync(f);

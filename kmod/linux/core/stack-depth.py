@@ -40,6 +40,11 @@ ROUNDS = {
     "::clone_subtree": 12,           # a map of 6^12 entries
 }
 
+# Functions with a call that nothing in the object explains, and what it may take: they wipe
+# a block, ask for random bytes, or give a name to nxfs_collect_dir.
+KEPT = ("drop_glue::<nxfs::engine::fs::Volume<", "::readdir_visit_shared<", "::finish_mount", "::remount$")
+KEPT_BYTES = 512
+
 
 def main():
     obj = sys.argv[1]
@@ -63,7 +68,9 @@ def main():
         if re.search(r"\b(call|jmp)q? +\*", line):
             print("a call without a thunk:", cur, line.strip())
             unknown = True
-        if (m := re.search(r"\b(call|jmp)q? +[0-9a-f]+ <([^>+]+)>", line)) and (m[1] == "call" or m[2] != cur):
+        # Within a section there is no relocation. (One that is still open looks like a
+        # place in the function itself.)
+        if (m := re.search(r"\b(call|j[a-z]+?)q? +[0-9a-f]+ <([^>+]+)(\+0x[0-9a-f]+)?>", line)) and (m[2] != cur or m[1] == "call" and not m[3]):
             calls[cur].add(m[2])
         if m := re.search(r"R_X86_64_\w+\s+(\S+?)([-+]0x[0-9a-f]+)?$", line):
             to = m[1]
@@ -81,8 +88,11 @@ def main():
             sec = m[1]
         elif sec and not sec.startswith((".text", ".debug", ".eh_frame")):
             f = line.split()
-            if len(f) >= 5 and f[4].startswith(".text."):
-                tables[sec].add(f[4][6:])
+            if len(f) >= 5 and f[4] == ".text":
+                print("a table names a place in .text, not a function:", sec)
+                unknown = True
+            if len(f) >= 5:
+                tables[sec].add(f[4].removeprefix(".text."))
     symsec = {}
     secname = {}
     for line in subprocess.run(["readelf", "-SW", obj], check=True, capture_output=True, text=True).stdout.splitlines():
@@ -115,6 +125,14 @@ def main():
                 extra[g] |= to
     for g, to in extra.items():
         graph[g] |= to
+    # Nobody here says what these call: a function that is kept in the volume, or one of
+    # the shim. Each of them was looked at; it takes less than what KEPT allows.
+    for f in indirect & frame.keys() - extra.keys():
+        n = subprocess.run(["c++filt", f], capture_output=True, text=True).stdout.strip()
+        if not any(k in re.sub(r"\[[0-9a-f]{12,16}\]", "", n) + "$" for k in KEPT):
+            print("calls something unknown:", n[:200])
+            unknown = True
+        frame[f] += KEPT_BYTES
 
     names = subprocess.run(["c++filt"], input="\n".join(frame), capture_output=True, text=True).stdout.splitlines()
     name = {f: re.sub(r"\[[0-9a-f]{12,16}\]", "", n) for f, n in zip(frame, names)}

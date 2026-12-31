@@ -25,7 +25,7 @@ that must be met before the module can leave preview status.
 
 The tests that do not apply require features that NXFS does not have, mainly quotas,
 encryption through `fscrypt`, `FIDEDUPERANGE`, `COLLAPSE_RANGE`, `INSERT_RANGE`, exchange
-of file ranges, `FITRIM`, NFS export, ID-mapped mounts, and other block sizes than 4 KiB,
+of file ranges, NFS export, ID-mapped mounts, and other block sizes than 4 KiB,
 or programs and devices that the virtual machine does not have.
 
 ## Features

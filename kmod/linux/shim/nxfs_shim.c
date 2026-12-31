@@ -69,6 +69,7 @@ static_assert(NXFS_K_FALLOC_ZERO_RANGE == FALLOC_FL_ZERO_RANGE);
 #define NXFS_DEFAULT_COMMIT_SECS	5U
 #define NXFS_MAX_COMMIT_SECS		3600U
 #define NXFS_DEFAULT_MAX_DIRTY_NODES	2048U
+#define NXFS_TRIM_MAX_MINLEN		((u64)SZ_1G)	/* the largest block group */
 #define NXFS_MAX_INIT_XATTRS		16U
 #define NXFS_RECLAIM_BUDGET		16ULL
 /* Of these, the larger ones that come one after the other. */
@@ -260,10 +261,12 @@ struct nxfs_sb_info {
 	struct delayed_work commit_work;
 	struct work_struct gone_work;
 	/*
-	 * Reading calls, I/O and allocations for tasks with little stack left.
-	 * One for each mount: a mount on a loop device can wait for the mount
-	 * that has its file, and must not take the rescuer from it.
+	 * For tasks with little stack left: reading calls, and what the core
+	 * asks for (I/O and allocations). For each mount: a mount on a loop
+	 * device can wait for the mount that has its file, and must not take
+	 * the rescuer from it.
 	 */
+	struct workqueue_struct *call_wq;
 	struct workqueue_struct *stack_wq;
 
 	/* Shrinker for clean tree nodes in the core cache. */
@@ -1009,7 +1012,7 @@ bool nxfs_c_try(void *dev, void (*f)(void *data), void *data)
 	INIT_WORK_ONSTACK(&w.work, nxfs_try_work_fn);
 	init_completion(&w.done);
 	w.flags = nxfs_task_limits() | PF_MEMALLOC_NOFS;
-	queue_work(sbi->stack_wq, &w.work);
+	queue_work(sbi->call_wq, &w.work);
 	wait_for_completion(&w.done);
 	destroy_work_on_stack(&w.work);
 	return w.panicked;
@@ -1214,8 +1217,7 @@ int nxfs_c_discard(void *dev, u64 start, u64 count)
 		return -EROFS;
 	if (WARN_ON_ONCE(!nxfs_core_call()->changing))
 		return -EINVAL;
-	if (!count || !sbi->discard ||
-	    !bdev_max_discard_sectors(sbi->sb->s_bdev))
+	if (!count || !bdev_max_discard_sectors(sbi->sb->s_bdev))
 		return 0;
 	return nxfs_do_io(sbi, NXFS_IO_DISCARD, start, count, NULL, 0);
 }
@@ -5235,6 +5237,19 @@ static int nxfs_shutdown(struct super_block *sb, u32 how)
 	return ret;
 }
 
+static void nxfs_destroy_queues(struct nxfs_sb_info *sbi)
+{
+	if (sbi->wq)
+		destroy_workqueue(sbi->wq);
+	if (sbi->call_wq)
+		destroy_workqueue(sbi->call_wq);
+	if (sbi->stack_wq)
+		destroy_workqueue(sbi->stack_wq);
+	sbi->wq = NULL;
+	sbi->call_wq = NULL;
+	sbi->stack_wq = NULL;
+}
+
 static void nxfs_gone_work_fn(struct work_struct *work)
 {
 	struct nxfs_sb_info *sbi = container_of(work, struct nxfs_sb_info,
@@ -5261,6 +5276,70 @@ static void nxfs_device_gone(struct super_block *sb)
 	queue_work(sbi->wq, &sbi->gone_work);
 }
 
+struct nxfs_trim_args {
+	u64 from, to, min;
+	u64 blocks;		/* of this step */
+};
+
+static int nxfs_do_trim(struct nxfs_sb_info *sbi, void *opaque)
+{
+	struct nxfs_trim_args *a = opaque;
+
+	return nxfs_k_trim(sbi->core, a->from, a->to, a->min, &a->from,
+			   &a->blocks);
+}
+
+/*
+ * Tell the device about all free blocks, for fstrim(8). In steps, so that other
+ * calls and a freeze can get in between.
+ */
+static int nxfs_trim(struct super_block *sb, struct fstrim_range __user *arg)
+{
+	struct nxfs_sb_info *sbi = nxfs_sbi(sb);
+	struct nxfs_trim_args a;
+	struct fstrim_range r;
+	struct nxfs_k_statfs stat;
+	u64 size, done = 0;
+	int ret;
+
+	ret = nxfs_check_writable(sb);
+	if (ret)
+		return ret;
+	if (!bdev_max_discard_sectors(sb->s_bdev))
+		return -EOPNOTSUPP;
+	if (copy_from_user(&r, arg, sizeof(r)))
+		return -EFAULT;
+	nxfs_lock(sbi);
+	ret = nxfs_k_statfs(sbi->core, &stat);
+	nxfs_unlock(sbi);
+	if (ret)
+		return ret;
+	size = stat.total_blocks * NXFS_K_BLOCK_SIZE;
+	r.minlen = max_t(u64, r.minlen, bdev_discard_granularity(sb->s_bdev));
+	if (r.start >= size || r.len < NXFS_K_BLOCK_SIZE ||
+	    r.minlen > NXFS_TRIM_MAX_MINLEN)
+		return -EINVAL;
+	r.len = min(r.len, size - r.start);
+	a.from = DIV_ROUND_UP_ULL(r.start, NXFS_K_BLOCK_SIZE);
+	a.to = div_u64(r.start + r.len, NXFS_K_BLOCK_SIZE);
+	a.min = DIV_ROUND_UP_ULL(r.minlen, NXFS_K_BLOCK_SIZE);
+	while (a.from < a.to) {
+		sb_start_write(sb);
+		ret = nxfs_check_writable(sb);
+		if (!ret)
+			ret = nxfs_run_changing(sbi, nxfs_do_trim, &a);
+		sb_end_write(sb);
+		if (ret)
+			return ret;
+		done += a.blocks;
+		if (fatal_signal_pending(current))
+			return -EINTR;
+		cond_resched();
+	}
+	r.len = done * NXFS_K_BLOCK_SIZE;
+	return copy_to_user(arg, &r, sizeof(r)) ? -EFAULT : 0;
+}
+
 static long nxfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 {
 	struct super_block *sb = file_inode(file)->i_sb;
@@ -5273,6 +5352,10 @@ static long nxfs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (get_user(how, (u32 __user *)arg))
 			return -EFAULT;
 		return nxfs_shutdown(sb, how);
+	case FITRIM:
+		if (!capable(CAP_SYS_ADMIN))
+			return -EPERM;
+		return nxfs_trim(sb, (struct fstrim_range __user *)arg);
 	default:
 		return -ENOTTY;
 	}
@@ -5446,10 +5529,7 @@ static void nxfs_put_super(struct super_block *sb)
 			memalloc_nofs_restore(nofs_flags);
 		}
 	}
-	if (sbi->wq)
-		destroy_workqueue(sbi->wq);
-	if (sbi->stack_wq)
-		destroy_workqueue(sbi->stack_wq);
+	nxfs_destroy_queues(sbi);
 	WARN_ON_ONCE(sbi->space.pages || sbi->space.calls);
 	if (atomic_read(&sbi->aborted))
 		nxfs_io_drop(&sbi->io);
@@ -5604,7 +5684,7 @@ static int nxfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 }
 
 static void nxfs_build_core_opts(struct nxfs_k_mount_opts *kopts,
-				 bool rdonly, bool sync_mount,
+				 bool rdonly, bool sync_mount, bool discard,
 				 bool nodiratime, const struct timespec64 *ts)
 {
 	memset(kopts, 0, sizeof(*kopts));
@@ -5623,6 +5703,8 @@ static void nxfs_build_core_opts(struct nxfs_k_mount_opts *kopts,
 	}
 	if (nodiratime)
 		kopts->flags |= NXFS_K_MNT_NODIRATIME;
+	if (discard)
+		kopts->flags |= NXFS_K_MNT_DISCARD;
 	kopts->max_dirty_nodes = NXFS_DEFAULT_MAX_DIRTY_NODES;
 	kopts->cache_mib = clamp(totalram_pages() >> (20 - PAGE_SHIFT + 6),
 				 NXFS_CACHE_MIN_MIB, NXFS_CACHE_MAX_MIB);
@@ -5760,16 +5842,16 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	 */
 	sbi->wq = alloc_workqueue("nxfs-%s", WQ_MEM_RECLAIM | WQ_UNBOUND, 1,
 				  sb->s_id);
-	if (!sbi->wq) {
-		ret = -ENOMEM;
-		goto out_free;
-	}
-	/* (What runs on the other one waits for this one.) */
+	/*
+	 * What runs on the first two may wait for the last one. In one queue
+	 * its only rescuer could wait for itself when memory is short.
+	 */
+	sbi->call_wq = alloc_workqueue("nxfs-call-%s", WQ_MEM_RECLAIM |
+				       WQ_UNBOUND | WQ_HIGHPRI, 0, sb->s_id);
 	sbi->stack_wq = alloc_workqueue("nxfs-stack-%s", WQ_MEM_RECLAIM |
 					WQ_UNBOUND | WQ_HIGHPRI, 0, sb->s_id);
-	if (!sbi->stack_wq) {
-		destroy_workqueue(sbi->wq);
-		sbi->wq = NULL;
+	if (!sbi->wq || !sbi->call_wq || !sbi->stack_wq) {
+		nxfs_destroy_queues(sbi);
 		ret = -ENOMEM;
 		goto out_free;
 	}
@@ -5777,7 +5859,7 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	ktime_get_coarse_real_ts64(&ts);
 	margs->blocks = blocks;
-	nxfs_build_core_opts(&margs->kopts, rdonly, sync_mount,
+	nxfs_build_core_opts(&margs->kopts, rdonly, sync_mount, ctx->discard,
 			     sbi->nodiratime, &ts);
 
 	/* Mounts are rare, and need the most stack of all. */
@@ -5833,10 +5915,7 @@ out_core:
 		memalloc_nofs_restore(nofs_flags);
 	}
 	nxfs_io_drop(&sbi->io);
-	destroy_workqueue(sbi->wq);
-	sbi->wq = NULL;
-	destroy_workqueue(sbi->stack_wq);
-	sbi->stack_wq = NULL;
+	nxfs_destroy_queues(sbi);
 out_free:
 	nxfs_io_exit(&sbi->io);
 	nxfs_wb_run_free(sbi->wb_reserve);
@@ -5865,6 +5944,13 @@ static int nxfs_do_remount(struct nxfs_sb_info *sbi, void *opaque)
 	/* After a panic it takes no calls, and is read-only already. */
 	if (a->want_ro && nxfs_k_is_dead(sbi->core))
 		return 0;
+	/* gone_work may not have run yet: nothing can be written any more. */
+	if (a->want_ro && prev_writable && READ_ONCE(sbi->gone)) {
+		struct nxfs_shutdown_args args = { .commit = false };
+
+		ktime_get_coarse_real_ts64(&args.ts);
+		nxfs_do_shutdown(sbi, &args);
+	}
 	if (!a->want_ro)
 		WRITE_ONCE(sbi->writable, true);
 	ret = nxfs_k_remount(sbi->core, &a->kopts);
@@ -5915,7 +6001,7 @@ static int nxfs_reconfigure(struct fs_context *fc)
 
 	ktime_get_coarse_real_ts64(&ts);
 	args.want_ro = want_ro;
-	nxfs_build_core_opts(&args.kopts, want_ro, want_sync,
+	nxfs_build_core_opts(&args.kopts, want_ro, want_sync, ctx->discard,
 			     want_nodiratime, &ts);
 	ret = nxfs_run_on_worker(sbi, nxfs_do_remount, &args, 0, 0);
 	if (ret)

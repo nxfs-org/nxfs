@@ -285,6 +285,26 @@ impl<D: BlockDevice> Volume<D> {
         self.store.discard_pending(ranges)
     }
 
+    /// Tell the device about all free blocks of `[from, to)`, in runs of at least `min`
+    /// blocks, whatever `MountOptions::discards` says. What the last commits have freed is
+    /// left out. One call does a limited part of it and returns where the next one has to
+    /// go on (`to` or more: nothing is left), and the number of blocks. Commits nothing.
+    pub fn trim(&mut self, from: u64, to: u64, min: u64) -> Result<(u64, u64)> {
+        if self.changes_lost() {
+            return Err(NxfsError::Io);
+        }
+        self.store.trim(from, to, min)
+    }
+
+    /// Whether commits tell the device about blocks that they free.
+    pub fn set_discards(&mut self, discards: Discards) {
+        self.store.discards = discards;
+        if discards == Discards::Never {
+            // Nothing has to wait any more.
+            self.store.use_held_back(false);
+        }
+    }
+
     /// Select the durability mode. Switching commits any running batch.
     pub fn set_durability(&mut self, d: Durability) -> Result<()> {
         if let Durability::Batched { max_dirty_nodes } = d

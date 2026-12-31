@@ -27,6 +27,8 @@ pub enum WhyReadOnly {
     /// The volume has grown, and the list of its old sizes is damaged: nobody knows which
     /// blocks must stay as they are.
     OldSizesDamaged,
+    /// The groups of blocks cannot be read, so nobody knows which blocks are free.
+    GroupsUnread,
     /// Members of the pool are missing: there is no place for metadata where all
     /// members are. The option `degraded` allows to write.
     MembersMissing,
@@ -78,6 +80,9 @@ impl core::fmt::Display for WhyReadOnly {
             }
             Self::OldSizesDamaged => {
                 f.write_str("the list of the sizes that it had before is damaged")
+            }
+            Self::GroupsUnread => {
+                f.write_str("the list of its groups of blocks is damaged or cannot be read")
             }
             Self::MembersMissing => {
                 f.write_str("members are missing (it can be written with the option `degraded`)")

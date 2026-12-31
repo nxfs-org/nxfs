@@ -374,6 +374,51 @@ fn a_shutdown_keeps_or_drops_the_open_batch() {
     }
 }
 
+/// Without the mount option no commit tells the device anything. A trim does, in both cases.
+#[test]
+fn discards_follow_the_mount_option_and_trim_works_without_it() {
+    let calls = || WRITE_HOOK.with(|s| core::mem::take(&mut s.borrow_mut().discard_calls));
+    reset_write_hook();
+    let mut m = Mount::new(4096);
+    let mut told = [0; 3];
+    let flags = [0, NXFS_K_MNT_DISCARD, 0];
+    for (round, more) in flags.into_iter().enumerate() {
+        let t = m.tick();
+        let opts = rw_opts(NXFS_K_MNT_DEFER_RECLAIM | more, t, 0);
+        assert_eq!(unsafe { nxfs_k_remount(m.fs, &opts) }, 0);
+        for i in 0..12 {
+            let t = m.tick();
+            m.create(format!("{round}-{i}").as_bytes()).unwrap();
+            assert_eq!(unsafe { nxfs_k_commit_batch(m.fs, t, 0) }, 0);
+        }
+        told[round] = calls();
+    }
+    assert!(told[0] == 0 && told[1] > 0 && told[2] == 0, "{told:?}");
+
+    let (mut at, mut all) = (0, 0);
+    while at < 4096 {
+        let (mut next, mut blocks) = (0, 0);
+        let rc = unsafe { nxfs_k_trim(m.fs, at, 4096, 1, &mut next, &mut blocks) };
+        assert_eq!(rc, 0);
+        assert!(next > at);
+        (at, all) = (next, all + blocks);
+    }
+    assert!(calls() > 0 && all > 2000 && all < 4096, "{all}");
+    m.remount();
+    assert!(m.exists(b"0-0") && m.exists(b"2-11"));
+
+    let (mut next, mut blocks) = (0, 0);
+    WRITE_HOOK.with(|s| s.borrow_mut().fail_discard_err = Some(-5));
+    let rc = unsafe { nxfs_k_trim(m.fs, 0, 4096, 1, &mut next, &mut blocks) };
+    assert_eq!(rc, -EIO);
+    reset_write_hook();
+    // (The device refused a hint: nothing is wrong with the volume.)
+    m.create(b"after").unwrap();
+    assert_eq!(unsafe { nxfs_k_shut_down(m.fs, false, 40_000, 0) }, 0);
+    let rc = unsafe { nxfs_k_trim(m.fs, 0, 4096, 1, &mut next, &mut blocks) };
+    assert_eq!(rc, -EIO);
+}
+
 /// `remount,rw` of a mount that is writable already works with changes that are
 /// not committed yet, and `remount,ro` commits them.
 #[test]

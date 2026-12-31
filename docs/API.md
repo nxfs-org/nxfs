@@ -153,7 +153,8 @@ excludes this work from the mount. With `MountOptions::reclaim_on_request`, only
 are exempt, as is a file that grows again before its last truncate has completed.)
 
 **Freed blocks are reported to the device** (`BlockDevice::discard`) during a later commit, and the
-committing caller waits for this. With `MountOptions::discards` set to `OnRequest`, only `discard_pending(ranges)`
+committing caller waits for this. `trim(from, to, min)` reports all free blocks, whatever the option says.
+With `MountOptions::discards` set to `OnRequest`, only `discard_pending(ranges)`
 reports them. At most 16,384 runs, and at most one eighth of the free space, are held back for this purpose; any further
 blocks are reused without being reported.
 

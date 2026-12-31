@@ -150,6 +150,8 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 - Replacing a file by renaming a new one over it: the data of the new file is
   written before the rename, so that programs that do not call `fsync` do not
   leave an empty file after a crash.
+- `fstrim` (`FITRIM`), which reports all free blocks to the device. Blocks that one of
+  the last commits still needs are left out.
 - The shutdown call of Linux (`EXT4_IOC_SHUTDOWN`, `XFS_IOC_GOINGDOWN`), for the
   administrator: with everything written, with the open transaction committed, or
   immediately. The mount then behaves as after a failed commit.

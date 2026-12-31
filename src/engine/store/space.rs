@@ -4,6 +4,11 @@
 use super::*;
 use crate::format::node::{ENCRYPTED_NODE_MAGIC, HeadRef};
 
+/// The range that begins first; what is before `s` does not count.
+fn first_of<const N: usize>(s: u64, ranges: [Option<(u64, u64)>; N]) -> Option<(u64, u64)> {
+    ranges.into_iter().flatten().min_by_key(|r| r.0.max(s))
+}
+
 impl<D: BlockDevice> Store<D> {
     /// Allocate a run of up to `want` blocks (at least `min`), preferring
     /// `hint`. Returns (start, len).
@@ -129,7 +134,7 @@ impl<D: BlockDevice> Store<D> {
                         at = b;
                         continue;
                     }
-                    let blocked = self.first_blocked(mode, partitioned, s, run_end)?;
+                    let blocked = self.first_blocked(mode, partitioned, s, run_end);
                     // [s, gap_end) is allocatable; the next candidate
                     // starts after the blocking range (always > s).
                     let (gap_end, skip_to) = match blocked {
@@ -159,33 +164,75 @@ impl<D: BlockDevice> Store<D> {
     /// The first range of [s, e), free in the bitmaps, that cannot be handed out now.
     /// (In a function of its own: the stack of the search is that of each commit.)
     #[inline(never)]
-    fn first_blocked(
-        &self,
-        mode: usize,
-        partitioned: bool,
-        s: u64,
-        e: u64,
-    ) -> Result<Option<(u64, u64)>> {
-        let t = self.txn.as_ref().ok_or(NxfsError::Invalid)?;
-        let mut first = None;
-        let mut add = |r: Option<(u64, u64)>| {
-            if let Some((a, b)) = r
-                && first.is_none_or(|(f, _): (u64, u64)| a.max(s) < f.max(s))
-            {
-                first = Some((a, b));
-            }
+    fn first_blocked(&self, mode: usize, partitioned: bool, s: u64, e: u64) -> Option<(u64, u64)> {
+        let region = match self.locality_exclusion(mode) {
+            Some((a, b)) if partitioned && a < e && b > s => Some((a.max(s), b.min(e))),
+            _ => None,
         };
-        add(t.allocated.first_overlap(s, e));
-        add(t.pinned.first_overlap(s, e));
-        add(self.deferred_all.first_overlap(s, e));
-        if let Some(pin) = self.check_pin.as_ref() {
-            add(pin.held.first_overlap(s, e));
+        let zone = self.zones.excl[mode].first_overlap(s, e);
+        first_of(s, [self.first_held(s, e), region, zone])
+    }
+
+    /// The first range of [s, e), free in the bitmaps, that something else needs: the
+    /// running transaction, an older commit, or a check.
+    fn first_held(&self, s: u64, e: u64) -> Option<(u64, u64)> {
+        let t = self.txn.as_ref();
+        let pin = self.check_pin.as_ref();
+        let ranges = [
+            t.and_then(|t| t.allocated.first_overlap(s, e)),
+            t.and_then(|t| t.pinned.first_overlap(s, e)),
+            self.deferred_all.first_overlap(s, e),
+            pin.and_then(|p| p.held.first_overlap(s, e)),
+        ];
+        first_of(s, ranges)
+    }
+
+    /// Tell the device about the free blocks of `[from, to)`, in runs of at least `min`:
+    /// those that an allocation could get now. One call does a limited part of it.
+    /// Returns where the next one has to go on (`to` or more: nothing is left), and the
+    /// number of blocks.
+    pub(crate) fn trim(&mut self, from: u64, to: u64, min: u64) -> Result<(u64, u64)> {
+        // One call ends after so many discards, blocks in them, runs, or groups.
+        const TELL: u32 = 16;
+        const BLOCKS: u64 = 32_768;
+        const LOOK: u32 = 4096;
+        const GROUPS: u32 = 16;
+        if self.is_read_only() {
+            return Err(NxfsError::ReadOnly);
         }
-        if partitioned && let Some((a, b)) = self.locality_exclusion(mode) {
-            add((a < e && b > s).then_some((a.max(s), b.min(e))));
+        if self.needs_remount() {
+            return Err(NxfsError::Io);
         }
-        add(self.zones.excl[mode].first_overlap(s, e));
-        Ok(first)
+        self.load_groups()?;
+        let end = to.min(self.data_end());
+        let mut at = from.max(FIRST_DATA_BLOCK);
+        let (mut told, mut looked, mut groups, mut blocks) = (0, 0, 0, 0);
+        while let Some((start, group_end)) = self.next_group(at, end, &mut 0)? {
+            at = at.max(start);
+            if groups == GROUPS {
+                return Ok((at, blocks));
+            }
+            groups += 1;
+            let group_end = group_end.min(end);
+            // (A run in one piece, for `min` and for the rows of a raidz chunk.)
+            while let Some((s, e)) = self.open_group(start)?.free_run(at, group_end, u64::MAX) {
+                if told == TELL || blocks >= BLOCKS || looked == LOOK {
+                    return Ok((s, blocks));
+                }
+                looked += 1;
+                let (gap_end, next) = match self.first_held(s, e) {
+                    Some((a, b)) => (a.max(s), b),
+                    None => (e, e),
+                };
+                if gap_end - s >= min.max(1) {
+                    told += 1;
+                    blocks += self.discard_uncovered(s, gap_end)?;
+                }
+                at = next;
+            }
+            at = at.max(group_end);
+        }
+        Ok((to, blocks))
     }
 
     /// Remember that [from, to) has nothing left to allocate. Only what took

@@ -14,9 +14,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use nxfs::engine::format::MAX_NAME;
 use nxfs::engine::fs::{
-    AtimeMode, Class, Cost, Durability, FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE,
-    INODE_COMPRESS, InodeItem, MAX_INLINE, MountOptions, Piece, RENAME_EXCHANGE, RENAME_NOREPLACE,
-    RENAME_WHITEOUT, S_IFDIR, S_IFMT, S_IFREG, SetAttr, XATTR_VALUE_MAX,
+    AtimeMode, Class, Cost, Discards, Durability, FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE,
+    FALLOC_ZERO_RANGE, INODE_COMPRESS, InodeItem, MAX_INLINE, MountOptions, Piece, RENAME_EXCHANGE,
+    RENAME_NOREPLACE, RENAME_WHITEOUT, S_IFDIR, S_IFMT, S_IFREG, SetAttr, XATTR_VALUE_MAX,
 };
 use nxfs::{BlockDevice, InodeRef, NxfsError, Volume};
 
@@ -45,12 +45,14 @@ pub const NXFS_K_MNT_DEFER_RECLAIM: u32 = 1 << 2;
 pub const NXFS_K_MNT_NOATIME: u32 = 1 << 3;
 pub const NXFS_K_MNT_STRICTATIME: u32 = 1 << 4;
 pub const NXFS_K_MNT_NODIRATIME: u32 = 1 << 5;
+pub const NXFS_K_MNT_DISCARD: u32 = 1 << 6;
 const NXFS_K_MNT_ALL: u32 = NXFS_K_MNT_RDONLY
     | NXFS_K_MNT_SYNC
     | NXFS_K_MNT_DEFER_RECLAIM
     | NXFS_K_MNT_NOATIME
     | NXFS_K_MNT_STRICTATIME
-    | NXFS_K_MNT_NODIRATIME;
+    | NXFS_K_MNT_NODIRATIME
+    | NXFS_K_MNT_DISCARD;
 
 pub const NXFS_K_ATTR_MODE: u32 = 1 << 0;
 pub const NXFS_K_ATTR_UID: u32 = 1 << 1;
@@ -790,6 +792,7 @@ struct ParsedMountOpts {
     defer_reclaim: bool,
     atime: AtimeMode,
     no_dir_atime: bool,
+    discards: Discards,
     durability: Durability,
     now: (u64, u32),
 }
@@ -812,6 +815,11 @@ fn parse_mount_opts(opts: &NxfsKMountOpts) -> Result<ParsedMountOpts, i32> {
         AtimeMode::NoAtime
     };
     let no_dir_atime = opts.flags & NXFS_K_MNT_NODIRATIME != 0;
+    let discards = if opts.flags & NXFS_K_MNT_DISCARD != 0 {
+        Discards::InCommit
+    } else {
+        Discards::Never
+    };
     let durability = if opts.flags & NXFS_K_MNT_SYNC != 0 {
         Durability::PerCall
     } else {
@@ -827,6 +835,7 @@ fn parse_mount_opts(opts: &NxfsKMountOpts) -> Result<ParsedMountOpts, i32> {
         defer_reclaim,
         atime,
         no_dir_atime,
+        discards,
         durability,
         now: (opts.now_sec as u64, opts.now_nsec),
     })
@@ -1523,6 +1532,7 @@ pub unsafe extern "C" fn nxfs_k_mount_ex(
         mopts.reclaim_on_request = !parsed.read_only;
         mopts.atime = parsed.atime;
         mopts.no_dir_atime = parsed.no_dir_atime;
+        mopts.discards = parsed.discards;
         // Always read-only first: a mount that is refused below has written nothing.
         let mut volume = match Volume::mount_with(
             KernelDevice {
@@ -1597,6 +1607,7 @@ pub unsafe extern "C" fn nxfs_k_remount(fs: *mut NxfsK, opts: *const NxfsKMountO
             }
             fs.volume.store.dev.writable = false;
             fs.volume.set_atime_mode(parsed.atime, parsed.no_dir_atime);
+            fs.volume.set_discards(parsed.discards);
             return 0;
         }
         if fs.volume.is_aborted() {
@@ -1615,6 +1626,8 @@ pub unsafe extern "C" fn nxfs_k_remount(fs: *mut NxfsK, opts: *const NxfsKMountO
         if let Err(err) = fs.volume.set_durability(parsed.durability) {
             return linux_errno(err);
         }
+        // Last: after an error the options are those from before.
+        fs.volume.set_discards(parsed.discards);
         0
     })
 }
@@ -1821,6 +1834,43 @@ pub unsafe extern "C" fn nxfs_k_shut_down(
         }
         fs.volume.shut_down();
         ret
+    })
+}
+
+#[unsafe(no_mangle)]
+/// Tell the device about free blocks of `[from, to)`, in runs of at least `min` blocks,
+/// whatever the mount options say. One call does a limited part. `*next`: where the next
+/// call has to go on; `to` or more when nothing is left. `*blocks`: how many were told.
+///
+/// # Safety
+/// `fs`, `next` and `blocks` must be valid for the call.
+pub unsafe extern "C" fn nxfs_k_trim(
+    fs: *mut NxfsK,
+    from: u64,
+    to: u64,
+    min: u64,
+    next: *mut u64,
+    blocks: *mut u64,
+) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(errno) => return errno,
+        };
+        let (fs, next, blocks) = match (checked_mut(fs), checked_mut(next), checked_mut(blocks)) {
+            (Ok(fs), Ok(next), Ok(blocks)) => (fs, next, blocks),
+            _ => return -EINVAL,
+        };
+        if fs.volume.is_aborted() {
+            return -EIO;
+        }
+        match fs.volume.trim(from, to, min) {
+            Ok((at, done)) => {
+                (*next, *blocks) = (at, done);
+                0
+            }
+            Err(err) => linux_errno(err),
+        }
     })
 }
 

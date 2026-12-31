@@ -70,6 +70,7 @@ impl<M: BlockDevice> Volume<Pool<M>> {
             opts.compress,
         )?;
         let mut v = Self::try_wrap_boxed(store, now)?;
+        v.store.discards = opts.discards; // (the next call can commit)
         v.remember_strangers()?;
         v.finish_mount(opts)?;
         Ok(v)

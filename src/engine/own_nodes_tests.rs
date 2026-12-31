@@ -10,9 +10,10 @@ use alloc::vec::Vec;
 use super::format::*;
 use super::fs::*;
 use super::fs_tests::{clean, vol};
-use super::pool::Pool;
+use super::pool::{Pool, PoolShape};
 use super::pool_test_help::*;
 use super::store::{BackRef, EXT_META, ExtentItem, RangeSet};
+use super::tests::{HKEY, UUID};
 use crate::error::NxfsError;
 use crate::storage::{BlockDevice, MemoryDisk};
 
@@ -210,7 +211,8 @@ fn the_nodes_of_the_older_slot_are_held_after_a_mount() {
 }
 
 /// A leaf of the group tree is damaged: nothing tells which blocks of the older commits
-/// are free. They could not be held, so nothing is changed: the volume can only be read.
+/// are free. They could not be held, so nothing is written, not even a slot, and the
+/// volume can only be read.
 #[test]
 fn a_mount_with_a_damaged_leaf_of_groups_can_only_be_read() {
     let mut v = vol(256 * 120, 256);
@@ -224,13 +226,35 @@ fn a_mount_with_a_damaged_leaf_of_groups_can_only_be_read() {
     let last = all.last().unwrap().0;
     let mut dev = v.into_dev();
     dev.write_block(last, &[0x33; BLOCK]).unwrap();
-    let mut v = Volume::mount(dev, false, T).unwrap();
-    assert!(v.is_read_only());
-    let mut got = [0; 5 * BLOCK];
-    assert_eq!(v.read_at(f, 0, &mut got).unwrap(), got.len());
-    assert!(got.iter().all(|&b| b == 0x77));
-    assert_eq!(v.create(root, b"new", 0o644).err(), Some(NxfsError::Io));
-    assert!(!v.check().ok());
+    let before = dev.clone();
+    let same = |dev: &MemoryDisk| {
+        let (mut a, mut b) = ([0; BLOCK], [0; BLOCK]);
+        (0..256 * 120).all(|n| {
+            before.read_block(n, &mut a).unwrap();
+            dev.read_block(n, &mut b).unwrap();
+            a == b
+        })
+    };
+    // Writable at once, or read-only first.
+    for read_only in [false, true] {
+        let mut v = Volume::mount(dev.clone(), read_only, T).unwrap();
+        assert!(v.is_read_only());
+        let why = (!read_only).then_some(&WhyReadOnly::GroupsUnread);
+        assert_eq!(v.why_read_only(), why);
+        assert!(v.remount(false, T).is_err());
+        assert!(!v.is_aborted(), "no change is lost");
+        let first = v.default_subvol().unwrap();
+        v.select_subvol(first).unwrap();
+        let mut got = [0; 5 * BLOCK];
+        assert_eq!(v.read_at(f, 0, &mut got).unwrap(), got.len());
+        assert!(got.iter().all(|&b| b == 0x77));
+        let r = v.create(root, b"new", 0o644);
+        assert_eq!(r.err(), Some(NxfsError::ReadOnly));
+        assert!(!v.check().ok());
+        let r = v.repair(RepairOptions::default());
+        assert_eq!(r.err(), Some(NxfsError::ReadOnly));
+        assert!(same(&v.unmount().unwrap()));
+    }
 }
 
 /// Overwrite `block` on the first `copies` members that have it.
@@ -242,6 +266,44 @@ fn spoil(v: &mut Volume<Pool<MemoryDisk>>, block: u64, copies: usize) {
     for &(m, b) in at.iter().take(copies) {
         let dev = pool.members[m].dev.as_mut().unwrap();
         dev.write_block(b, &[0x33; BLOCK]).unwrap();
+    }
+}
+
+/// The same in a pool where both copies of the leaf are damaged: it can still be read.
+#[test]
+fn a_pool_with_a_damaged_leaf_of_groups_can_only_be_read() {
+    let devs = (0..2).map(|_| MemoryDisk::new(600_000)).collect();
+    let shape = PoolShape::of(PROFILE_MIRROR2, 2048).unwrap();
+    let mut v = Volume::format_pool(devs, &shape, UUID, HKEY, MADE, 0).unwrap();
+    let mut files = 0;
+    while super::repair_lost_tests::leaves(&mut v, GROUP_TREE).len() < 2 {
+        let root = v.root().unwrap();
+        let f = v
+            .create(root, format!("g{files}").as_bytes(), 0o644)
+            .unwrap();
+        v.write_at(f, 0, &[files; 5 * BLOCK]).unwrap();
+        // (Many groups, but little data.)
+        v.fallocate(f, 0, 0, 8000 * BLOCK as u64).unwrap();
+        v.sync().unwrap();
+        files += 1;
+    }
+    let all = super::repair_lost_tests::leaves(&mut v, GROUP_TREE);
+    spoil(&mut v, all.last().unwrap().0, 2);
+    let devs = v.into_dev().into_devices();
+    for read_only in [false, true] {
+        let mut v = mount(devs.clone(), read_only);
+        assert!(v.is_read_only());
+        let why = (!read_only).then_some(&WhyReadOnly::GroupsUnread);
+        assert_eq!(v.why_read_only(), why);
+        let root = v.root().unwrap();
+        for i in 0..files {
+            let f = v.lookup(root, format!("g{i}").as_bytes()).unwrap();
+            let mut got = [0; 5 * BLOCK];
+            assert_eq!(v.read_at(f, 0, &mut got).unwrap(), got.len());
+            assert!(got.iter().all(|&b| b == i));
+        }
+        let r = v.create(root, b"new", 0o644);
+        assert_eq!(r.err(), Some(NxfsError::ReadOnly));
     }
 }
 

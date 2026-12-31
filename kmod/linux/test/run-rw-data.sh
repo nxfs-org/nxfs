@@ -300,6 +300,39 @@ um; echo GONE-OK' "$1/a.img"
   detail="read-only and read-write, then back again"
 }
 
+# fstrim: the image gets smaller, calls that make no sense are refused, and with one
+# trim after the other during a workload nothing is lost.
+trim() { # CASEDIR
+  local before after
+  "$nxfs" mkfs "$1/a.img" 65536 --force --lz4 > /dev/null
+  run_guest "$1" 'rw commit=1; head -c 8000000 /dev/urandom > /tmp/r
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do cp /tmp/r $N/f$i || fail cp; done; sync
+rm $N/f[2-9] $N/f1[0-2]; for i in 1 2 3 4 5 6; do mkdir $N/d$i; sync; done; um' "$1/a.img"
+  before=$(du -k "$1/a.img" | cut -f1)
+  run_guest "$1" 'rw commit=1; head -c 8000000 /dev/urandom > /tmp/r
+fstrim -v $N || fail fstrim
+fstrim -o 1000000000000 $N 2> /dev/null && fail "a start behind the end"
+fstrim -l 100 $N 2> /dev/null && fail "less than a block"
+fstrim -m 2G $N 2> /dev/null && fail "a least length that no run can have"
+fstrim -v -m 1G $N | grep -q ": 0 bytes" || fail "runs shorter than the least length"
+um; rw commit=1; [ "$(stat -c %s $N/f1)" = 8000000 ] || fail f1; cat $N/f1 > /dev/null || fail "read f1"
+cp /tmp/r $N/r || fail "cp r"
+( n=0; while [ ! -e /tmp/stop ]; do fstrim $N || { echo "TRIM-BAD"; break; }; n=$((n+1)); done; echo "TRIMS $n" ) &
+data workload $N 7 '"$ops"'
+: > /tmp/stop; wait
+cmp /tmp/r $N/r || fail r
+um; mount -t nxfs -o ro /dev/vda $N; fstrim $N 2> /dev/null && fail "read-only"
+cmp /tmp/r $N/r || fail "r after a new mount"
+list; um' "$1/a.img"
+  after=$(du -k "$1/a.img" | cut -f1)
+  want "$1" "WORKLOAD-OK ops=$ops"; want "$1" "TRIMS"
+  ! grep -q TRIM-BAD "$1/vm.log" || reasons+=("a trim failed")
+  [ "$before" -gt 90000 ] && [ "$after" -lt 60000 ] || reasons+=("image: $before KiB, then $after KiB")
+  fsck_clean "$1" "$1/a.img"
+  same_through_fuse "$1" "$1/a.img"
+  detail="$before KiB, then $after KiB; $(found "$1/vm.log" 'TRIMS [0-9]+') during $ops operations"
+}
+
 # With POSIX ACLs the VFS leaves the umask to the file system.
 umask_applied() { # CASEDIR
   "$nxfs" mkfs "$1/a.img" 4096 --force --lz4 > /dev/null
@@ -526,6 +559,7 @@ run_case 28-lost-write lost_write
 run_case 29-later-flag later_flag
 run_case 30-shutdown shutdown
 run_case 31-device-gone device_gone
+run_case 32-trim trim
 if have_fsx; then # with mappings: run-rw-mmap.sh
   run_case 10-fsx fsx 1 "-W -l 400000 -o 60000"
   run_case 12-fsx-busy fsx 3 "-W -l 300000 -o 50000" busy

@@ -277,6 +277,9 @@ impl<D: BlockDevice> Store<D> {
     }
 
     fn begin_session(mut self: Box<Self>) -> Result<Box<Self>> {
+        if !self.read_only && but_no_mem(self.load_groups())?.is_none() {
+            self.force_read_only(WhyReadOnly::GroupsUnread);
+        }
         if !self.read_only {
             self.session_mount_count = self.committed.mount_count.saturating_add(1);
             // (`Volume` says the time.)

@@ -562,15 +562,20 @@ impl<D: BlockDevice> Store<D> {
         let mut free = RangeSet::default();
         if self.free_parts(a, e, &mut free).is_ok() {
             for (s, l) in free.iter() {
-                self.discard_uncovered(s, s + l);
+                let _ = self.discard_uncovered(s, s + l);
             }
         }
     }
 
+    /// Discard the parts of `[a, e)` that no extent covers, up to the first error.
+    /// Returns the number of blocks.
     #[inline(never)]
-    fn discard_uncovered(&mut self, a: u64, e: u64) {
-        let Ok(root) = self.own_root(EXTENT_TREE) else {
-            return;
+    pub(super) fn discard_uncovered(&mut self, a: u64, e: u64) -> Result<u64> {
+        let root = self.own_root(EXTENT_TREE)?;
+        let mut blocks = 0;
+        let mut tell = |dev: &mut D, s: u64, n: u64| {
+            blocks += n;
+            dev.discard(s, n).map_err(|_| NxfsError::Io)
         };
         let mut s = a;
         // An extent that starts before `a` may reach into the range.
@@ -582,20 +587,19 @@ impl<D: BlockDevice> Store<D> {
                     break;
                 }
                 Some(Ok(Some((fk, _)))) => k = fk,
-                Some(Err(_)) => return,
+                Some(Err(e)) => return Err(e),
                 Some(Ok(None)) | None => break,
             }
         }
         let mut k = Key::new(a, T_EXTENT, 0);
         while s < e {
-            let next = match self.first_in_root(EXTENT_TREE, root, &k, &Key::new(e, 0, 0)) {
-                Ok(Some((fk, _))) => fk,
-                Ok(None) => break,
-                Err(_) => return,
+            let Some((next, _)) = self.first_in_root(EXTENT_TREE, root, &k, &Key::new(e, 0, 0))?
+            else {
+                break;
             };
             if next.ty == T_EXTENT {
                 if s < next.objectid {
-                    let _ = self.dev.discard(s, next.objectid - s);
+                    tell(&mut self.dev, s, next.objectid - s)?;
                 }
                 s = s.max(next.objectid.saturating_add(next.offset));
             }
@@ -605,8 +609,9 @@ impl<D: BlockDevice> Store<D> {
             }
         }
         if s < e {
-            let _ = self.dev.discard(s, e - s);
+            tell(&mut self.dev, s, e - s)?;
         }
+        Ok(blocks)
     }
 
     /// Repair: these blocks are in use, so they are not waiting to be reused
@@ -648,7 +653,7 @@ impl<D: BlockDevice> Store<D> {
     /// again, and with `oldest`, what the oldest of the held-back commits has freed.
     /// The device is not told: it soon gets new data there, and the walk that looks for
     /// what is really free would need 2 KiB more of a stack that is nearly used up.
-    pub(super) fn use_held_back(&mut self, oldest: bool) {
+    pub(crate) fn use_held_back(&mut self, oldest: bool) {
         for pop in [false, true] {
             if pop && oldest {
                 self.pop_oldest_deferred();
@@ -761,12 +766,7 @@ impl<D: BlockDevice> Store<D> {
         let uuid = self.label.volume_uuid;
         let mut older: Vec<CommitSlot> = Vec::new();
         let mut buf = try_boxed_zero_block()?;
-        if but_no_mem(self.load_groups())?.is_none() {
-            // Nothing tells which of their blocks are free. Without the groups no change
-            // is possible; but they may be there again the next time they are read.
-            self.not_renewed();
-            return Ok(());
-        }
+        self.load_groups()?;
         for i in 0..RING_SLOTS {
             for ring in 0..self.rings() {
                 let read = self.read_ring(ring, i, &mut buf);

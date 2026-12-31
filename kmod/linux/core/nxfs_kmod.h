@@ -72,6 +72,7 @@ struct nxfs_k_statfs {
 #define NXFS_K_MNT_NOATIME		(1U << 3)
 #define NXFS_K_MNT_STRICTATIME		(1U << 4)
 #define NXFS_K_MNT_NODIRATIME		(1U << 5)
+#define NXFS_K_MNT_DISCARD		(1U << 6)	/* in each commit */
 
 struct nxfs_k_mount_opts {
 	nxfs_u32_t flags;
@@ -237,6 +238,13 @@ int nxfs_k_is_aborted(struct nxfs_k *fs);
  */
 int nxfs_k_shut_down(struct nxfs_k *fs, _Bool commit, nxfs_s64_t sec,
 		     nxfs_u32_t nsec);
+/*
+ * Tell the device about free blocks of [@from, @to), in runs of at least @min.
+ * One call does a limited part of it. @next: where the next one has to go on
+ * (@to or more: nothing is left). @blocks: how many were told in this call.
+ */
+int nxfs_k_trim(struct nxfs_k *fs, nxfs_u64_t from, nxfs_u64_t to,
+		nxfs_u64_t min, nxfs_u64_t *next, nxfs_u64_t *blocks);
 /* Whether a call has panicked: every later one but this fails with -EIO. */
 _Bool nxfs_k_is_dead(struct nxfs_k *fs);
 int nxfs_k_avail_blocks(struct nxfs_k *fs, nxfs_u64_t *out_avail);

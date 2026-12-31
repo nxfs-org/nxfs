@@ -406,9 +406,12 @@ impl<D: BlockDevice> Store<D> {
     /// Before the first commit of a session: write the newest slot again, mend the
     /// copies of slots and labels, and hold the blocks that the older slots need.
     /// Without enough memory nothing is decided: `NoMem`, and the same can be done
-    /// again (each of these writes puts there what is there).
+    /// again (each of these writes puts there what is there). Without the groups no change
+    /// is possible and the blocks of the older slots cannot be held: that is an error
+    /// before anything is written.
     #[inline(never)]
     pub(super) fn start_writing(&mut self) -> Result<()> {
+        self.load_groups()?;
         let r = if self.is_pool() {
             let r = self.start_pool();
             self.refresh_blocked();
