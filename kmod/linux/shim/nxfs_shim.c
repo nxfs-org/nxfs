@@ -57,7 +57,8 @@
 #include "nxfs_space.h"
 
 static_assert(sizeof(struct nxfs_k_attr) == 120);
-static_assert(sizeof(struct nxfs_k_mount_opts) == 24);
+static_assert(sizeof(struct nxfs_k_mount_opts) == 32);
+static_assert(sizeof(struct nxfs_k_subvol) == 24);
 static_assert(sizeof(struct nxfs_k_setattr) == 72);
 static_assert(sizeof(struct nxfs_k_run) == 32);
 static_assert(sizeof(struct nxfs_k_piece) == 16);
@@ -220,6 +221,10 @@ struct nxfs_fs_context {
 	bool discard;
 	bool sync_mount;
 	bool norecovery;	/* what "ro" means here in any case */
+	/* One of them at most; with neither the default subvolume. */
+	char *subvol_name;
+	u64 subvol_id;
+	bool filled;		/* the superblock is a new one */
 };
 
 struct nxfs_sb_info {
@@ -237,6 +242,10 @@ struct nxfs_sb_info {
 	bool discard;
 	bool sync_mount;
 	bool nodiratime;
+	/* As it was asked for, for show_options: NULL and 0 is the default one. */
+	char *subvol_name;
+	u64 subvol_id;
+	u64 subvol;		/* the number of the one that is mounted */
 	u8 atime_mode;
 	unsigned int commit_secs;
 
@@ -5469,6 +5478,11 @@ static int nxfs_show_options(struct seq_file *m, struct dentry *root)
 		seq_puts(m, ",discard");
 	if (sbi->atime_mode == 2)
 		seq_puts(m, ",strictatime");
+	/* So that mount(8) can pass it on again: it ends an option at a comma. */
+	if (sbi->subvol_name && !strpbrk(sbi->subvol_name, ",\""))
+		seq_show_option(m, "subvol", sbi->subvol_name);
+	else if (sbi->subvol_name || sbi->subvol_id)
+		seq_printf(m, ",subvolid=%llu", sbi->subvol);
 	return 0;
 }
 
@@ -5586,6 +5600,7 @@ static void nxfs_put_super(struct super_block *sb)
 	nxfs_io_exit(&sbi->io);
 	nxfs_wb_run_free(sbi->wb_reserve);
 	sb->s_fs_info = NULL;
+	kfree(sbi->subvol_name);
 	kfree(sbi);
 	nxfs_tell_moved();
 }
@@ -5673,6 +5688,8 @@ enum {
 	Opt_strictatime,
 	Opt_nodiratime,
 	Opt_norecovery,
+	Opt_subvol,
+	Opt_subvolid,
 };
 
 static const struct fs_parameter_spec nxfs_fs_parameters[] = {
@@ -5683,6 +5700,8 @@ static const struct fs_parameter_spec nxfs_fs_parameters[] = {
 	fsparam_flag("strictatime", Opt_strictatime),
 	fsparam_flag("nodiratime", Opt_nodiratime),
 	fsparam_flag("norecovery", Opt_norecovery),
+	fsparam_string("subvol", Opt_subvol),
+	fsparam_u64("subvolid", Opt_subvolid),
 	{}
 };
 
@@ -5733,6 +5752,22 @@ static int nxfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 	case Opt_norecovery:
 		ctx->norecovery = true;
 		return 0;
+	case Opt_subvol:
+		if (ctx->subvol_id ||
+		    (ctx->subvol_name && strcmp(ctx->subvol_name, param->string)))
+			return invalf(fc, "nxfs: a mount shows one subvolume");
+		kfree(ctx->subvol_name);
+		ctx->subvol_name = param->string;
+		param->string = NULL;
+		return 0;
+	case Opt_subvolid:
+		if (!result.uint_64)
+			return invalf(fc, "nxfs: no subvolume has the number 0");
+		if (ctx->subvol_name ||
+		    (ctx->subvol_id && ctx->subvol_id != result.uint_64))
+			return invalf(fc, "nxfs: a mount shows one subvolume");
+		ctx->subvol_id = result.uint_64;
+		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -5767,9 +5802,18 @@ static void nxfs_build_core_opts(struct nxfs_k_mount_opts *kopts,
 	kopts->now_nsec = ts->tv_nsec;
 }
 
+static void nxfs_which_subvol(struct nxfs_k_subvol *which,
+			      const struct nxfs_fs_context *ctx)
+{
+	which->name = ctx->subvol_name;
+	which->name_len = ctx->subvol_name ? strlen(ctx->subvol_name) : 0;
+	which->id = ctx->subvol_id;
+}
+
 struct nxfs_mount_args {
 	u64 blocks;
 	struct nxfs_k_mount_opts kopts;
+	struct nxfs_k_subvol which;
 	struct nxfs_k_attr root_attr;
 };
 
@@ -5779,6 +5823,8 @@ static int nxfs_do_mount(struct nxfs_sb_info *sbi, void *opaque)
 	int ret;
 
 	ret = nxfs_k_mount_ex(sbi, a->blocks, &a->kopts, &sbi->core);
+	if (!ret)
+		ret = nxfs_k_same_subvol(sbi->core, &a->which, &sbi->subvol);
 	if (!ret)
 		ret = nxfs_k_root(sbi->core, &a->root_attr);
 	return ret;
@@ -5803,7 +5849,10 @@ static void nxfs_mount_failed(struct super_block *sb, int err, int flags)
 		why = "it uses something that this version does not know; 'nxfs features' names it";
 		break;
 	case -ENOKEY:
-		why = "the default subvolume is encrypted";
+		why = "the subvolume is encrypted";
+		break;
+	case -ENOENT:
+		why = "there is no such subvolume";
 		break;
 	case -EROFS:
 		why = "it can only be mounted read-only (-o ro)";
@@ -5917,6 +5966,8 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	margs->blocks = blocks;
 	nxfs_build_core_opts(&margs->kopts, rdonly, sync_mount, ctx->discard,
 			     sbi->nodiratime, &ts);
+	nxfs_which_subvol(&margs->which, ctx);
+	margs->kopts.subvol = &margs->which;
 
 	/* Mounts are rare, and need the most stack of all. */
 	ret = nxfs_run_on_worker(sbi, nxfs_do_mount, margs, 0, 0);
@@ -5951,6 +6002,10 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	shrinker_register(sbi->shrinker);
 	kfree(margs);
+	sbi->subvol_id = ctx->subvol_id;
+	sbi->subvol_name = ctx->subvol_name;
+	ctx->subvol_name = NULL;
+	ctx->filled = true;
 	/* Reclaim any crash-leftover orphans promptly on RW mount. */
 	if (!rdonly)
 		nxfs_arm_commit_work(sbi, HZ / 4);
@@ -5981,14 +6036,69 @@ out_free:
 	return ret;
 }
 
+struct nxfs_same_subvol_args {
+	struct nxfs_k_subvol which;
+	u64 id;
+};
+
+static int nxfs_do_same_subvol(struct nxfs_sb_info *sbi, void *opaque)
+{
+	struct nxfs_same_subvol_args *a = opaque;
+
+	return nxfs_k_same_subvol(sbi->core, &a->which, &a->id);
+}
+
+/* Whether the options of @fc ask for the subvolume that is mounted already. */
+static int nxfs_check_subvol(struct fs_context *fc, struct nxfs_sb_info *sbi)
+{
+	struct nxfs_fs_context *ctx = fc->fs_private;
+	struct nxfs_same_subvol_args args = {};
+	int ret;
+
+	/* Without the volume, which may take no calls any more. */
+	if (ctx->subvol_name) {
+		if (sbi->subvol_name &&
+		    !strcmp(ctx->subvol_name, sbi->subvol_name))
+			return 0;
+	} else if (ctx->subvol_id) {
+		if (ctx->subvol_id == sbi->subvol)
+			return 0;
+	} else if (!sbi->subvol_name && !sbi->subvol_id) {
+		return 0;
+	}
+	nxfs_which_subvol(&args.which, ctx);
+	ret = nxfs_run_on_worker(sbi, nxfs_do_same_subvol, &args, 0, 0);
+	if (ret == -EBUSY)
+		errorf(fc, "nxfs: another subvolume of the volume is mounted");
+	else if (ret == -ENOENT)
+		errorf(fc, "nxfs: there is no such subvolume");
+	return ret;
+}
+
 static int nxfs_get_tree(struct fs_context *fc)
 {
 	struct nxfs_fs_context *ctx = fc->fs_private;
+	struct super_block *sb;
+	int ret;
 
 	/* Here, as the volume can be mounted already. */
 	if (ctx->norecovery && !(fc->sb_flags & SB_RDONLY))
 		return invalf(fc, "nxfs: norecovery requires ro");
-	return get_tree_bdev(fc, nxfs_fill_super);
+	ret = get_tree_bdev(fc, nxfs_fill_super);
+	if (ret || ctx->filled)
+		return ret;
+	/*
+	 * The volume is mounted already. All its mounts have one superblock,
+	 * which shows one subvolume: never another one than asked for.
+	 */
+	sb = fc->root->d_sb;
+	ret = nxfs_check_subvol(fc, nxfs_sbi(sb));
+	if (ret) {
+		dput(fc->root);
+		fc->root = NULL;
+		deactivate_locked_super(sb);
+	}
+	return ret;
 }
 
 struct nxfs_remount_args {
@@ -6044,6 +6154,11 @@ static int nxfs_reconfigure(struct fs_context *fc)
 
 	if (ctx->norecovery && !want_ro)
 		return invalf(fc, "nxfs: norecovery requires ro");
+	if (ctx->subvol_name || ctx->subvol_id) {
+		ret = nxfs_check_subvol(fc, sbi);
+		if (ret)
+			return ret;
+	}
 	if (!want_ro) {
 		if (nxfs_is_over(sbi))
 			return -EIO;
@@ -6086,7 +6201,11 @@ static int nxfs_reconfigure(struct fs_context *fc)
 
 static void nxfs_free_fc(struct fs_context *fc)
 {
-	kfree(fc->fs_private);
+	struct nxfs_fs_context *ctx = fc->fs_private;
+
+	if (ctx)
+		kfree(ctx->subvol_name);
+	kfree(ctx);
 }
 
 static const struct fs_context_operations nxfs_context_ops = {

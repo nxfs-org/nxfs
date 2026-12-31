@@ -25,6 +25,7 @@ const _: () = assert!(INODE_COMPRESS == 1 << 4);
 const EIO: i32 = 5;
 const E2BIG: i32 = 7;
 const ENOMEM: i32 = 12;
+const EBUSY: i32 = 16;
 const EINVAL: i32 = 22;
 const EROFS: i32 = 30;
 const ERANGE: i32 = 34;
@@ -311,6 +312,15 @@ pub struct NxfsKStatfs {
     pub block_size: u32,
 }
 
+/// A subvolume: by its name (not empty) or by its number, with neither the default one.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NxfsKSubvol {
+    pub name: *const u8,
+    pub name_len: usize,
+    pub id: u64,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct NxfsKMountOpts {
@@ -321,6 +331,8 @@ pub struct NxfsKMountOpts {
     /// Memory for clean tree nodes in MiB; 0: `KERNEL_CACHE_BYTES`. Read at
     /// mount, not at remount.
     pub cache_mib: u32,
+    /// What to mount; null: the default subvolume. Not read at remount.
+    pub subvol: *const NxfsKSubvol,
 }
 
 #[repr(C)]
@@ -349,7 +361,8 @@ pub struct NxfsKXattr {
 }
 
 const _: () = assert!(core::mem::size_of::<NxfsKAttr>() == 120);
-const _: () = assert!(core::mem::size_of::<NxfsKMountOpts>() == 24);
+const _: () = assert!(core::mem::size_of::<NxfsKMountOpts>() == 32);
+const _: () = assert!(core::mem::size_of::<NxfsKSubvol>() == 24);
 const _: () = assert!(core::mem::size_of::<NxfsKSetAttr>() == 72);
 const _: () = assert!(core::mem::size_of::<NxfsKRun>() == 32);
 const _: () = assert!(core::mem::size_of::<Piece>() == 16);
@@ -916,6 +929,23 @@ fn root_of(volume: &mut Volume<KernelDevice>) -> nxfs::Result<InodeRef> {
     volume.root()
 }
 
+/// The number of the subvolume that `which` stands for.
+fn number_of(volume: &mut Volume<KernelDevice>, which: *const NxfsKSubvol) -> Result<u64, i32> {
+    let which = if which.is_null() {
+        &NxfsKSubvol::default()
+    } else {
+        checked_ref(which)?
+    };
+    match (which.name.is_null(), which.id) {
+        (true, 0) => volume.default_subvol().map_err(linux_errno),
+        (true, id) => Ok(id),
+        (false, 0) if which.name_len > 0 => volume
+            .subvol_by_name(checked_bytes(which.name, which.name_len)?)
+            .map_err(linux_errno),
+        _ => Err(-EINVAL),
+    }
+}
+
 #[unsafe(no_mangle)]
 /// Mount an NXFS image read-only.
 ///
@@ -1058,6 +1088,36 @@ pub unsafe extern "C" fn nxfs_k_public_uuid(fs: *mut NxfsK, out: *mut [u8; 16]) 
         };
         *out = fs.volume.public_uuid();
         0
+    })
+}
+
+#[unsafe(no_mangle)]
+/// Whether `subvol` is the subvolume that is mounted: 0 or `-EBUSY`, or another error if
+/// there is none like that. `id` receives the number of the one that is mounted.
+///
+/// # Safety
+/// `fs`, `subvol` (or null) with its name, and `id` must be valid for the call.
+pub unsafe extern "C" fn nxfs_k_same_subvol(
+    fs: *mut NxfsK,
+    subvol: *const NxfsKSubvol,
+    id: *mut u64,
+) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = AllocCtxGuard::read_only();
+        let fs = match checked_mut(fs) {
+            Ok(fs) => fs,
+            Err(errno) => return errno,
+        };
+        let id = match checked_mut(id) {
+            Ok(id) => id,
+            Err(errno) => return errno,
+        };
+        *id = fs.volume.selected_subvol();
+        match number_of(&mut fs.volume, subvol) {
+            Ok(which) if which == *id => 0,
+            Ok(_) => -EBUSY,
+            Err(errno) => errno,
+        }
     })
 }
 
@@ -1559,6 +1619,15 @@ pub unsafe extern "C" fn nxfs_k_mount_ex(
             return -EROFS;
         }
         // Before the next question: without a subvolume the volume says "read-only", too.
+        if !opts.subvol.is_null() {
+            let id = match number_of(&mut volume, opts.subvol) {
+                Ok(id) => id,
+                Err(errno) => return errno,
+            };
+            if let Err(err) = volume.select_subvol_now(id) {
+                return linux_errno(err);
+            }
+        }
         let root = match root_of(&mut volume) {
             Ok(root) => root,
             Err(err) => return linux_errno(err),
@@ -3608,6 +3677,7 @@ mod tests {
     mod data_tests;
     mod range_tests;
     mod shrink_tests;
+    mod subvol_tests;
     mod xattr_tests;
 
     const UUID: [u8; 16] = [0x41; 16];
@@ -5387,6 +5457,24 @@ mod tests {
         let mut fs = ptr::null_mut();
         let rc = unsafe { nxfs_k_mount_ex(dev, nblocks, &opts, &mut fs) };
         assert!(rc == -ENOKEY && fs.is_null(), "{rc}");
+
+        // 4. By name the same, and the others can be mounted all the same.
+        for (which, want) in [
+            ((b"vault".as_ptr(), 5, 0), -ENOKEY),
+            ((ptr::null(), 0, enc_id), -ENOKEY),
+            ((ptr::null(), 0, FIRST_SUBVOL), 0),
+        ] {
+            let (name, name_len, id) = which;
+            let which = NxfsKSubvol { name, name_len, id };
+            let mut opts = rw_opts(NXFS_K_MNT_DEFER_RECLAIM, 2001, 0);
+            opts.subvol = &which;
+            let rc = unsafe { nxfs_k_mount_ex(dev, nblocks, &opts, &mut fs) };
+            assert_eq!(rc, want);
+        }
+        let mut root_attr = NxfsKAttr::default();
+        assert_eq!(unsafe { nxfs_k_root(fs, &mut root_attr) }, 0);
+        lookup(fs, root_attr.ino, b"plain.txt");
+        assert_eq!(unsafe { nxfs_k_umount_clean(fs, 2002, 0) }, 0);
     }
 
     /// A call that panics ends with an error, and every later one on the handle too,
@@ -5726,6 +5814,7 @@ mod tests {
             now_sec: sec,
             now_nsec: nsec,
             cache_mib: 0,
+            subvol: ptr::null(),
         }
     }
 

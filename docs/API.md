@@ -180,8 +180,8 @@ blocks are reused without being reported.
 ## 8. Subvolumes and snapshots
 
 A `Volume` operates on one subvolume at a time, selected with `select_subvol`. `snapshot(name, read_only)`
-creates a snapshot of it; a writable snapshot is a clone. Related calls: `list_subvols`, `set_default_subvol`,
-`delete_subvol`, `clear_basic`.
+creates a snapshot of it; a writable snapshot is a clone. Related calls: `list_subvols`, `subvol_by_name`,
+`set_default_subvol`, `delete_subvol`, `clear_basic`.
 
 `snapshot`, `select_subvol` and `delete_subvol` commit immediately, including any preceding batched changes. The
 selected subvolume, the default subvolume and a subvolume that is being sent cannot be deleted. A deleted subvolume

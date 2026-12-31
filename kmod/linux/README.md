@@ -113,7 +113,9 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 
 ## Supported features
 
-- Single-device volumes. The module mounts the default subvolume.
+- Single-device volumes. The module mounts the default subvolume, or another subvolume or
+  snapshot with `subvol=NAME` or `subvolid=N`. All mounts of a volume show the same
+  subvolume: a mount or remount that asks for a different one returns `EBUSY`.
 - Reading: files (read-ahead, folios of up to 64 KiB, checksum verification of
   all data read), directories, links, `statfs`, `statx` with the creation time
   and the "compressed" attribute.
@@ -147,8 +149,8 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
   the same transaction as creation.
 - Mount options: `ro`, `rw`, `sync`, `dirsync`, `commit=SECONDS`, `discard`,
   `nodiscard`, `noatime`, `relatime`, `strictatime`, `nodiratime`, and with `ro`
-  also `norecovery`: a read-only mount never writes to the device. Remount in both
-  directions, `fsfreeze`.
+  also `norecovery`: a read-only mount never writes to the device; `subvol=NAME`,
+  `subvolid=N`. Remount in both directions, `fsfreeze`.
 - Replacing a file by renaming a new one over it: the data of the new file is
   written before the rename, so that programs that do not call `fsync` do not
   leave an empty file after a crash.
@@ -166,8 +168,9 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 | Feature | Behaviour |
 |---|---|
 | Pools (several devices) | mount: `EOPNOTSUPP` |
-| The default subvolume is encrypted | mount: `ENOKEY` |
-| Other subvolumes, snapshots, send and receive | available only through FUSE and the `nxfs` program |
+| Encrypted subvolumes | mount: `ENOKEY` |
+| `rw` for a read-only snapshot | mount: `EROFS` (`mount` then mounts it read-only) |
+| Creating and deleting snapshots, send and receive | available only through FUSE and the `nxfs` program |
 | `rw` on a volume whose newest commit is unusable, or that is read-only | mount: `EROFS` |
 | `fallocate` (`COLLAPSE_RANGE`, `INSERT_RANGE`, `UNSHARE_RANGE`, `NO_HIDE_STALE`, `PUNCH_HOLE` without `KEEP_SIZE`, `PUNCH_HOLE` with `ZERO_RANGE`) | `EOPNOTSUPP` |
 | `FIDEDUPERANGE` | `EOPNOTSUPP` |

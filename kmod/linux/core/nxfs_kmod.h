@@ -66,6 +66,16 @@ struct nxfs_k_statfs {
 	nxfs_u32_t block_size;
 };
 
+/*
+ * A subvolume: by its name (not terminated, not empty) or by its number; with
+ * neither (NULL, 0) the default one. Both is an error.
+ */
+struct nxfs_k_subvol {
+	const unsigned char *name;
+	nxfs_size_t name_len;
+	nxfs_u64_t id;
+};
+
 /* Mount options passed to nxfs_k_mount_ex() and nxfs_k_remount(). */
 #define NXFS_K_MNT_RDONLY		(1U << 0)
 #define NXFS_K_MNT_SYNC			(1U << 1)
@@ -81,6 +91,8 @@ struct nxfs_k_mount_opts {
 	nxfs_s64_t now_sec;
 	nxfs_u32_t now_nsec;
 	nxfs_u32_t cache_mib;	/* memory for clean tree nodes; 0: the least */
+	/* What to mount; NULL: the default subvolume. Not read by a remount. */
+	const struct nxfs_k_subvol *subvol;
 };
 
 /* Setattr mask bits for nxfs_k_setattr(). */
@@ -147,6 +159,12 @@ void nxfs_k_umount(struct nxfs_k *fs);
  */
 int nxfs_k_umount_clean(struct nxfs_k *fs, nxfs_s64_t sec, nxfs_u32_t nsec);
 int nxfs_k_root(struct nxfs_k *fs, struct nxfs_k_attr *out);
+/*
+ * Whether @subvol is the one that is mounted: 0 or -EBUSY, or another error if
+ * there is none like that. @id: the number of the one that is mounted.
+ */
+int nxfs_k_same_subvol(struct nxfs_k *fs, const struct nxfs_k_subvol *subvol,
+		       nxfs_u64_t *id);
 int nxfs_k_statfs(struct nxfs_k *fs, struct nxfs_k_statfs *out);
 /* The 16 bytes by which users and other programs know the volume. */
 int nxfs_k_public_uuid(struct nxfs_k *fs, unsigned char *out);

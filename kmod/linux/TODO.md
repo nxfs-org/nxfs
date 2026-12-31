@@ -33,7 +33,8 @@ or programs and devices that the virtual machine does not have.
 | Item | Notes |
 |---|---|
 | The flags "immutable" and "append only" of `chattr` | The format reserves them; the engine does not support them yet. |
-| Mounting another subvolume, `subvol=` | Supported through FUSE (`-o subvol=NAME`, `-o subvolid=N`); not yet in the kernel module. |
+| Several subvolumes of one volume at the same time | A volume has one superblock, which shows one subvolume (`subvol=NAME`, `subvolid=N`). A second one needs an anonymous device number of its own, and inodes that are found by subvolume and number. |
+| Snapshots of a mounted volume | Available through the control socket of FUSE; the module has no call for them yet. |
 | Pools | The module opens a single device. Pools require the member set, degraded reads, and repair. |
 | Encrypted subvolumes | Require a mechanism for passing the key, and the kernel ciphers. |
 | NFS export | Inode numbers are never reused, which simplifies the implementation. Requires file handles and a lookup from an inode to its parent. |

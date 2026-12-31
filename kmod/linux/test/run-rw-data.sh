@@ -360,6 +360,61 @@ list; um' "$1/a.img"
   detail="$size KiB after $ops operations"
 }
 
+# Another subvolume than the default one: what was asked for, or an error. All mounts of
+# a volume have one superblock, so a second mount cannot show another subvolume.
+subvol() { # CASEDIR
+  local id
+  "$nxfs" mkfs "$1/a.img" 16384 --force --lz4 > /dev/null
+  "$nxfs" write "$1/a.img" /f old > /dev/null
+  "$nxfs" snapshot "$1/a.img" snap > /dev/null
+  "$nxfs" snapshot "$1/a.img" fixed --read-only > /dev/null
+  "$nxfs" write "$1/a.img" /f new > /dev/null
+  id=$("$nxfs" subvols "$1/a.img" | grep -w snap | grep -oE '[0-9]+' | head -1)
+  run_guest "$1" 'try() { mount -t nxfs -o "$1" /dev/vda ${2:-$N} 2> /dev/null; }
+shows() { [ "$(cat ${2:-$N}/f)" = "$1" ] || fail "content is not $1"; }
+opts() { grep " $N " /proc/mounts; }
+mkdir /mnt/2
+rw subvol=snap; shows old; opts | grep -q ",subvol=snap" || fail "no option in $(opts)"
+echo changed > $N/f; echo more > $N/g
+# The same one again, and no other one.
+for o in subvol=snap subvolid='"$id"' subvol=snap,subvol=snap; do
+  try $o /mnt/2 || fail "second mount with $o"; shows changed /mnt/2; umount /mnt/2
+done
+for o in rw subvolid=256 subvol=fixed subvol=none subvol=Snap; do
+  try $o /mnt/2 && fail "second mount with $o"
+done
+for o in subvolid=256 subvol=fixed subvol=none; do
+  try remount,rw,$o && fail "remount with $o"
+done
+echo again >> $N/g || fail "a refused remount changed something"
+try remount,ro,subvol=snap || fail "remount,ro"; try remount,rw || fail "remount,rw"
+data workload $N 7 1000
+um
+rw subvolid='"$id"'; shows changed; opts | grep -q ",subvolid='"$id"'" || fail "no option in $(opts)"
+try remount,ro,subvolid='"$id"' || fail "remount by number"; list; um
+rw; shows new; [ -e $N/g ] && fail "g in the default subvolume"
+opts | grep -q subvol && fail "option in $(opts)"
+try subvolid=256 /mnt/2 || fail "the default one by number"; umount /mnt/2
+try subvol=snap /mnt/2 && fail "snap beside the default one"
+um
+# (mount changes to read-only by itself where it has to.)
+/vm-rw-meta mount-rw /dev/vda $N subvol=fixed > /dev/null 2>&1 && fail "fixed is writable"
+try subvol=fixed || fail fixed; shows old; opts | grep -q " ro," || fail "fixed: $(opts)"
+try remount,rw; opts | grep -q " ro," || fail "fixed after remount,rw: $(opts)"
+(: > $N/new) 2> /dev/null && fail "fixed can be written"
+um
+for o in subvol=none subvol= subvol subvolid=0 subvolid=1 subvolid=x subvolid=99999 \
+    subvol=snap,subvolid='"$id"' subvolid='"$id"',subvol=snap subvol=snap,subvol=fixed \
+    subvolid=256,subvolid='"$id"'; do
+  try $o && fail "mounted with $o"
+done
+dmesg | grep -q "there is no such subvolume" || fail "no reason in the log"' "$1/a.img"
+  want "$1" "WORKLOAD-OK ops=1000"
+  fsck_clean "$1" "$1/a.img"
+  same_through_fuse "$1" "$1/a.img" -o subvol=snap
+  detail="by name and by number, $(wc -l < "$1/vm.txt") files as through FUSE"
+}
+
 # With POSIX ACLs the VFS leaves the umask to the file system.
 umask_applied() { # CASEDIR
   "$nxfs" mkfs "$1/a.img" 4096 --force --lz4 > /dev/null
@@ -588,6 +643,7 @@ run_case 30-shutdown shutdown
 run_case 31-device-gone device_gone
 run_case 32-trim trim
 run_case 33-discard discard
+run_case 34-subvol subvol
 if have_fsx; then # with mappings: run-rw-mmap.sh
   run_case 10-fsx fsx 1 "-W -l 400000 -o 60000"
   run_case 12-fsx-busy fsx 3 "-W -l 300000 -o 50000" busy

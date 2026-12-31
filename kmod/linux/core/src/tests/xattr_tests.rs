@@ -447,6 +447,7 @@ fn remount_works_while_a_batch_is_open() {
         now_sec: 30_000,
         now_nsec: 0,
         cache_mib: 0,
+        subvol: ptr::null(),
     };
     for flags in [
         NXFS_K_MNT_DEFER_RECLAIM,

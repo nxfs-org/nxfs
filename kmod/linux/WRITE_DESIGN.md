@@ -380,7 +380,8 @@ writes and flushes.
 | What | Where |
 |---|---|
 | Pools | `nxfs_k_mount_ex()`: `EOPNOTSUPP` |
-| An encrypted default subvolume | the engine: `ENOKEY` |
+| An encrypted subvolume | the engine: `ENOKEY` |
+| A second mount, or a remount, with another subvolume | `nxfs_check_subvol()`: `EBUSY`. `get_tree_bdev()` returns the superblock that is there for the device, whatever the options say |
 | Swap files | no `swap_activate` or `bmap` in `nxfs_aops` |
 | Export over NFS | no `s_export_op` |
 | Unknown flags of `renameat2` | `nxfs_rename()`: `EINVAL` |

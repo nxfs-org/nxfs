@@ -242,6 +242,29 @@ impl<D: BlockDevice> Volume<D> {
         self.store.selected()
     }
 
+    /// The number of the subvolume with exactly this name, or `NotFound`. It takes a few
+    /// items at a time: there can be many snapshots, and a kernel has no memory for a list.
+    /// (One that a receive has not finished is not there, as in the list.)
+    pub fn subvol_by_name(&self, name: &[u8]) -> Result<u64> {
+        const STEP: usize = 32;
+        let mut from = Key::new(FIRST_SUBVOL, T_SUBVOL, 0);
+        loop {
+            let items = self.store.range_shared(ROOT_TREE, from, Key::MAX, STEP)?;
+            for (k, v) in items.iter().filter(|(k, _)| is_subvol_key(k)) {
+                if let Ok(item) = SubvolRef::parse(v)
+                    && item.name() == name
+                    && !item.has(SUBVOL_RECEIVING)
+                {
+                    return Ok(k.objectid);
+                }
+            }
+            match items.last().and_then(|(k, _)| k.next()) {
+                Some(next) if items.len() == STEP => from = next,
+                _ => return Err(NxfsError::NotFound),
+            }
+        }
+    }
+
     pub fn list_subvols(&mut self) -> Result<Vec<SubvolInfo>> {
         let mut out = Vec::new();
         for (k, v) in self.store.range(

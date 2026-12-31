@@ -40,9 +40,9 @@ kill_qemu() {
 trap cleanup EXIT
 cleanup
 
-# fuse_mount IMG: mount it on $w/mnt with this run's nxfs.
+# fuse_mount IMG [OPTION...]: mount it on $w/mnt with this run's nxfs.
 fuse_mount() {
-  "$nxfs" mount "$1" "$w/mnt" > "$w/fuse.log" 2>&1 < /dev/null &
+  "$nxfs" mount "$1" "$w/mnt" "${@:2}" > "$w/fuse.log" 2>&1 < /dev/null &
   fuse_pid=$!
   for _ in $(seq 1 1200); do
     mountpoint -q "$w/mnt" && return 0
@@ -168,13 +168,13 @@ vm_listing() {
   sed -n '/=== LISTING BEGIN/,/=== LISTING END/p' "$1/vm.log" | plain_listing
 }
 # The same image through FUSE.
-fuse_listing() {
-  fuse_mount "$1" && "$here/listing.sh" "$w/mnt" < /dev/null | plain_listing
+fuse_listing() { # IMG [OPTION...]
+  fuse_mount "$@" && "$here/listing.sh" "$w/mnt" < /dev/null | plain_listing
   fuse_umount
 }
-same_through_fuse() { # same_through_fuse CASEDIR IMG
+same_through_fuse() { # same_through_fuse CASEDIR IMG [OPTION...]
   vm_listing "$1" > "$1/vm.txt"
-  fuse_listing "$2" > "$1/fuse.txt"
+  fuse_listing "${@:2}" > "$1/fuse.txt"
   if [ ! -s "$1/vm.txt" ] \
      || ! diff "$1/fuse.txt" "$1/vm.txt" > "$1/listing.diff"; then
     reasons+=("listing differs from FUSE ($(wc -l < "$1/vm.txt") files)")
