@@ -31,6 +31,7 @@ Per mount (`struct nxfs_sb_info`):
 | `times_short` | The last commit did not make room for access times. |
 | `wb_reserve`, `wb_reserve_lock` | A writeback run of 128 KiB for when there is no memory. |
 | `wq`, `commit_work` | One worker with a fresh stack; the periodic commit. |
+| `discard_work` | With the option `discard`: reports blocks that commits have freed to the device, eight ranges at a time, after the commit and outside of it. |
 | `call_wq`, `stack_wq` | For tasks that have little stack left: reading calls; I/O and allocations of the core (section 8). |
 | `gone`, `gone_work` | The device was removed: every call fails, and the core is shut down. |
 | `shrinker`, `cache_nodes` | Per-mount shrinker for clean tree nodes, and their last count. |

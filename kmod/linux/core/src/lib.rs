@@ -817,10 +817,12 @@ fn parse_mount_opts(opts: &NxfsKMountOpts) -> Result<ParsedMountOpts, i32> {
         AtimeMode::NoAtime
     };
     let no_dir_atime = opts.flags & NXFS_K_MNT_NODIRATIME != 0;
-    let discards = if opts.flags & NXFS_K_MNT_DISCARD != 0 {
-        Discards::InCommit
-    } else {
-        Discards::Never
+    let discards = match opts.flags & (NXFS_K_MNT_DISCARD | NXFS_K_MNT_SYNC) {
+        // By `nxfs_k_discard_some`, after a commit.
+        NXFS_K_MNT_DISCARD => Discards::OnRequest,
+        // (There, every call commits, and nothing runs after it.)
+        f if f & NXFS_K_MNT_DISCARD != 0 => Discards::InCommit,
+        _ => Discards::Never,
     };
     let durability = if opts.flags & NXFS_K_MNT_SYNC != 0 {
         Durability::PerCall
@@ -1874,6 +1876,27 @@ pub unsafe extern "C" fn nxfs_k_trim(
             }
             Err(err) => linux_errno(err),
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+/// Tell the device about at most `ranges` runs of blocks that commits have freed (mount
+/// option `discard`). `*left`: how many runs still wait. Commits nothing.
+///
+/// # Safety
+/// `fs` and `left` must be valid for the call.
+pub unsafe extern "C" fn nxfs_k_discard_some(fs: *mut NxfsK, ranges: u32, left: *mut u64) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(errno) => return errno,
+        };
+        let (fs, left) = match (checked_mut(fs), checked_mut(left)) {
+            (Ok(fs), Ok(left)) => (fs, left),
+            _ => return -EINVAL,
+        };
+        *left = fs.volume.discard_pending(ranges as usize) as u64;
+        0
     })
 }
 

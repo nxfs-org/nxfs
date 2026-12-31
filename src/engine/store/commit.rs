@@ -540,7 +540,7 @@ impl<D: BlockDevice> Store<D> {
 
     /// `[a, e)` of `undiscarded` waits no longer.
     fn usable_again(&mut self, a: u64, e: u64) {
-        self.undiscarded.0.remove(&a);
+        self.undiscarded.remove(a, e - a);
         self.deferred_all.remove(a, e - a);
         self.not_full(a, e - a);
         for (_, r) in &self.deferred {
@@ -694,14 +694,31 @@ impl<D: BlockDevice> Store<D> {
         }
     }
 
-    /// Tell the device about up to `ranges` free ranges that wait for it. Returns how many
-    /// still do.
+    /// Tell the device about up to `ranges` free ranges that wait for it, or parts of long
+    /// ones. Returns how many still do.
     pub(crate) fn discard_pending(&mut self, ranges: usize) -> usize {
         if self.is_read_only() || self.needs_remount() {
             return 0;
         }
-        let mut budget = ranges;
-        self.let_go(&mut budget, self.discards != Discards::Never);
+        let mut blocks = 0;
+        for _ in 0..ranges {
+            let Some((&a, &e)) = self.undiscarded.0.first_key_value() else {
+                break;
+            };
+            // (Not in a pool: a cut in a row of a raidz chunk would leave that row out.)
+            let e = match self.is_pool() {
+                true => e,
+                false => e.min(a.saturating_add(DISCARD_STEP - blocks)),
+            };
+            if self.discards != Discards::Never {
+                self.discard_unused(a, e);
+            }
+            self.usable_again(a, e);
+            blocks += e - a;
+            if blocks >= DISCARD_STEP {
+                break;
+            }
+        }
         self.undiscarded.len()
     }
 

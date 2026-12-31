@@ -221,6 +221,10 @@ pub const DISCARD_RANGES_PER_COMMIT: usize = 256;
 /// without a discard.
 pub(crate) const MAX_WAITING_DISCARDS: usize = 16_384;
 
+/// About as many blocks are discarded in one step, by `trim` and `discard_pending`:
+/// everybody else waits for it.
+pub(crate) const DISCARD_STEP: u64 = 32_768;
+
 /// When the device is told that blocks are free. (It is only a hint. What is not told
 /// can be used again all the same.)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

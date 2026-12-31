@@ -194,7 +194,6 @@ impl<D: BlockDevice> Store<D> {
     pub(crate) fn trim(&mut self, from: u64, to: u64, min: u64) -> Result<(u64, u64)> {
         // One call ends after so many discards, blocks in them, runs, or groups.
         const TELL: u32 = 16;
-        const BLOCKS: u64 = 32_768;
         const LOOK: u32 = 4096;
         const GROUPS: u32 = 16;
         if self.is_read_only() {
@@ -216,7 +215,7 @@ impl<D: BlockDevice> Store<D> {
             let group_end = group_end.min(end);
             // (The whole run, to compare it with `min`.)
             while let Some((s, e)) = self.open_group(start)?.free_run(at, group_end, u64::MAX) {
-                if told == TELL || blocks >= BLOCKS || looked == LOOK {
+                if told == TELL || blocks >= DISCARD_STEP || looked == LOOK {
                     return Ok((s, blocks));
                 }
                 looked += 1;
@@ -228,7 +227,7 @@ impl<D: BlockDevice> Store<D> {
                 if gap_end - s >= min.max(1) {
                     // A long run in pieces, if what is left is still long enough. (Not in
                     // a pool: a cut in a row of a raidz chunk would leave that row out.)
-                    let cut = s.saturating_add(BLOCKS);
+                    let cut = s.saturating_add(DISCARD_STEP.max(min));
                     let mut piece_end = gap_end;
                     if !self.is_pool() && cut < gap_end && gap_end - cut >= min {
                         (piece_end, at) = (cut, cut);

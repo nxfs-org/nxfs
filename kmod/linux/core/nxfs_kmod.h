@@ -246,6 +246,12 @@ int nxfs_k_shut_down(struct nxfs_k *fs, _Bool commit, nxfs_s64_t sec,
  */
 int nxfs_k_trim(struct nxfs_k *fs, nxfs_u64_t from, nxfs_u64_t to,
 		nxfs_u64_t min, nxfs_u64_t *next, nxfs_u64_t *blocks);
+/*
+ * With the option "discard": tell the device about at most @ranges runs of
+ * blocks that commits have freed. @left: how many runs still wait.
+ */
+int nxfs_k_discard_some(struct nxfs_k *fs, nxfs_u32_t ranges,
+			nxfs_u64_t *left);
 /* Whether a call has panicked: every later one but this fails with -EIO. */
 _Bool nxfs_k_is_dead(struct nxfs_k *fs);
 int nxfs_k_avail_blocks(struct nxfs_k *fs, nxfs_u64_t *out_avail);

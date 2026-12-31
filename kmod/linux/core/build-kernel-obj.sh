@@ -39,7 +39,7 @@ RUSTFLAGS="--cfg aes_force_soft --cfg polyval_force_soft \
   -Csymbol-mangling-version=v0" \
 cargo build --manifest-path "$here/Cargo.toml" --release --target x86_64-unknown-none \
   -Zbuild-std=core,alloc,compiler_builtins
-syms=(mount mount_ex remount trim umount umount_clean root statfs lookup getattr getattr_changing \
+syms=(mount mount_ex remount trim discard_some umount umount_clean root statfs lookup getattr getattr_changing \
       readdir read map readlink getxattr listxattr write write_pieces \
       set_compression fallocate seek unmapped next_run write_is_reserved clone_range \
       create mkdir mknod symlink link unlink rmdir rename setattr \

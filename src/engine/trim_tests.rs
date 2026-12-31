@@ -198,6 +198,14 @@ fn trim_takes_a_long_run_as_one_and_stops_after_a_shutdown() {
     assert_eq!(told.iter().map(|r| r.1).sum::<u64>(), all);
     assert_eq!(told.iter().map(|r| r.1).max(), Some(32_768));
     v.store.dev.discard_log.truncate(1);
+    let mut large = vol(140_000, 131_072);
+    large.store.dev.record_discards(true);
+    trim(&mut large, 0, 140_000, 40_000);
+    let told = &large.store.dev.discard_log;
+    assert!(
+        told.len() > 1 && told.iter().all(|r| r.1 >= 40_000),
+        "{told:?}"
+    );
     v.shut_down();
     assert_eq!(v.trim(0, 70_000, 1), Err(NxfsError::Io));
     assert_eq!(v.store.dev.discard_log.len(), 1);
@@ -219,6 +227,37 @@ fn what_waits_for_a_discard_is_free_when_discards_are_switched_off() {
     assert_eq!(v.store.undiscarded_blocks(), 0);
     trim(&mut v, 0, 8192, 1);
     check_files(&mut v);
+    clean(&mut v);
+}
+
+/// A long range that waits is discarded in parts, and all of it.
+#[test]
+fn a_long_range_is_discarded_in_steps() {
+    let mut v = vol(600_000, 65_536);
+    v.set_discards(Discards::OnRequest);
+    let root = v.root().unwrap();
+    let f = v.create(root, b"long", 0o644).unwrap();
+    // (Not written, and still blocks that are freed.)
+    v.fallocate(f, 0, 0, 60_000 * BLOCK as u64).unwrap();
+    v.sync().unwrap();
+    v.unlink(root, b"long").unwrap();
+    v.reclaim(1000).unwrap();
+    v.store.dev.record_discards(true);
+    for i in 0..8 {
+        v.create(root, format!("n{i}").as_bytes(), 0o644).unwrap();
+        v.sync().unwrap();
+    }
+    let waiting = v.store.undiscarded_blocks();
+    assert!(waiting >= 60_000, "{waiting}");
+    let mut left = waiting;
+    while left > 0 {
+        v.discard_pending(8);
+        let now = v.store.undiscarded_blocks();
+        assert!(now < left && left - now <= 32_768, "{left}, then {now}");
+        left = now;
+    }
+    let told = &v.store.dev.discard_log;
+    assert_eq!(told.iter().map(|r| r.1).sum::<u64>(), waiting);
     clean(&mut v);
 }
 

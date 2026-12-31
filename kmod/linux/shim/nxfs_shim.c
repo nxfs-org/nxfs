@@ -72,6 +72,7 @@ static_assert(NXFS_K_FALLOC_ZERO_RANGE == FALLOC_FL_ZERO_RANGE);
 #define NXFS_TRIM_MAX_MINLEN		((u64)SZ_1G)	/* the largest block group */
 #define NXFS_MAX_INIT_XATTRS		16U
 #define NXFS_RECLAIM_BUDGET		16ULL
+#define NXFS_DISCARD_RANGES		8U	/* discards in one step */
 /* Of these, the larger ones that come one after the other. */
 #define NXFS_RECLAIM_ROOMY_STEPS	2ULL
 #define NXFS_UMOUNT_RECLAIM_BUDGET	64ULL
@@ -260,6 +261,7 @@ struct nxfs_sb_info {
 	/* Single-threaded worker for changing calls & periodic commit/reclaim. */
 	struct workqueue_struct *wq;
 	struct delayed_work commit_work;
+	struct delayed_work discard_work;	/* with the option "discard" */
 	struct work_struct gone_work;
 	/*
 	 * For tasks with little stack left: reading calls, and what the core
@@ -545,6 +547,9 @@ static void nxfs_arm_after_mutation(struct nxfs_sb_info *sbi)
 	if (sbi->sync_mount || (sbi->sb->s_flags & SB_SYNCHRONOUS))
 		return;
 	nxfs_arm_commit_work(sbi, sbi->commit_secs * HZ);
+	/* Not only after commit_work: calls commit, too. */
+	if (READ_ONCE(sbi->discard) && sbi->wq)
+		queue_delayed_work(sbi->wq, &sbi->discard_work, HZ);
 }
 
 /*
@@ -1373,6 +1378,37 @@ void nxfs_c_panic(const unsigned char *file, size_t len, u32 line)
 }
 NOKPROBE_SYMBOL(nxfs_c_panic);
 
+/*
+ * With the option "discard": tell the device about blocks that commits have
+ * freed. A few at a time, as a device can take long for each: other calls, and
+ * what else waits for this queue, get in between.
+ */
+struct nxfs_discard_args {
+	u64 left;		/* ranges that still wait */
+};
+
+static int nxfs_do_discard(struct nxfs_sb_info *sbi, void *opaque)
+{
+	struct nxfs_discard_args *a = opaque;
+
+	a->left = 0;
+	if (!sbi->core || !sbi->discard || !READ_ONCE(sbi->writable) ||
+	    atomic_read(&sbi->aborted) || atomic_read(&sbi->frozen))
+		return 0;
+	return nxfs_k_discard_some(sbi->core, NXFS_DISCARD_RANGES, &a->left);
+}
+
+static void nxfs_discard_work_fn(struct work_struct *work)
+{
+	struct nxfs_sb_info *sbi = container_of(to_delayed_work(work),
+						struct nxfs_sb_info,
+						discard_work);
+	struct nxfs_discard_args a;
+
+	if (!nxfs_run_here(sbi, nxfs_do_discard, &a, 0, 0) && a.left)
+		queue_delayed_work(sbi->wq, &sbi->discard_work, 1);
+}
+
 static void nxfs_commit_work_fn(struct work_struct *work)
 {
 	struct nxfs_sb_info *sbi = container_of(to_delayed_work(work),
@@ -1409,6 +1445,8 @@ static void nxfs_commit_work_fn(struct work_struct *work)
 	}
 	nxfs_unlock(sbi);
 
+	if (READ_ONCE(sbi->discard))
+		mod_delayed_work(sbi->wq, &sbi->discard_work, 0);
 	if (more && READ_ONCE(sbi->writable) && !atomic_read(&sbi->aborted) &&
 	    !atomic_read(&sbi->frozen))
 		queue_delayed_work(sbi->wq, &sbi->commit_work, HZ / 4);
@@ -5437,7 +5475,9 @@ static int nxfs_show_options(struct seq_file *m, struct dentry *root)
 static int nxfs_do_umount_clean(struct nxfs_sb_info *sbi, void *opaque)
 {
 	struct nxfs_time_args *a = opaque;
+	unsigned long end;
 	int ret, more = 0;
+	u64 left = 0;
 
 	if (!sbi->core)
 		return 0;
@@ -5447,6 +5487,14 @@ static int nxfs_do_umount_clean(struct nxfs_sb_info *sbi, void *opaque)
 		if (!ret)
 			(void)nxfs_reclaim_step(sbi, NXFS_UMOUNT_RECLAIM_BUDGET,
 						&a->ts, &more);
+		/* What still waits after a second, fstrim(8) finds. */
+		end = jiffies + HZ;
+		do {
+			if (!sbi->discard ||
+			    nxfs_k_discard_some(sbi->core, NXFS_DISCARD_RANGES,
+						&left))
+				left = 0;
+		} while (left && time_before(jiffies, end));
 	}
 	nxfs_tell_faults(sbi);
 	ret = nxfs_k_umount_clean(sbi->core, a->ts.tv_sec, a->ts.tv_nsec);
@@ -5512,6 +5560,7 @@ static void nxfs_put_super(struct super_block *sb)
 	}
 	if (sbi->wq) {
 		cancel_delayed_work_sync(&sbi->commit_work);
+		cancel_delayed_work_sync(&sbi->discard_work);
 		flush_work(&sbi->gone_work);
 	}
 
@@ -5782,8 +5831,6 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	u64 sectors, blocks;
 	int ret;
 
-	if (ctx->norecovery && !rdonly)
-		return invalf(fc, "nxfs: norecovery requires ro");
 	if (!rdonly && bdev_read_only(sb->s_bdev))
 		return -EACCES;
 
@@ -5829,6 +5876,7 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	atomic_set(&sbi->aborted, 0);
 	atomic_set(&sbi->frozen, 0);
 	INIT_DELAYED_WORK(&sbi->commit_work, nxfs_commit_work_fn);
+	INIT_DELAYED_WORK(&sbi->discard_work, nxfs_discard_work_fn);
 	INIT_WORK(&sbi->gone_work, nxfs_gone_work_fn);
 	sbi->writable = !rdonly;
 	sbi->discard = ctx->discard;
@@ -5935,6 +5983,11 @@ out_free:
 
 static int nxfs_get_tree(struct fs_context *fc)
 {
+	struct nxfs_fs_context *ctx = fc->fs_private;
+
+	/* Here, as the volume can be mounted already. */
+	if (ctx->norecovery && !(fc->sb_flags & SB_RDONLY))
+		return invalf(fc, "nxfs: norecovery requires ro");
 	return get_tree_bdev(fc, nxfs_fill_super);
 }
 

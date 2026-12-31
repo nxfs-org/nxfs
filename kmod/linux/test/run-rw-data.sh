@@ -339,6 +339,27 @@ list; um' "$1/a.img"
   detail="$before KiB, then $after KiB; $(found "$1/vm.log" 'TRIMS [0-9]+') during $ops operations"
 }
 
+# With the option "discard", the image gets smaller without fstrim, while the volume is
+# in use, and nothing is lost.
+discard() { # CASEDIR
+  local size
+  "$nxfs" mkfs "$1/a.img" 65536 --force --lz4 > /dev/null
+  run_guest "$1" 'rw commit=1,discard; head -c 8000000 /dev/urandom > /tmp/r
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do cp /tmp/r $N/f$i || fail cp; done; sync
+rm $N/f[2-9] $N/f1[0-2]
+data workload $N 7 '"$ops"'
+for i in 1 2 3 4 5 6; do mkdir $N/d$i; sync; done; sleep 2
+cmp /tmp/r $N/f1 || fail f1
+um; mount -t nxfs -o ro /dev/vda $N; cmp /tmp/r $N/f1 || fail "f1 after a new mount"
+list; um' "$1/a.img"
+  size=$(du -k "$1/a.img" | cut -f1)
+  want "$1" "WORKLOAD-OK ops=$ops"
+  [ "$size" -lt 60000 ] || reasons+=("image: $size KiB")
+  fsck_clean "$1" "$1/a.img"
+  same_through_fuse "$1" "$1/a.img"
+  detail="$size KiB after $ops operations"
+}
+
 # With POSIX ACLs the VFS leaves the umask to the file system.
 umask_applied() { # CASEDIR
   "$nxfs" mkfs "$1/a.img" 4096 --force --lz4 > /dev/null
@@ -566,6 +587,7 @@ run_case 29-later-flag later_flag
 run_case 30-shutdown shutdown
 run_case 31-device-gone device_gone
 run_case 32-trim trim
+run_case 33-discard discard
 if have_fsx; then # with mappings: run-rw-mmap.sh
   run_case 10-fsx fsx 1 "-W -l 400000 -o 60000"
   run_case 12-fsx-busy fsx 3 "-W -l 300000 -o 50000" busy

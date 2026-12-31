@@ -380,8 +380,13 @@ fn discards_follow_the_mount_option_and_trim_works_without_it() {
     let calls = || WRITE_HOOK.with(|s| core::mem::take(&mut s.borrow_mut().discard_calls));
     reset_write_hook();
     let mut m = Mount::new(4096);
-    let mut told = [0; 3];
-    let flags = [0, NXFS_K_MNT_DISCARD, 0];
+    let mut told = [(0, 0); 4];
+    let flags = [
+        0,
+        NXFS_K_MNT_DISCARD,
+        0,
+        NXFS_K_MNT_DISCARD | NXFS_K_MNT_SYNC,
+    ];
     for (round, more) in flags.into_iter().enumerate() {
         let t = m.tick();
         let opts = rw_opts(NXFS_K_MNT_DEFER_RECLAIM | more, t, 0);
@@ -391,9 +396,20 @@ fn discards_follow_the_mount_option_and_trim_works_without_it() {
             m.create(format!("{round}-{i}").as_bytes()).unwrap();
             assert_eq!(unsafe { nxfs_k_commit_batch(m.fs, t, 0) }, 0);
         }
-        told[round] = calls();
+        let by_commits = calls();
+        let mut left = u64::MAX;
+        while left > 0 {
+            let before = left;
+            assert_eq!(unsafe { nxfs_k_discard_some(m.fs, 2, &mut left) }, 0);
+            assert!(
+                left < before && WRITE_HOOK.with(|s| s.borrow().discard_calls) > 0 || left == 0
+            );
+        }
+        told[round] = (by_commits, calls());
     }
-    assert!(told[0] == 0 && told[1] > 0 && told[2] == 0, "{told:?}");
+    // Not at all, after the commits, and by them when each call commits.
+    assert!(told[0] == (0, 0) && told[2] == (0, 0), "{told:?}");
+    assert!(told[1].0 == 0 && told[1].1 > 0 && told[3].0 > 0, "{told:?}");
 
     let (mut at, mut all) = (0, 0);
     while at < 4096 {

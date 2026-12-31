@@ -32,6 +32,7 @@ umount /mnt/test /mnt/scratch 2> /dev/null
 for d in vda vdb; do echo "$d: $(fsck.nxfs /dev/$d 2>&1 | tail -n 1)"; done
 rmmod nxfs
 echo "GUEST rmmod $?"
+grep -s debug_locks: /proc/lockdep_stats
 if [ -e /sys/kernel/debug/kmemleak ]; then
   echo scan > /sys/kernel/debug/kmemleak
   sleep 6

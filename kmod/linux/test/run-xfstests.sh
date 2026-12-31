@@ -4,7 +4,8 @@
 #
 # The generic group of xfstests on the module, in virtual machines that use the
 # programs of the host (its /usr, read-only over 9p). Nothing runs as root on the
-# host, and nothing is written there but in WORKDIR.
+# host, and nothing is written there but in WORKDIR (and, without NXFS_KO, the module
+# that is built in kmod/linux/shim).
 #
 #   XFSTESTS=/path/to/xfstests-dev KERNEL=/path/to/vmlinuz \
 #     run-xfstests.sh [WORKDIR] [generic/NNN...]
@@ -30,7 +31,7 @@ shift || true
 . "$(dirname "$0")/rw-common.sh"
 
 # See ../TODO.md for the reasons.
-KNOWN=${KNOWN:-generic/372 generic/441 generic/546 generic/563}
+KNOWN=${KNOWN-generic/372 generic/441 generic/546 generic/563}
 
 [ -x "$xfstests/ltp/fsx" ] || { echo "$xfstests is not built"; exit 1; }
 if [ $# -gt 0 ]; then
@@ -39,6 +40,7 @@ else
   mapfile -t tests < <(awk '/^[0-9]/ && / auto( |$)/ { print "generic/" $1 }' \
     "$xfstests/tests/generic/group.list")
 fi
+[ ${#tests[@]} -gt 0 ] || { echo "no tests"; exit 1; }
 
 # The tree, with the one change that it needs: mkfs with a size.
 rm -rf "${w:?}/tree" "${w:?}/tools" "${w:?}/rootfs"
@@ -182,14 +184,17 @@ while [ "$i" -lt "${#tests[@]}" ]; do
       *) failed="$failed $t"; problem "$t" ;;
     esac
   done
+  if grep -a '^INIT ' "$log"; then problem "$name: the VM is not complete"; fi
   if [ -n "$complete" ]; then
+    grep -aq '^GUEST check exit 0' "$log" || [ -n "$failed" ] || problem "$name: check failed without a test"
     [ "$(grep -acE '^vd[ab]: .* 0 corruption finding\(s\), 0 leak\(s\)' "$log" || true)" = 2 ] \
       || problem "$name: nxfs fsck: $(grep -aE '^vd[ab]:' "$log" | tr '\r\n' '  ' || true)"
     grep -aq '^GUEST rmmod 0' "$log" || problem "$name: rmmod"
   fi
-  # (xfstests checks the kernel log after each test. This is for what happens outside
-  # of its tests.)
-  if grep -aqE 'nxfs: internal error|KASAN:|kmemleak: [1-9]' "$log" "$w/$name/dmesg.end" 2> /dev/null; then
+  # (xfstests checks the kernel log after each test. This is for what comes after them.)
+  if grep -aqE 'nxfs: internal error|KASAN:|kmemleak: [1-9]|debug_locks: +0' "$log" \
+    || { [ -e "$w/$name/dmesg.end" ] && awk '/run fstests/ { text = "" } { text = text $0 "\n" }
+         END { printf "%s", text }' "$w/$name/dmesg.end" | grep -qE "$crash_pattern"; }; then
     problem "$name: a message in the kernel log"
   fi
   echo "$(date +%T) $name: ${#part[@]} tests from ${part[0]}, failed:${failed:- none}"
@@ -197,5 +202,6 @@ done
 results=$(cat "$w"/vm-*/console | tr -d '\r' | grep -aE '^generic/[0-9]+ ' || true)
 skipped=$(grep -cE '\[not run\]|\[expunged\]' <<< "$results" || true)
 total=$(grep -c . <<< "$results" || true)
+[ "$total" -gt 0 ] || problem "no test has run"
 echo "=== xfstests: ${#tests[@]} tests, $((total - skipped)) with a result, $skipped not run, $bad problem(s) ==="
 [ "$bad" = 0 ]
