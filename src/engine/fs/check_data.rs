@@ -31,7 +31,7 @@ impl<D: BlockDevice> Volume<D> {
         let in_region = |a: u64, l: u64| {
             a >= FIRST_DATA_BLOCK && l > 0 && a.checked_add(l).is_some_and(|e| e <= data_end)
         };
-        let wins = super::super::fsck::windows(&self.store, opts);
+        let wins = super::super::fsck::windows(&self.store, opts)?;
         let mut pending: Option<DataExt> = None;
         let mut ms = 0usize; // next mapping start to attribute
         let mut mapped_written_enc: BTreeMap<u64, BlockBits> = BTreeMap::new();

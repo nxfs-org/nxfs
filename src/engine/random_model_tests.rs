@@ -509,8 +509,11 @@ impl<D: BlockDevice> ModelVolume<D> {
     /// Run an online metadata check while interleaving model steps. Returns
     /// true when the check reached the end, or false when stopped for NoSpace.
     fn run_online_check(&mut self, max_interleaved_steps: u64) -> bool {
+        // Windows of one group, or of a few leaves of the extent tree.
+        let few = self.step_count.is_multiple_of(2);
+        super::fsck_windows::TEST_LEAVES.set(few.then_some(2));
         let opts = CheckOptions {
-            window_blocks: 1024,
+            window_blocks: if few { 0 } else { 1024 },
         };
         let mut cur = match self.volume.check_online_begin(&opts) {
             Ok(c) => c,

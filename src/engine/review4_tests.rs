@@ -294,13 +294,13 @@ impl Rng {
 }
 
 /// Sparse disk in memory: blocks of one byte value cost nothing.
-struct Sparse {
+pub(crate) struct Sparse {
     b: BTreeMap<u64, Rc<[u8; BLOCK]>>,
     same: BTreeMap<u8, Rc<[u8; BLOCK]>>,
     n: u64,
 }
 impl Sparse {
-    fn new(n: u64) -> Self {
+    pub(crate) fn new(n: u64) -> Self {
         Self {
             b: BTreeMap::new(),
             same: BTreeMap::new(),

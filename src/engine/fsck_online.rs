@@ -14,14 +14,16 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::fallible::{but_no_mem, no_mem, no_mem_count, try_push};
+use super::fallible::{but_no_mem, no_mem, no_mem_count, try_push, try_vec_with_capacity};
 use super::format::*;
 use super::fsck::{
     CheckOptions, CryptRootCheck, DamagedNode, Fills, MAX_DAMAGED_NODES, Report, SeenCounts,
     SubvolMeta, Window, check_crypt_root_item, check_labels, check_old_ends, check_slots_readable,
     check_uses, child_pointers, finish_crypt_root_checks, unjoined, what_it_is,
 };
-use super::node::{Body, Expect};
+use super::fsck_windows::WindowPlan;
+use super::node::{Body, Expect, HeldNode};
+use super::sort;
 use super::store::{
     BackRef, BlockBits, EXT_LZ4, EXT_META, ExtentItem, KIND_DATA, KIND_META, KIND_MIXED, KIND_SYS,
     PinnedNodeVisit, RangeSet, Store, is_new_tree_id, new_tree_id, new_tree_key, new_tree_owner,
@@ -59,6 +61,7 @@ impl OnlineCheckCursor {
 
 enum Phase {
     Init,
+    Plan(Box<CheckCtx>, WindowPlan),
     Running(Box<CheckCtx>),
     Finish(Box<CheckCtx>),
     Done,
@@ -83,6 +86,14 @@ struct CheckCtx {
     ws: WindowState,
 }
 
+/// The extent items of a window that are still to be read.
+#[derive(Clone, Copy)]
+enum Items {
+    First,
+    From(Key),
+    None,
+}
+
 struct WindowState {
     wi: usize,
     meta: BTreeMap<u64, (u64, u8)>,
@@ -93,8 +104,7 @@ struct WindowState {
     nodes: u64,
     tree_idx: usize,
     walk: Option<TreeWalkState>,
-    /// The extent items of the window are read from here on; `None`: all are.
-    items_from: Option<Key>,
+    items: Items,
     extents: Vec<(u64, u64, ExtentItem)>,
     /// Items of a later version.
     later: Vec<(u64, u64)>,
@@ -104,7 +114,7 @@ struct WindowState {
 const ITEMS_PER_STEP: usize = 2048;
 
 impl WindowState {
-    fn new(wi: usize, wins: &[Window]) -> Self {
+    fn new(wi: usize) -> Self {
         Self {
             wi,
             meta: BTreeMap::new(),
@@ -115,7 +125,7 @@ impl WindowState {
             nodes: 0,
             tree_idx: 0,
             walk: None,
-            items_from: wins.get(wi).map(|w| w.lo),
+            items: Items::First,
             extents: Vec::new(),
             later: Vec::new(),
         }
@@ -167,8 +177,8 @@ pub fn begin_online_check<D: BlockDevice>(
     let mut newest_bad = Vec::new();
     let mut newest_notes = Vec::new();
 
-    check_labels(s, &mut r);
-    check_slots_readable(s, &mut r);
+    check_labels(s, &mut r)?;
+    check_slots_readable(s, &mut r)?;
     check_old_ends(s, &mut r);
     r.older_slots = s.older_slot_generations();
     r.fallback_from = s.fallback_from();
@@ -263,13 +273,7 @@ fn advance<D: BlockDevice>(
 ) -> Result<()> {
     match core::mem::replace(&mut cursor.phase, Phase::Done) {
         Phase::Init => match init_ctx(s, cursor.pin_id, &cursor.opts, &mut cursor.report) {
-            Ok(Some(ctx)) => {
-                if ctx.wins.is_empty() {
-                    cursor.phase = Phase::Finish(ctx);
-                } else {
-                    cursor.phase = Phase::Running(ctx);
-                }
-            }
+            Ok(Some((ctx, plan))) => cursor.phase = Phase::Plan(ctx, plan),
             Ok(None) => {
                 finish_notes(cursor);
                 cursor.done = true;
@@ -280,17 +284,32 @@ fn advance<D: BlockDevice>(
                 return Err(e);
             }
         },
+        Phase::Plan(mut ctx, mut plan) => {
+            let load = |exp: &Expect| {
+                s.load_pinned_node(cursor.pin_id, exp)
+                    .map(HeldNode::into_inner)
+            };
+            while *remaining > 0 {
+                *remaining -= 1;
+                if !plan.step::<D>(load)? {
+                    ctx.wins = plan.windows()?;
+                    cursor.phase = Phase::Running(ctx);
+                    return Ok(());
+                }
+            }
+            cursor.phase = Phase::Plan(ctx, plan);
+        }
         Phase::Running(mut ctx) => {
             let done_win =
                 run_window_step(s, cursor.pin_id, &mut ctx, &mut cursor.report, remaining)?;
-            if done_win && ctx.ws.items_from.is_some() {
+            if done_win && !matches!(ctx.ws.items, Items::None) {
                 read_extents(s, cursor.pin_id, &mut ctx, &mut cursor.report)?;
                 cursor.phase = Phase::Running(ctx);
             } else if done_win {
                 finish_window(s, cursor.pin_id, &mut ctx, &mut cursor.report)?;
                 let next_wi = ctx.ws.wi + 1;
                 if next_wi < ctx.wins.len() {
-                    ctx.ws = WindowState::new(next_wi, &ctx.wins);
+                    ctx.ws = WindowState::new(next_wi);
                     cursor.phase = Phase::Running(ctx);
                 } else {
                     cursor.phase = Phase::Finish(ctx);
@@ -437,43 +456,15 @@ fn check_subvol_item_pinned(
     );
 }
 
-fn pinned_windows<D: BlockDevice>(
+/// The windows of `fsck::windows`, to be planned step by step.
+fn pinned_plan<D: BlockDevice>(
     s: &Store<D>,
     pin_id: u64,
     opts: &CheckOptions,
-) -> Result<Vec<Window>> {
-    const MAX_WINDOWS: u64 = 4096;
-    let g = s.group_size();
-    let data_end = s.pinned_alloc_end(pin_id)?.max(1);
-    let requested = (opts.window_blocks / g).max(1).saturating_mul(g);
-    let minimum = data_end.div_ceil(MAX_WINDOWS);
-    let step = requested.max((minimum / g).max(1).saturating_mul(g));
-    let mut out = Vec::new();
-    let mut ws = 0;
-    while ws < data_end {
-        let we = ws.saturating_add(step).min(data_end);
-        try_push(
-            &mut out,
-            Window {
-                start: ws,
-                end: we,
-                lo: if ws == 0 {
-                    Key::MIN
-                } else {
-                    Key::new(ws, 0, 0)
-                },
-                hi: if we == data_end {
-                    Key::MAX
-                } else {
-                    Key::new(we, 0, 0)
-                },
-                first: ws == 0,
-                last: we == data_end,
-            },
-        )?;
-        ws = we;
-    }
-    Ok(out)
+) -> Result<WindowPlan> {
+    let root = but_no_mem(s.pinned_root_ptr(pin_id, EXTENT_TREE))?
+        .map(|root| Store::<D>::root_expect_pub(EXTENT_TREE, root));
+    WindowPlan::new(opts, s.group_size(), s.pinned_alloc_end(pin_id)?, root)
 }
 
 #[inline(never)]
@@ -482,7 +473,7 @@ fn init_ctx<D: BlockDevice>(
     pin_id: u64,
     opts: &CheckOptions,
     r: &mut Report,
-) -> Result<Option<Box<CheckCtx>>> {
+) -> Result<Option<(Box<CheckCtx>, WindowPlan)>> {
     let slot = *s.pinned_slot(pin_id)?;
     let later = s.pinned_later(pin_id)?;
     let ids = match pinned_tree_ids(s, pin_id) {
@@ -573,24 +564,20 @@ fn init_ctx<D: BlockDevice>(
             ));
         }
     }
-    let encrypted_subvols: BTreeSet<u64> = root_subvols
-        .iter()
-        .filter(|&(_, sm)| sm.flags & super::fs::SUBVOL_F_ENCRYPTED != 0)
-        .map(|(&id, _)| id)
-        .collect();
+    // Sets are filled item by item: `collect` sorts, on more of the stack than a kernel
+    // thread has (see `sort`).
     let mut unlocked_encrypted: BTreeSet<u64> = BTreeSet::new();
+    let mut locked_encrypted: BTreeSet<u64> = BTreeSet::new();
     for (&id, sm) in &root_subvols {
-        if sm.flags & super::fs::SUBVOL_F_ENCRYPTED != 0
-            && sm.flags & super::fs::SUBVOL_DELETING == 0
-            && s.pinned_is_root_unlocked(pin_id, id)?
-        {
+        if sm.flags & super::fs::SUBVOL_F_ENCRYPTED == 0 {
+            continue;
+        }
+        if sm.flags & super::fs::SUBVOL_DELETING == 0 && s.pinned_is_root_unlocked(pin_id, id)? {
             unlocked_encrypted.insert(id);
+        } else {
+            locked_encrypted.insert(id);
         }
     }
-    let locked_encrypted: BTreeSet<u64> = encrypted_subvols
-        .difference(&unlocked_encrypted)
-        .copied()
-        .collect();
     finish_crypt_root_checks(
         &crypt_roots,
         &root_subvols,
@@ -599,10 +586,11 @@ fn init_ctx<D: BlockDevice>(
         slot.incompat.has(ENCRYPTION_FEATURE.bit),
         r,
     );
-    if !encrypted_subvols.is_empty()
+    if !(unlocked_encrypted.is_empty() && locked_encrypted.is_empty())
         && let Ok(Some(v)) = s.pinned_get(pin_id, ROOT_TREE, &Key::new(0, T_DEFAULT_SUBVOL, 0))
         && v.len() >= 8
-        && encrypted_subvols.contains(&get_u64(&v, 0))
+        && (unlocked_encrypted.contains(&get_u64(&v, 0))
+            || locked_encrypted.contains(&get_u64(&v, 0)))
     {
         r.bad(format!(
             "default subvolume {} is encrypted (a volume mounts with a plain one)",
@@ -639,15 +627,13 @@ fn init_ctx<D: BlockDevice>(
                 }
                 match s.pinned_decode_group(pin_id, &k, &v) {
                     Ok(b) => {
-                        bitmaps.push(b.bitmaps(g));
+                        try_push(&mut bitmaps, b.bitmaps(g))?;
                         let (from, to) = s.pinned_space_of(pin_id, b.start, b.len)?;
-                        spaces.push((from, to));
-                        bitmaps.extend(
-                            s.pinned_old_runs(pin_id, from, to)?
-                                .into_iter()
-                                .map(|(s, e)| (s, e - s)),
-                        );
-                        groups.push((k, v));
+                        try_push(&mut spaces, (from, to))?;
+                        for (s, e) in s.pinned_old_runs(pin_id, from, to)? {
+                            try_push(&mut bitmaps, (s, e - s))?;
+                        }
+                        try_push(&mut groups, (k, v))?;
                     }
                     Err(NxfsError::NoMem) => return Err(NxfsError::NoMem),
                     Err(_) => r.bad(format!("block group {k:?}: malformed item")),
@@ -657,7 +643,7 @@ fn init_ctx<D: BlockDevice>(
         Err(NxfsError::NoMem) => return Err(NxfsError::NoMem),
         Err(e) => r.bad(format!("group tree unreadable: {e:?}")),
     }
-    bitmaps.sort_unstable();
+    sort::sort(&mut bitmaps);
     let mut expected = s.pinned_expected_groups(pin_id)?;
     if s.pinned_is_pool(pin_id)?
         && let Ok(items) = s.pinned_range(pin_id, DEVICE_TREE, Key::MIN, Key::MAX, usize::MAX)
@@ -668,17 +654,22 @@ fn init_ctx<D: BlockDevice>(
             .map(|(k, _)| (k.objectid, k.offset))
             .collect();
     }
-    let there: BTreeSet<(u64, u64)> = groups.iter().map(|(k, _)| (k.objectid, k.offset)).collect();
-    let expected: BTreeSet<(u64, u64)> = expected.into_iter().collect();
-    for (gs, gl) in expected.difference(&there) {
+    let mut there: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for (k, _) in &groups {
+        there.insert((k.objectid, k.offset));
+    }
+    let mut wanted: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for at in expected {
+        wanted.insert(at);
+    }
+    for (gs, gl) in wanted.difference(&there) {
         r.bad(format!("block group ({gs}, {gl}) is missing"));
     }
-    for (gs, gl) in there.difference(&expected) {
+    for (gs, gl) in there.difference(&wanted) {
         r.bad(format!("block group ({gs}, {gl}): wrong place or size"));
     }
     let space_end = spaces.last().map_or(0, |x| x.1);
-    let wins = pinned_windows(s, pin_id, opts)?;
-    let ws = WindowState::new(0, &wins);
+    let plan = pinned_plan(s, pin_id, opts)?;
     let ctx = super::fallible::try_box(CheckCtx {
         slot,
         ids,
@@ -691,13 +682,13 @@ fn init_ctx<D: BlockDevice>(
         space_end,
         group_blocks: g,
         data_end,
-        wins,
+        wins: Vec::new(),
         used: 0,
         cur: 0,
         seen_counts: SeenCounts::default(),
-        ws,
+        ws: WindowState::new(0),
     })?;
-    Ok(Some(ctx))
+    Ok(Some((ctx, plan)))
 }
 
 fn start_tree_walk<D: BlockDevice>(
@@ -946,7 +937,7 @@ fn run_window_step<D: BlockDevice>(
                 &w,
                 &mut ctx.ws.own,
                 r,
-            );
+            )?;
             tw.whole = false;
             let next_walk = finish_tree_walk(s, pin_id, ctx, tw, r)?;
             if let Some(nw) = next_walk {
@@ -972,7 +963,7 @@ fn run_window_step<D: BlockDevice>(
                     &w,
                     &mut ctx.ws.own,
                     r,
-                );
+                )?;
             }
             PinnedNodeVisit::Ok { node, first } => {
                 if first {
@@ -982,7 +973,7 @@ fn run_window_step<D: BlockDevice>(
                 }
                 if w.holds(exp.block) {
                     if !tw.in_tag_tree && is_volume_tree(tw.tree) {
-                        ctx.ws.own.push((exp.block, tw.tree));
+                        try_push(&mut ctx.ws.own, (exp.block, tw.tree))?;
                     } else {
                         *ctx.ws.parents.entry(exp.block).or_default() += 1;
                         if first {
@@ -1045,13 +1036,17 @@ fn record_bad_node(
     w: &Window,
     own: &mut Vec<(u64, u64)>,
     r: &mut Report,
-) {
+) -> Result<()> {
     if !in_tag_tree && is_volume_tree(tree) && w.holds(exp.block) {
-        own.push((exp.block, tree));
+        try_push(own, (exp.block, tree))?;
     }
-    if !first_window {
-        return;
+    if first_window {
+        report_bad_node(tree, in_tag_tree, exp, error, r);
     }
+    Ok(())
+}
+
+fn report_bad_node(tree: u64, in_tag_tree: bool, exp: &Expect, error: NxfsError, r: &mut Report) {
     if in_tag_tree {
         let owner = super::store::tag_tree_owner(tree);
         r.bad(format!(
@@ -1108,8 +1103,13 @@ fn read_extents<D: BlockDevice>(
     ctx: &mut CheckCtx,
     r: &mut Report,
 ) -> Result<()> {
-    let (Some(&w), Some(from)) = (ctx.wins.get(ctx.ws.wi), ctx.ws.items_from.take()) else {
+    let Some(&w) = ctx.wins.get(ctx.ws.wi) else {
         return Ok(());
+    };
+    let from = match core::mem::replace(&mut ctx.ws.items, Items::None) {
+        Items::First => w.lo,
+        Items::From(key) => key,
+        Items::None => return Ok(()),
     };
     let vol = s.pinned_item_volume(pin_id)?;
     let items = match s.pinned_range(pin_id, EXTENT_TREE, from, w.hi, ITEMS_PER_STEP) {
@@ -1121,8 +1121,10 @@ fn read_extents<D: BlockDevice>(
             return Ok(());
         }
     };
-    if items.len() == ITEMS_PER_STEP {
-        ctx.ws.items_from = items.last().and_then(|(k, _)| k.next());
+    if items.len() == ITEMS_PER_STEP
+        && let Some(next) = items.last().and_then(|(k, _)| k.next())
+    {
+        ctx.ws.items = Items::From(next);
     }
     ctx.seen_counts.extents += items.len() as u64;
     let lz4 = |v: &[u8]| ExtentRef::over(v).is_ok_and(|e| e.flags() & EXT_LZ4 != 0);
@@ -1141,7 +1143,7 @@ fn read_extents<D: BlockDevice>(
         }
         if let Err(why) = checked {
             if r.explained && matches!(why, FormatError::Unsupported { .. }) {
-                ctx.ws.later.push((k.objectid, k.offset));
+                try_push(&mut ctx.ws.later, (k.objectid, k.offset))?;
             }
             r.odd(format!("extent {k:?}: bad item"), why);
         }
@@ -1190,7 +1192,7 @@ fn finish_window<D: BlockDevice>(
         }
     }
     let mut own = core::mem::take(&mut ctx.ws.own);
-    own.sort_unstable();
+    sort::sort(&mut own);
     own.dedup();
     own.retain(|&(b, tree)| {
         let ok = in_region(b, 1);
@@ -1201,13 +1203,17 @@ fn finish_window<D: BlockDevice>(
     });
 
     let mut free: Vec<(u64, u64)> = Vec::new();
-    let held: Vec<(u64, u64)> = extents
-        .iter()
-        .map(|&(a, l, _)| (a, l))
-        .chain(later.into_iter().filter(|&(a, l)| in_region(a, l)))
-        .chain(ctx.bitmaps.iter().copied().filter(|b| w.holds(b.0)))
-        .chain(own.iter().map(|&(b, _)| (b, 1)))
-        .collect();
+    // (These can be too large to be allocated without fail.)
+    let mut held: Vec<(u64, u64)> =
+        try_vec_with_capacity(extents.len() + later.len() + ctx.bitmaps.len() + own.len())?;
+    held.extend(
+        extents
+            .iter()
+            .map(|&(a, l, _)| (a, l))
+            .chain(later.into_iter().filter(|&(a, l)| in_region(a, l)))
+            .chain(ctx.bitmaps.iter().copied().filter(|b| w.holds(b.0)))
+            .chain(own.iter().map(|&(b, _)| (b, 1))),
+    );
 
     for (k, v) in ctx.groups.iter().filter(|(k, _)| w.holds(k.objectid)) {
         let b = match s.pinned_group_on_disk(pin_id, k, v) {
@@ -1230,14 +1236,14 @@ fn finish_window<D: BlockDevice>(
             while at < end {
                 let (from, to) = taken.first_overlap(at, end).unwrap_or((end, end));
                 if at < from {
-                    free.push((at, from - at));
+                    try_push(&mut free, (at, from - at))?;
                 }
                 at = to;
             }
             taken.blocks()
         } else {
             while let Some((from, to)) = b.free_run(at, end, u64::MAX) {
-                free.push((from, to - from));
+                try_push(&mut free, (from, to - from))?;
                 at = to;
             }
             s.pinned_counted(pin_id, &b)?
@@ -1252,12 +1258,10 @@ fn finish_window<D: BlockDevice>(
     }
     r.free_runs += free.len() as u64;
 
-    let mut all: Vec<(u64, u64, bool)> = held
-        .iter()
-        .map(|&(a, l)| (a, l, true))
-        .chain(free.iter().map(|&(a, l)| (a, l, false)))
-        .collect();
-    all.sort_unstable();
+    let mut all: Vec<(u64, u64, bool)> = try_vec_with_capacity(held.len() + free.len())?;
+    all.extend(held.iter().map(|&(a, l)| (a, l, true)));
+    all.extend(free.iter().map(|&(a, l)| (a, l, false)));
+    sort::sort(&mut all);
     for &(a, l, is_ext) in &all {
         ctx.cur = skip_gap(ctx.cur, &ctx.spaces);
         if a != ctx.cur {

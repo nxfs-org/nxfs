@@ -25,7 +25,7 @@ Rules for all three:
 
 ## 2. What `check` compares
 
-It works in windows of whole groups, so memory depends on the size of a window, not on the volume.
+It works in windows of whole groups, so memory depends on a window, not on the volume. All trees are read for each window. A window therefore has about the same number of extents (some 300,000) and not a fixed size: a large volume with few files is checked in one pass. If an inner node of the extent tree cannot be read, the windows are 4 GiB each.
 
 - **Labels, rings:** copies, places, slots that differ, places that cannot be read.
 - **Slot:** ranges; `used_blocks`, numbers of nodes and of items against the trees; the heights and flag 2 (may say too much, never too little); `next_subvol_id`; features in use against what is found; record 3, and zeros in the blocks before each old end.

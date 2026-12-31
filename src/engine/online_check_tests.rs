@@ -439,8 +439,11 @@ fn a_check_during_random_changes_sees_the_commit_it_began_with() {
                 change_something(&mut v, &mut r, &mut snaps, n);
             }
             let copy = v.store.dev.clone();
+            // Groups, or a few leaves of the extent tree.
+            let few = r.below(2) == 0;
+            super::fsck_windows::TEST_LEAVES.set(few.then(|| 1 + r.below(3)));
             let opts = CheckOptions {
-                window_blocks: 1024,
+                window_blocks: if few { 0 } else { 1024 },
             };
             let mut cur = v.check_online_begin(&opts).unwrap();
             let begun_with = cur.generation();

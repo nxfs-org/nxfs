@@ -14,6 +14,7 @@ pub mod format;
 pub mod fs;
 pub mod fsck;
 pub mod fsck_online;
+mod fsck_windows;
 /// Fuzz entry points (`test-internals`, hosted only).
 #[cfg(all(
     feature = "test-internals",
@@ -95,6 +96,8 @@ mod files_tests;
 mod fills_tests;
 #[cfg(test)]
 mod fsck_gap_tests;
+#[cfg(test)]
+mod fsck_windows_tests;
 #[cfg(test)]
 mod fsync_error_tests;
 #[cfg(test)]

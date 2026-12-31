@@ -2081,7 +2081,7 @@ fn fsck_windows_agree_on_mutated_images() {
             log: Rc::new(RefCell::new(Vec::new())),
         };
         let mut m = Volume::mount(dev, true, (5000, 0)).unwrap();
-        let used_groups = super::fsck::windows(&m.store, &one_group).len();
+        let used_groups = super::fsck::windows(&m.store, &one_group).unwrap().len();
         assert!(used_groups >= 8, "windows {used_groups}");
         nwin = used_groups;
         let (a, b) = (m.check_with(&one_group), m.check_with(&whole));

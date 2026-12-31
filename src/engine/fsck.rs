@@ -11,14 +11,15 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 
-use super::fallible::{Noted, but_no_mem, no_mem_count, try_push};
+use super::fallible::{Noted, but_no_mem, no_mem_count, try_boxed_zero_block, try_push};
 use super::format::*;
+use super::fsck_windows::WindowPlan;
 use super::node::{Body, Node};
 use super::store::{
     BackRef, EXT_LZ4, EXT_META, ExtentItem, JOINED_FILL, SLOT_WORK, Store, is_new_tree_id,
     must_join, new_tree_id, new_tree_key, new_tree_owner,
 };
-use crate::error::NxfsError;
+use crate::error::{NxfsError, Result};
 use crate::format::END_SUBVOL;
 use crate::format::FormatError;
 use crate::format::items::check_item;
@@ -374,9 +375,9 @@ fn read_device<D: BlockDevice>(s: &Store<D>, i: usize, b: u64, buf: &mut [u8; BL
 /// The three labels of each device: good, and the same but for their places
 /// (FORMAT 2).
 #[inline(never)]
-pub(super) fn check_labels<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
-    let mut first = [0u8; BLOCK];
-    let mut buf = [0u8; BLOCK];
+pub(super) fn check_labels<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) -> Result<()> {
+    let mut first = try_boxed_zero_block()?;
+    let mut buf = try_boxed_zero_block()?;
     for (i, (name, total)) in devices(s).into_iter().enumerate() {
         let member = |b: u64| format!("{name}copy at block {b}");
         let mut good: Option<u64> = None;
@@ -395,7 +396,7 @@ pub(super) fn check_labels<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
             match good.map(|g| LabelRef::parse(&first, g)) {
                 None => {
                     good = Some(b);
-                    first = buf;
+                    first.copy_from_slice(&buf[..]);
                     if l.volume_uuid() != s.label.volume_uuid {
                         r.bad_apart(format!("labels: {} is of another volume", member(b)));
                     }
@@ -405,6 +406,7 @@ pub(super) fn check_labels<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
             }
         }
     }
+    Ok(())
 }
 
 /// Numbers in the slot that follow from items: use counts of features and the
@@ -447,8 +449,8 @@ pub(super) fn check_uses(
 /// A copy of a commit slot that cannot be read: the other one is the only one left
 /// of that commit, or a newer commit may be there.
 #[inline(never)]
-pub(super) fn check_slots_readable<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
-    let mut buf = [0u8; BLOCK];
+pub(super) fn check_slots_readable<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) -> Result<()> {
+    let mut buf = try_boxed_zero_block()?;
     for (i, (name, total)) in devices(s).into_iter().enumerate() {
         for b in (0..RING_SLOTS).flat_map(|k| slot_blocks(total, k)) {
             if !read_device(s, i, b, &mut buf) {
@@ -456,6 +458,7 @@ pub(super) fn check_slots_readable<D: BlockDevice>(s: &mut Store<D>, r: &mut Rep
             }
         }
     }
+    Ok(())
 }
 
 /// What a volume that has grown says about its old ends, and that nothing stands there
@@ -477,25 +480,19 @@ pub(super) fn check_old_ends<D: BlockDevice>(s: &mut Store<D>, r: &mut Report) {
 }
 
 /// Check options (REPAIR 2).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct CheckOptions {
     /// Blocks per verification window, rounded down to whole block groups
     /// (at least one). Space, ownership and data checks run one window at
     /// a time, each with a fresh tree walk; per-block facts are bitmaps.
+    /// 0, the default: windows with about the same number of extents, so that
+    /// a large volume with few files is checked in one pass.
     pub window_blocks: u64,
 }
 
-/// Default window: 2^20 blocks (4 GiB), so volumes up to that size are
-/// checked in one pass.
+/// The size of a window, 4 GiB, if the extent tree does not tell where the
+/// extents are.
 pub const DEFAULT_WINDOW_BLOCKS: u64 = 1 << 20;
-
-impl Default for CheckOptions {
-    fn default() -> Self {
-        Self {
-            window_blocks: DEFAULT_WINDOW_BLOCKS,
-        }
-    }
-}
 
 /// One verification window: blocks [start, end) (whole groups) and the key
 /// range that selects items keyed by block address in it. The first window
@@ -520,36 +517,12 @@ impl Window {
 }
 
 /// The windows covering the data region for `opts`.
-pub fn windows<D: BlockDevice>(s: &Store<D>, opts: &CheckOptions) -> Vec<Window> {
-    const MAX_WINDOWS: u64 = 4096;
-    let g = u64::from(s.label.block_group_blocks).max(1);
-    let data_end = s.alloc_end().max(1);
-    let requested = (opts.window_blocks / g).max(1).saturating_mul(g);
-    let minimum = data_end.div_ceil(MAX_WINDOWS);
-    let step = requested.max((minimum / g).max(1).saturating_mul(g));
-    let mut out = Vec::new();
-    let mut ws = 0;
-    while ws < data_end {
-        let we = ws.saturating_add(step).min(data_end);
-        out.push(Window {
-            start: ws,
-            end: we,
-            lo: if ws == 0 {
-                Key::MIN
-            } else {
-                Key::new(ws, 0, 0)
-            },
-            hi: if we == data_end {
-                Key::MAX
-            } else {
-                Key::new(we, 0, 0)
-            },
-            first: ws == 0,
-            last: we == data_end,
-        });
-        ws = we;
-    }
-    out
+pub fn windows<D: BlockDevice>(s: &Store<D>, opts: &CheckOptions) -> Result<Vec<Window>> {
+    let root = but_no_mem(s.root_ptr_shared(EXTENT_TREE))?
+        .map(|root| Store::<D>::root_expect_pub(EXTENT_TREE, root));
+    let mut plan = WindowPlan::new(opts, s.group_size(), s.alloc_end(), root)?;
+    while plan.step::<D>(|exp| s.load_node(exp))? {}
+    plan.windows()
 }
 
 /// Items of `tree` in the window's key range (the last window includes
@@ -817,8 +790,13 @@ fn check_inner<D: BlockDevice>(s: &mut Store<D>, opts: &CheckOptions) -> Report 
         r.bad("check called inside a transaction".into());
         return r;
     }
-    check_labels(s, &mut r);
-    check_slots_readable(s, &mut r);
+    // Without memory (which is noted) the report is not complete.
+    if check_labels(s, &mut r)
+        .and_then(|()| check_slots_readable(s, &mut r))
+        .is_err()
+    {
+        return r;
+    }
     check_old_ends(s, &mut r);
     r.older_slots = s.older_slot_generations();
     r.fallback_from = s.fallback_from();
@@ -1026,7 +1004,10 @@ fn check_inner<D: BlockDevice>(s: &mut Store<D>, opts: &CheckOptions) -> Report 
     let mut used = 0u64;
     let mut cur = 0;
     let mut seen_counts = SeenCounts::default();
-    let wins = windows(s, opts);
+    let Ok(wins) = windows(s, opts) else {
+        r.not_complete();
+        return r;
+    };
     for (wi, w) in wins.iter().enumerate() {
         // Nodes of this window: owner/level and parent pointers.
         let mut meta: BTreeMap<u64, (u64, u8)> = BTreeMap::new();
