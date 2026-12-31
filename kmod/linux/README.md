@@ -11,10 +11,10 @@ for production data. The supported interface on Linux is the FUSE program
 **Do not load `nxfs.ko` on a production machine.** Build and test it in a virtual
 machine (`test/run-tests.sh`).
 
-By default, `mount -t nxfs <device> <directory>` mounts the volume **read-only**.
-Write access requires an explicit `-o rw`. (Some minimal `mount` programs, for
-example the one in busybox, discard `rw` before calling the kernel. The tests use
-`fsopen`/`fsconfig`; `mount -o remount,rw` also works.)
+`mount -t nxfs <device> <directory>` mounts the volume for reading and writing,
+as with other Linux filesystems; `-o ro` mounts it read-only. (Version
+1.0.0-alpha mounted it read-only by default. Because `mount` of util-linux may
+omit `rw` when it calls the kernel, `-o rw` had no effect there.)
 
 [`WRITE_DESIGN.md`](WRITE_DESIGN.md) describes the design of the write path;
 [`TODO.md`](TODO.md) lists the remaining work.
@@ -53,7 +53,15 @@ SIMD register that the kernel would not accept.
 
 ## Tests
 
-All suites run in virtual machines with the same kernel as the module. None of
+The Rust core has unit tests that run without a kernel. They must run one at a
+time, because a failed allocation that one test provokes marks the volume check
+of another as incomplete:
+
+```sh
+cd kmod/linux/core && cargo test --release -- --test-threads=1
+```
+
+All other suites run in virtual machines with the same kernel as the module. None of
 them loads the module on the host or requires root privileges.
 
 ```sh
@@ -69,8 +77,8 @@ and `fusermount3`. `run-tests.sh` first verifies that
   directory, compressed, inline and sparse files) is identical when read through
   the module: mode, size, links, owner, times, blocks, the SHA-256 of every file
   and the target of every link;
-- a default mount and `-o ro` remain read-only and leave the volume unchanged,
-  byte for byte;
+- `-o ro` refuses changes and leaves the volume unchanged, byte for byte, and a
+  mount without options is writable;
 - four concurrent readers return the same data as the reference;
 - volumes with random corruption (`test/corrupt.py`) never crash the kernel.
 
@@ -107,7 +115,7 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 - Reading: files (read-ahead, folios of up to 64 KiB, checksum verification of
   all data read), directories, links, `statfs`, `statx` with the creation time
   and the "compressed" attribute.
-- Writing, with `-o rw`: `write` with `O_APPEND`, `O_SYNC` and `O_DSYNC`,
+- Writing: `write` with `O_APPEND`, `O_SYNC` and `O_DSYNC`,
   `splice`, `sendfile`, `truncate`, `fallocate` (default, `KEEP_SIZE`,
   `PUNCH_HOLE`, `ZERO_RANGE`), `SEEK_DATA`/`SEEK_HOLE`, `FICLONE`/
   `FICLONERANGE`, `copy_file_range` (shares aligned plain blocks), `fsync`,
@@ -115,8 +123,20 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
   reserved when a write succeeds: "no space left" is returned by `write`, not
   later by `fsync`. A store into a mapping for which no space is available
   receives `SIGBUS`.
+- `chattr +c`, `chattr -c` and `lsattr` for regular files: whether the data written from
+  then on is compressed.
+- `FIEMAP` (`filefrag`): the place of a file on the device, with the marks for
+  compressed, shared, preallocated and inline data. "Shared" includes data that a
+  snapshot could still refer to.
+- `O_DIRECT`, without any rule for the alignment: the data passes through the page
+  cache, because copy-on-write and checksums require stable pages. A write returns
+  when the data is on the device, and removes it from the cache.
 - `create`, `mkdir`, `mknod`, `symlink`, `link`, `unlink`, `rmdir`, `rename`
-  with `RENAME_NOREPLACE` and `RENAME_EXCHANGE`, `chmod`, `chown`, `utimensat`.
+  with `RENAME_NOREPLACE`, `RENAME_EXCHANGE` and `RENAME_WHITEOUT`, `chmod`, `chown`,
+  `utimensat`.
+- `O_TMPFILE`: a file without a name, to which `linkat` can give one. After a
+  crash, a file that has no name is removed.
+- overlayfs, with its upper and work directories on NXFS.
 - Extended attributes `user.*`, `trusted.*` and `security.*`, and POSIX ACLs,
   readable and writable. New files inherit the default ACL of their directory,
   and new files, directories, symlinks and special files receive initial
@@ -128,6 +148,9 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 - Replacing a file by renaming a new one over it: the data of the new file is
   written before the rename, so that programs that do not call `fsync` do not
   leave an empty file after a crash.
+- The shutdown call of Linux (`EXT4_IOC_SHUTDOWN`, `XFS_IOC_GOINGDOWN`), for the
+  administrator: with everything written, with the open transaction committed, or
+  immediately. The mount then behaves as after a failed commit.
 - After a failed commit, which is normally the result of a failed device write,
   the mount becomes read-only and every `fsync` returns `EIO` until the volume
   is mounted again. Reads continue to work.
@@ -142,10 +165,8 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
 | `rw` on a volume whose newest commit is unusable, or that is read-only | mount: `EROFS` |
 | `fallocate` (`COLLAPSE_RANGE`, `INSERT_RANGE`, `UNSHARE_RANGE`, `NO_HIDE_STALE`, `PUNCH_HOLE` without `KEEP_SIZE`, `PUNCH_HOLE` with `ZERO_RANGE`) | `EOPNOTSUPP` |
 | `FIDEDUPERANGE` | `EOPNOTSUPP` |
-| `O_DIRECT` | `EINVAL` |
-| `RENAME_WHITEOUT` (overlayfs) | `EINVAL` |
 | `nex.*` attributes | readable; writing returns `EPERM` |
-| `chattr` | not supported |
+| `chattr`, except `+c` | `EOPNOTSUPP` |
 | Swap files, NFS export, ID-mapped mounts | rejected by the kernel |
 
 `TODO.md` lists these and all other open items, including further kernel versions,

@@ -7,10 +7,12 @@
 #   - Full metadata workload parity against FUSE (identical listing + fsck clean)
 #   - Bare-mount RO, explicit RW mount options (commit=N, discard,
 #     sync), -EOPNOTSUPP data-write refusals, privileged mknod/chown/S_ISGID,
-#     RENAME_WHITEOUT -> EINVAL, open-unlinked across close, FIFREEZE/FITHAW,
+#     RENAME_WHITEOUT, O_TMPFILE, open-unlinked across close, FIFREEZE/FITHAW,
 #     remount ro <-> rw, clean umount & rmmod
-#   - Open-unlinked file + directory across hard QEMU reset (orphans reclaimed
-#     on next RW mount, fsck clean with 0 pending)
+#   - Open-unlinked file + directory and an unnamed file across hard QEMU reset
+#     (orphans reclaimed on next RW mount, fsck clean with 0 pending)
+#   - overlayfs with all its layers on the volume: the same changes there and in
+#     an ordinary directory give the same tree
 #   - Jepsen-style metadata fuzzing + fsync checkpoints across random hard QEMU
 #     resets (fsck clean + every fsynced change verified present)
 #   - Write and flush error injection (fail_write_after / fail_flush_after):
@@ -209,11 +211,10 @@ case "$CASE_MODE" in
       fail=1
     else
       grep ' /mnt/n ' /proc/mounts | sed 's/^/BARE-MOUNT /'
-      if mkdir /mnt/n/ro_denied 2>/dev/null; then
-        echo "BARE-MKDIR-UNEXPECTED-OK"
-        fail=1
+      if mkdir /mnt/n/bare; then
+        echo "BARE-MKDIR-OK"
       else
-        echo "BARE-MKDIR-REFUSED"
+        fail=1
       fi
       umount /mnt/n || { echo "BARE-UMOUNT-FAIL"; fail=1; }
     fi
@@ -343,6 +344,20 @@ case "$CASE_MODE" in
     fi
     ;;
 
+  overlay)
+    [ -s /overlay.ko ] && insmod /overlay.ko
+    if ! grep -qw overlay /proc/filesystems; then
+      echo "OVERLAY-NONE"
+    elif ! /vm-rw-meta mount-rw /dev/vda /mnt/n "commit=1"; then
+      echo "MOUNT-RW-FAIL"
+      fail=1
+    else
+      if /vm-overlay.sh /mnt/n; then echo "OVERLAY-OK"; else fail=1; fi
+      dmesg | grep overlayfs | sed 's/^/OVERLAY-KERNEL /'
+      umount /mnt/n && echo "UMOUNT-OK" || fail=1
+    fi
+    ;;
+
   *)
     echo "UNKNOWN-MODE $CASE_MODE"
     fail=1
@@ -373,6 +388,8 @@ num_aw=$((4 + fuzz_rounds))
 num_af=$((5 + fuzz_rounds))
 printf "%02d-abort-write\tabort\twrite\tinjected write -EIO -> forced RO + sticky EIO + readable\n" \
   "$num_aw" >> "$w/plan.tsv"
+printf "%02d-overlay\toverlay\t-\toverlayfs on nxfs.ko: the same tree as an ordinary directory\n" \
+  "$((6 + fuzz_rounds))" >> "$w/plan.tsv"
 printf "%02d-abort-flush\tabort\tflush\tinjected flush -EIO -> forced RO + sticky EIO + readable\n" \
   "$num_af" >> "$w/plan.tsv"
 
@@ -480,8 +497,8 @@ ENV
       [ "$vm_rc" -eq 124 ] && reasons+=("vm-timeout(${vm_timeout}s)")
       ncrash=$(crashes "$cdir/vm.clean.log")
       [ "$ncrash" != 0 ] && reasons+=("kernel-crash(${ncrash})")
-      grep -q '^BARE-MOUNT .* nxfs ro,' "$cdir/vm.clean.log" || reasons+=("bare-mount-not-ro")
-      grep -q '^BARE-MKDIR-REFUSED$' "$cdir/vm.clean.log" || reasons+=("bare-mkdir-not-refused")
+      grep -q '^BARE-MOUNT .* nxfs rw,' "$cdir/vm.clean.log" || reasons+=("bare-mount-not-rw")
+      grep -q '^BARE-MKDIR-OK$' "$cdir/vm.clean.log" || reasons+=("bare-mkdir-refused")
       grep -q '^RW-MOUNT .* nxfs rw,' "$cdir/vm.clean.log" || reasons+=("rw-mount-not-rw")
       grep -q '^RW-MOUNT .*commit=1' "$cdir/vm.clean.log" || reasons+=("rw-mount-missing-commit=1")
       grep -q '^PRIV-OK$' "$cdir/vm.clean.log" || reasons+=("priv-helper-fail")
@@ -498,7 +515,7 @@ ENV
          || ! grep -q '0 corruption finding(s), 0 leak(s), 0 pending' "$cdir/fsck.log"; then
         reasons+=("fsck-not-clean")
       fi
-      detail="bare-ro,priv,freeze,remount-ro-rw,fsck=clean"
+      detail="bare-rw,priv,freeze,remount-ro-rw,fsck=clean"
       ;;
 
     orphan-reset)
@@ -536,8 +553,8 @@ ENV
         reasons+=("fsck-crashed-not-clean")
       fi
       pending_before=$(sed -n 's/.*0 leak(s), \([0-9]*\) pending.*/\1/p' "$cdir/fsck-crashed.log" | tail -n 1)
-      if [ "${pending_before:-0}" -lt 2 ]; then
-        reasons+=("expected-2-pending-orphans(got=${pending_before:-0})")
+      if [ "${pending_before:-0}" -lt 3 ]; then
+        reasons+=("expected-3-pending-orphans(got=${pending_before:-0})")
       fi
 
       # Phase B: remount RW so background reclaim drains both orphans.
@@ -562,6 +579,48 @@ ENV
         reasons+=("fsck-recovered-not-clean")
       fi
       detail="pending=${pending_before:-0}->0,fsck=clean"
+      ;;
+
+    overlay)
+      img="$cdir/overlay.img"
+      rm -f "$img"
+      "$nxfs" mkfs "$img" 16384 --lz4 > /dev/null < /dev/null
+      echo CASE_MODE=overlay > "$cdir/case.env"
+      # The module of the running kernel, or what the image has built in.
+      : > "$cdir/overlay.ko"
+      for m in "/lib/modules/$(uname -r)/kernel/fs/overlayfs/overlay.ko"*; do
+        case $m in
+          *.zst) zstd -qdcf "$m" > "$cdir/overlay.ko" ;;
+          *.xz) xz -dc "$m" > "$cdir/overlay.ko" ;;
+          *.gz) gzip -dc "$m" > "$cdir/overlay.ko" ;;
+          *.ko) cp "$m" "$cdir/overlay.ko" ;;
+        esac
+      done
+      EXTRA="$w/vm-rw-meta $here/vm-overlay.sh $cdir/case.env $cdir/overlay.ko" \
+        "$here/mkinitrd.sh" "$cdir/initrd.cpio.gz" "$w/vm-rw-meta-guest.sh" "$ko" < /dev/null
+      set +e
+      RO=off VM_TIMEOUT="$vm_timeout" "$here/runvm.sh" "$cdir/initrd.cpio.gz" "$img" \
+        > "$cdir/vm.log" 2>&1 < /dev/null
+      vm_rc=$?
+      set -e
+      tr -d '\r' < "$cdir/vm.log" > "$cdir/vm.clean.log"
+      [ "$vm_rc" -eq 124 ] && reasons+=("vm-timeout(${vm_timeout}s)")
+      ncrash=$(crashes "$cdir/vm.clean.log")
+      [ "$ncrash" != 0 ] && reasons+=("kernel-crash(${ncrash})")
+      grep -q '^RMMOD-OK$' "$cdir/vm.clean.log" || reasons+=("no-rmmod-ok")
+      detail="fsck=clean"
+      if grep -q '^OVERLAY-NONE$' "$cdir/vm.clean.log"; then
+        detail="skipped: the kernel has no overlayfs"
+      else
+        grep -q '^OVERLAY-OK$' "$cdir/vm.clean.log" || reasons+=("overlay-differs")
+        grep -q '^UMOUNT-OK$' "$cdir/vm.clean.log" || reasons+=("no-umount-ok")
+        grep -q '^OVERLAY-KERNEL .*upper fs does not support' "$cdir/vm.clean.log" \
+          && reasons+=("overlayfs-misses-something")
+      fi
+      if ! "$nxfs" fsck "$img" > "$cdir/fsck.log" 2>&1 < /dev/null \
+         || ! grep -q '0 corruption finding(s), 0 leak(s), 0 pending' "$cdir/fsck.log"; then
+        reasons+=("fsck-not-clean")
+      fi
       ;;
 
     fuzz-reset)

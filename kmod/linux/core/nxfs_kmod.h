@@ -100,7 +100,10 @@ struct nxfs_k_mount_opts {
 #define NXFS_K_FALLOC_PUNCH_HOLE	0x02U
 #define NXFS_K_FALLOC_ZERO_RANGE	0x10U
 
-/* Max bytes per nxfs_k_fallocate() or nxfs_k_clone_range() call. */
+/*
+ * Max bytes per nxfs_k_fallocate() or nxfs_k_clone_range() call, without a hole
+ * at the start (nxfs_k_unmapped()).
+ */
 #define NXFS_K_RANGE_MAX		(16U * 1024U * 1024U)
 
 struct nxfs_k_setattr {
@@ -120,6 +123,7 @@ struct nxfs_k_setattr {
 /* Rename flags (match Linux RENAME_* and engine RENAME_*). */
 #define NXFS_K_RENAME_NOREPLACE		(1U << 0)
 #define NXFS_K_RENAME_EXCHANGE		(1U << 1)
+#define NXFS_K_RENAME_WHITEOUT		(1U << 2)
 
 /*
  * Return 1 to continue emitting, 0 to stop (normally a full dir buffer).
@@ -177,6 +181,7 @@ nxfs_ssize_t nxfs_k_listxattr(struct nxfs_k *fs, nxfs_u64_t ino,
 			      nxfs_u32_t trusted);
 
 /* Metadata, durability, reclaim, and status entry points. */
+/* `name` NULL: a file without one, pinned as by nxfs_k_open_pin(). */
 int nxfs_k_create(struct nxfs_k *fs, nxfs_u64_t dir_ino,
 		  const unsigned char *name, nxfs_size_t name_len,
 		  nxfs_u32_t mode, nxfs_u32_t uid, nxfs_u32_t gid,
@@ -195,9 +200,10 @@ int nxfs_k_symlink(struct nxfs_k *fs, nxfs_u64_t dir_ino,
 		   const unsigned char *target, nxfs_size_t target_len,
 		   nxfs_u32_t uid, nxfs_u32_t gid,
 		   nxfs_s64_t sec, nxfs_u32_t nsec, struct nxfs_k_attr *out);
+/* `unnamed`: `ino` can be a pinned file without a name. */
 int nxfs_k_link(struct nxfs_k *fs, nxfs_u64_t ino,
 		nxfs_u64_t new_dir_ino,
-		const unsigned char *name, nxfs_size_t name_len,
+		const unsigned char *name, nxfs_size_t name_len, _Bool unnamed,
 		nxfs_s64_t sec, nxfs_u32_t nsec, struct nxfs_k_attr *out);
 int nxfs_k_unlink(struct nxfs_k *fs, nxfs_u64_t dir_ino,
 		  const unsigned char *name, nxfs_size_t name_len,
@@ -205,12 +211,14 @@ int nxfs_k_unlink(struct nxfs_k *fs, nxfs_u64_t dir_ino,
 int nxfs_k_rmdir(struct nxfs_k *fs, nxfs_u64_t dir_ino,
 		 const unsigned char *name, nxfs_size_t name_len,
 		 nxfs_s64_t sec, nxfs_u32_t nsec);
+/* `uid`, `gid`: the owner of a whiteout. */
 int nxfs_k_rename(struct nxfs_k *fs,
 		  nxfs_u64_t old_dir, const unsigned char *old_name,
 		  nxfs_size_t old_len,
 		  nxfs_u64_t new_dir, const unsigned char *new_name,
 		  nxfs_size_t new_len,
-		  nxfs_u32_t flags, nxfs_s64_t sec, nxfs_u32_t nsec);
+		  nxfs_u32_t flags, nxfs_u32_t uid, nxfs_u32_t gid,
+		  nxfs_s64_t sec, nxfs_u32_t nsec);
 int nxfs_k_setattr(struct nxfs_k *fs, nxfs_u64_t ino,
 		   const struct nxfs_k_setattr *req,
 		   nxfs_s64_t sec, nxfs_u32_t nsec, struct nxfs_k_attr *out);
@@ -223,6 +231,12 @@ int nxfs_k_commit_batch(struct nxfs_k *fs, nxfs_s64_t sec, nxfs_u32_t nsec);
 int nxfs_k_reclaim_step(struct nxfs_k *fs, nxfs_u64_t budget, nxfs_u32_t roomy,
 			nxfs_s64_t sec, nxfs_u32_t nsec, int *more_pending);
 int nxfs_k_is_aborted(struct nxfs_k *fs);
+/*
+ * Drop the open batch, or commit it first (@commit), and refuse every change
+ * from here on, as after a failed commit. 0, or -errno of the commit.
+ */
+int nxfs_k_shut_down(struct nxfs_k *fs, _Bool commit, nxfs_s64_t sec,
+		     nxfs_u32_t nsec);
 /* Whether a call has panicked: every later one but this fails with -EIO. */
 _Bool nxfs_k_is_dead(struct nxfs_k *fs);
 int nxfs_k_avail_blocks(struct nxfs_k *fs, nxfs_u64_t *out_avail);
@@ -238,17 +252,42 @@ int nxfs_k_write(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t off,
 		 nxfs_s64_t sec, nxfs_u32_t nsec, struct nxfs_k_attr *out);
 /*
  * Preallocate, punch or zero at most NXFS_K_RANGE_MAX bytes; mode is made of
- * NXFS_K_FALLOC_*. out may be NULL.
+ * NXFS_K_FALLOC_*. out may be NULL. For a punch, the bytes that
+ * nxfs_k_unmapped() returns for the range come on top.
  */
 int nxfs_k_fallocate(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u32_t mode,
 		     nxfs_u64_t off, nxfs_u64_t len, nxfs_s64_t sec,
 		     nxfs_u32_t nsec, struct nxfs_k_attr *out);
+/*
+ * Whether what is written to a regular file from now on is compressed. What it
+ * has stays as it is. out may be NULL.
+ */
+int nxfs_k_set_compression(struct nxfs_k *fs, nxfs_u64_t ino, _Bool on,
+			   nxfs_s64_t sec, nxfs_u32_t nsec,
+			   struct nxfs_k_attr *out);
+/*
+ * How many of the len bytes behind off come before the first extent of the
+ * file, whether that has data or is preallocated. 0 if off is inside a block.
+ */
+int nxfs_k_unmapped(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t off,
+		    nxfs_u64_t len, nxfs_u64_t *out);
 /*
  * The next data (hole 0) or hole (hole 1) at or behind off; -ENXIO if there is
  * none before the end of the file.
  */
 int nxfs_k_seek(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t off,
 		nxfs_u32_t hole, nxfs_u64_t *out);
+/* A run of a file on the device, in bytes. @flags: FIEMAP_EXTENT_* of Linux. */
+struct nxfs_k_run {
+	nxfs_u64_t start;
+	nxfs_u64_t len;
+	nxfs_u64_t device;
+	nxfs_u32_t flags;
+	nxfs_u32_t reserved;
+};
+/* The first run that ends behind @off. 1, 0 if only holes follow, or -errno. */
+int nxfs_k_next_run(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t off,
+		    struct nxfs_k_run *out);
 /*
  * 1 if a write goes only to blocks that nxfs_k_fallocate() has reserved, 0 if
  * not, or an error. It may use NXFS_K_WRITE_PROMISED then.
@@ -256,8 +295,8 @@ int nxfs_k_seek(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t off,
 int nxfs_k_write_is_reserved(struct nxfs_k *fs, nxfs_u64_t ino, nxfs_u64_t off,
 			     nxfs_u64_t len);
 /*
- * Clone at most NXFS_K_RANGE_MAX bytes; what cannot be shared is copied.
- * *cloned: how many it were, also fewer than asked for. out may be NULL.
+ * Clone at most NXFS_K_RANGE_MAX bytes behind the hole that both files have at
+ * the start; what cannot be shared is copied. *cloned: how many it were, also fewer than asked for. out may be NULL.
  */
 int nxfs_k_clone_range(struct nxfs_k *fs, nxfs_u64_t src_ino,
 		       nxfs_u64_t src_off, nxfs_u64_t dst_ino,
@@ -280,8 +319,9 @@ struct nxfs_k_xattr {
 };
 /*
  * Initial security.* attributes for the next nxfs_k_create, _mkdir, _mknod or
- * _symlink, stored in the same transaction as the creation (and any ACLs from
- * nxfs_k_next_acls), or dropped if it fails. Replaces any list staged earlier.
+ * _symlink, or for the whiteout of the next nxfs_k_rename. They are stored in
+ * the same transaction (as are any ACLs from nxfs_k_next_acls), or dropped if it
+ * fails. Replaces any list staged earlier.
  */
 int nxfs_k_next_xattrs(struct nxfs_k *fs, const struct nxfs_k_xattr *xattrs,
 		       nxfs_size_t count);

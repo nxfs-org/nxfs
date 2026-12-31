@@ -19,17 +19,21 @@ ops=${OPS:-6000}
 
 # The same operations on FUSE and on the module, over copies of one image.
 # With the test hook PARAMETER=VALUE, if given.
-workload() { # SEED OPTIONS [PARAMETER=VALUE] CASEDIR
-  local seed=$1 opts=$2 cdir=${!#} hook=""
-  [ $# = 3 ] || hook="echo ${3#*=} > /sys/module/nxfs/parameters/${3%%=*} || fail hook"
+workload() { # SEED OPTIONS [PARAMETER=VALUE|compressed] CASEDIR
+  local seed=$1 opts=$2 cdir=${!#} hook="" kind=workload
+  if [ "$3" = compressed ]; then
+    kind=workload-compressed
+  else
+    [ $# = 3 ] || hook="echo ${3#*=} > /sys/module/nxfs/parameters/${3%%=*} || fail hook"
+  fi
   "$nxfs" mkfs "$cdir/kmod.img" 65536 --force --lz4 > /dev/null
   cp "$cdir/kmod.img" "$cdir/fuse.img"
   fuse_mount "$cdir/fuse.img"
-  "$w/vm-rw-data" workload "$w/mnt" "$seed" "$ops" > "$cdir/host.log" 2>&1 \
+  "$w/vm-rw-data" $kind "$w/mnt" "$seed" "$ops" > "$cdir/host.log" 2>&1 \
     < /dev/null || reasons+=("host: $(tail -1 "$cdir/host.log")")
   fuse_umount
   run_guest "$cdir" "$hook
-rw '$opts'; data workload \$N $seed $ops; um; rw; list; um" \
+rw '$opts'; data $kind \$N $seed $ops; um; rw; list; um" \
     "$cdir/kmod.img"
   want "$cdir" "WORKLOAD-OK ops=$ops"
   fsck_clean "$cdir" "$cdir/kmod.img"
@@ -38,7 +42,7 @@ rw '$opts'; data workload \$N $seed $ops; um; rw; list; um" \
   fuse_listing "$cdir/fuse.img" | awk '{ $4 = $5 = ""; print }' > "$cdir/ref.txt"
   awk '{ $4 = $5 = ""; print }' "$cdir/vm.txt" | diff "$cdir/ref.txt" - \
     > "$cdir/ref.diff" || reasons+=("result differs from the FUSE run")
-  detail="seed $seed, $ops operations, options '$opts'${hook:+, $3}, $(wc -l < "$cdir/vm.txt") files as on FUSE"
+  detail="seed $seed, $ops operations, options '$opts'$([ $# = 3 ] || echo ", $3"), $(wc -l < "$cdir/vm.txt") files as on FUSE"
 }
 
 semantics() {
@@ -193,6 +197,8 @@ lifecycle() { # freeze, remount and unmount with dirty pages
   run_guest "$1" 'head -c 30000000 /dev/urandom > /tmp/r
 rw commit=60
 data freeze $N /dev/vda
+mkdir $N/open; mount -o remount,rw,discard $N || fail "remount with an open batch"
+rmdir $N/open || fail "a change before a remount"
 cp /tmp/r $N/r1; mount -o remount,ro $N || fail "remount ro"
 { echo x > $N/no; } 2> /dev/null && fail "a write on a read-only mount"
 drop; cmp /tmp/r $N/r1 || fail "after remount ro"
@@ -227,6 +233,37 @@ rw; ls -l \$N; um" "$cdir/a.img"
   [ "$mode" = writeback ] || want "$cdir" " nxfs ro,"
   fsck_clean "$cdir" "$cdir/a.img"
   detail="mode $mode"
+}
+
+# The shutdown call of Linux: 0 writes all, 1 commits without the pages, 2 drops
+# what is not committed. After each: changes fail, nothing hangs (the first
+# freezes the volume meanwhile), and a new mount has what it must.
+shutdown() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 32768 --force --lz4 > /dev/null
+  run_guest "$1" 'head -c 3000000 /dev/urandom > /tmp/r
+for how in 0 1 2; do
+  rw commit=60
+  mkdir $N/old$how; cp /tmp/r $N/old$how/f; sync
+  mkdir $N/new$how; cp /tmp/r $N/new$how/f
+  data shutdown $N $how
+  grep -q " $N nxfs ro," /proc/mounts || fail "$how: still read-write"
+  mkdir $N/more 2> /dev/null && fail "$how: a change after it"
+  { echo x >> $N/old$how/f; } 2> /dev/null && fail "$how: a write after it"
+  touch -c $N/old$how/f 2> /dev/null && fail "$how: times after it"
+  sync; data shutdown $N $how again
+  um; rw commit=60
+  cmp /tmp/r $N/old$how/f || fail "$how: data from before"
+  case $how in
+    0) cmp /tmp/r $N/new0/f || fail "0: new data" ;;
+    1) [ -e $N/new1/f ] || fail "1: a new name" ;;
+    2) [ ! -e $N/new2 ] || fail "2: a name that was not committed" ;;
+  esac
+  um
+done
+echo SHUTDOWN-OK' "$1/a.img"
+  want "$1" SHUTDOWN-OK
+  fsck_clean "$1" "$1/a.img"
+  detail="with everything, with the names, with nothing"
 }
 
 # With POSIX ACLs the VFS leaves the umask to the file system.
@@ -428,6 +465,7 @@ run_case 02-workload-discard workload 2 commit=5,discard
 # Memory too short for copies of the blocks: they are written from the caller's.
 run_case 02-workload-no-copy workload 3 commit=1 fail_copy_every=1
 run_case 02-workload-few-copies workload 4 commit=1 fail_copy_every=3
+run_case 02-workload-compressed workload 5 commit=1 compressed
 run_case 03-semantics semantics
 run_case 04-concurrent concurrent
 run_case 05-fill-small fill 24576 3
@@ -449,6 +487,7 @@ run_case 26-forced-release forced_release
 run_case 27-odd-size odd_size
 run_case 28-lost-write lost_write
 run_case 29-later-flag later_flag
+run_case 30-shutdown shutdown
 if have_fsx; then # with mappings: run-rw-mmap.sh
   run_case 10-fsx fsx 1 "-W -l 400000 -o 60000"
   run_case 12-fsx-busy fsx 3 "-W -l 300000 -o 50000" busy

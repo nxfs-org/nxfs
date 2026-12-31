@@ -5,14 +5,33 @@ use super::*;
 
 impl<D: BlockDevice> Volume<D> {
     pub fn link(&mut self, r: InodeRef, dir: InodeRef, name: &[u8]) -> Result<()> {
+        self.add_link(r, dir, name, false)
+    }
+
+    /// `link` that also gives a name to an open file without one: made by
+    /// `create_unnamed`, or deleted. (Only the caller knows which it is.)
+    pub fn link_unnamed(&mut self, r: InodeRef, dir: InodeRef, name: &[u8]) -> Result<()> {
+        self.add_link(r, dir, name, true)
+    }
+
+    fn add_link(&mut self, r: InodeRef, dir: InodeRef, name: &[u8], unnamed: bool) -> Result<()> {
         valid_name(name)?;
-        self.txn(Class::Adding, Cost::LINK, |v| {
+        // (The inode, its mark, and the flag for marks.)
+        let more = Cost::items(if unnamed { 2 } else { 0 }, 0);
+        self.txn(Class::Adding, Cost::LINK + more, |v| {
             let mut i = v.checked(r)?;
             if i.is_dir() {
                 return Err(NxfsError::PermissionDenied);
             }
             if i.nlink == 0 {
-                return Err(NxfsError::NotFound);
+                if !unnamed || !v.open.contains_key(&r.ino) {
+                    return Err(NxfsError::NotFound);
+                }
+                // From now on the mark means what is behind the end of the file.
+                let eof = i.size.div_ceil(BLOCK as u64);
+                if v.next_extent(r.ino, eof, u64::MAX)?.is_none() {
+                    v.store.mark_clear(v.store.selected(), r.ino)?;
+                }
             }
             let mut d = v.checked(dir)?;
             if !d.is_dir() {
@@ -194,18 +213,36 @@ impl<D: BlockDevice> Volume<D> {
         dname: &[u8],
         flags: u32,
     ) -> Result<()> {
+        self.rename_made(sdir, sname, ddir, dname, flags)
+            .map(|_| ())
+    }
+
+    /// `rename`, which returns what `RENAME_WHITEOUT` has made in the place of the source.
+    pub fn rename_made(
+        &mut self,
+        sdir: InodeRef,
+        sname: &[u8],
+        ddir: InodeRef,
+        dname: &[u8],
+        flags: u32,
+    ) -> Result<Option<InodeRef>> {
         valid_name(sname)?;
         valid_name(dname)?;
-        if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0
-            || flags == RENAME_NOREPLACE | RENAME_EXCHANGE
+        if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0
+            || flags & RENAME_EXCHANGE != 0 && flags != RENAME_EXCHANGE
         {
             return Err(NxfsError::Invalid);
         }
         if flags & RENAME_EXCHANGE != 0 {
-            return self.exchange(sdir, sname, ddir, dname);
+            return self.exchange(sdir, sname, ddir, dname).map(|()| None);
         }
+        let whiteout = flags & RENAME_WHITEOUT != 0;
+        let (class, cost) = match whiteout {
+            true => (Class::Adding, Cost::RENAME + Cost::CREATE),
+            false => (Class::Giving, Cost::RENAME),
+        };
         let target = self.locate_entry_full(ddir.ino, dname)?;
-        let orphan = self.txn(Class::Giving, Cost::RENAME, move |v| {
+        let (orphan, made) = self.txn(class, cost, move |v| {
             for d in [sdir, ddir] {
                 let i = v.checked(d)?;
                 if !i.is_dir() {
@@ -230,7 +267,7 @@ impl<D: BlockDevice> Volume<D> {
                 return Err(NxfsError::Exist);
             }
             if sdir.ino == ddir.ino && sname == dname {
-                return Ok(None);
+                return Ok((None, None));
             }
             if src.is_dir()
                 && sdir.ino != ddir.ino
@@ -239,10 +276,11 @@ impl<D: BlockDevice> Volume<D> {
                 return Err(NxfsError::Invalid); // a directory under itself
             }
             let mut orphan = None;
+            let mut place = None;
             if let Some(target) = de {
                 let de_ino = target.entry.ino;
                 if de_ino == source_ino {
-                    return Ok(None); // same inode: POSIX no-op
+                    return Ok((None, None)); // same inode: POSIX no-op
                 }
                 let dst = v.inode(de_ino)?;
                 match (src.is_dir(), dst.is_dir()) {
@@ -250,7 +288,10 @@ impl<D: BlockDevice> Volume<D> {
                     (false, true) => return Err(NxfsError::IsDir),
                     _ => {}
                 }
-                let de = v.remove_located_entry(ddir.ino, target)?;
+                // The name keeps its place in the directory: a listing that is
+                // under way meets it exactly once, before or after the call.
+                let de = v.remove_located_entry_keep(ddir.ino, target, true)?;
+                place = Some(de.index);
                 if dst.is_dir() {
                     if v.drop_dir(de.ino, ddir.ino, dname)? {
                         orphan = Some(de.ino);
@@ -266,20 +307,33 @@ impl<D: BlockDevice> Volume<D> {
                 source
             };
             let same_dir = sdir.ino == ddir.ino;
-            let se = v.remove_located_entry_keep(sdir.ino, source, same_dir)?;
+            // Without a target, a rename inside one directory keeps the place of
+            // the source: a listing never meets the file again at the end.
+            // (A whiteout takes that place, as it has the name.)
+            let keep = same_dir && place.is_none() && !whiteout;
+            let se = v.remove_located_entry_keep(sdir.ino, source, keep || whiteout)?;
+            if keep {
+                place = Some(se.index);
+            }
+            let index = match place {
+                Some(index) => {
+                    v.add_entry_at_index(ddir.ino, dname, se.ino, se.ty, index, true)?;
+                    index
+                }
+                None => v.add_entry(ddir.ino, dname, se.ino, se.ty)?,
+            };
             if same_dir {
-                // Keep the entry's existing DIR_INDEX slot on same-directory
-                // rename so an in-flight readdir loop never revisits it at the
-                // tail; add_entry_at_index overwrites that index item.
-                v.add_entry_at_index(ddir.ino, dname, se.ino, se.ty, se.index, true)?;
-                v.rename_ref(se.ino, sdir.ino, sname, se.index, dname)?;
+                v.rename_ref(se.ino, sdir.ino, sname, index, dname)?;
             } else {
                 v.remove_ref(se.ino, sdir.ino, sname)?;
-                let idx = v.add_entry(ddir.ino, dname, se.ino, se.ty)?;
-                v.add_ref(se.ino, ddir.ino, idx, dname)?;
+                v.add_ref(se.ino, ddir.ino, index, dname)?;
             }
             src.ctime = v.now;
             v.put_inode(se.ino, &mut src)?;
+            let made = match whiteout {
+                true => Some(v.add_whiteout(sdir.ino, sname, se.index)?),
+                false => None,
+            };
             if src.is_dir() && sdir.ino != ddir.ino {
                 let mut a = v.inode(sdir.ino)?;
                 a.nlink = a.nlink.checked_sub(1).ok_or(NxfsError::Corrupted)?;
@@ -292,11 +346,30 @@ impl<D: BlockDevice> Volume<D> {
             if ddir.ino != sdir.ino {
                 v.touch_dir(ddir.ino)?;
             }
-            Ok(orphan)
+            Ok((orphan, made))
         })?;
         if let Some(ino) = orphan {
             self.reclaim_after_commit(ino);
         }
-        Ok(())
+        Ok(made)
+    }
+
+    /// What overlayfs leaves for a name that its lower layer still has: a character
+    /// device 0/0, at the place `index` that the name had.
+    fn add_whiteout(&mut self, dir: u64, name: &[u8], index: u64) -> Result<InodeRef> {
+        let d = self.inode(dir)?;
+        let ino = self.alloc_ino()?;
+        let generation = self.store.txn_gen();
+        let mut i = InodeItem::new(generation, S_IFCHR, 1, self.now);
+        i.uid = self.creator.0;
+        i.gid = match d.mode & S_ISGID != 0 {
+            true => d.gid,
+            false => self.creator.1,
+        };
+        self.add_entry_at_index(dir, name, ino, file_type(S_IFCHR), index, true)?;
+        self.add_ref(ino, dir, index, name)?;
+        i.change_seq = 0;
+        self.put_inode(ino, &mut i)?;
+        Ok(InodeRef { ino, generation })
     }
 }

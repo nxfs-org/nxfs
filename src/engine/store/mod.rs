@@ -1952,14 +1952,14 @@ impl<D: BlockDevice> Store<D> {
         if self.needs_remount {
             return Err(NxfsError::Io);
         }
-        if self.txn.is_some() {
-            return Err(NxfsError::Invalid);
-        }
         if self.why_read_only.is_some() {
             return Err(NxfsError::ReadOnly);
         }
         if !self.read_only {
-            return Ok(());
+            return Ok(()); // (also with an open transaction)
+        }
+        if self.txn.is_some() {
+            return Err(NxfsError::Invalid);
         }
         self.enough_members();
         if self.why_read_only.is_some() {

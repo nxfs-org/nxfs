@@ -30,8 +30,8 @@ NXFS is used through the `nxfs` command and a FUSE mount.
   ([`docs/v1/SPACE.md`](docs/v1/SPACE.md)).
 - **POSIX file support.** Hard links, symbolic links, device nodes, extended attributes,
   POSIX ACLs, preallocation, sparse files, block-sharing copies, inline storage of small
-  files, and optional LZ4 compression (`mount -o compress` on volumes formatted with `--lz4`;
-  per-file `chattr +c` is not yet exposed).
+  files, and optional LZ4 compression (`mount -o compress` on volumes formatted with
+  `--lz4`, or `chattr +c` for a single file).
 - **Check and repair.** `nxfs fsck` performs a complete read-only check. Repair runs only
   on explicit request ([`docs/v1/REPAIR.md`](docs/v1/REPAIR.md)).
 - **Encrypted subvolumes** (experimental, see below).

@@ -772,7 +772,7 @@ mod txn;
 mod work;
 mod write;
 pub(crate) use dir::WayUp;
-pub use prealloc::{FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE};
+pub use prealloc::{FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE, FileRun};
 pub(crate) use xattr::valid_xattr_name;
 pub(crate) use xattr::{XATTR_BACKREF, XEntry, XValue, decode_xattrs, without_runs};
 pub use xattr::{XATTR_CREATE, XATTR_INLINE_MAX, XATTR_REPLACE, XATTR_VALUE_MAX};
@@ -810,6 +810,8 @@ pub const MAX_SYMLINK: usize = 4095;
 
 pub const RENAME_NOREPLACE: u32 = 1;
 pub const RENAME_EXCHANGE: u32 = 2;
+/// Leave a character device 0/0 at the old name (for overlayfs).
+pub const RENAME_WHITEOUT: u32 = 4;
 
 pub(crate) fn file_type(mode: u32) -> u8 {
     ((mode & S_IFMT) >> 12) as u8

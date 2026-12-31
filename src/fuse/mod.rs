@@ -11,21 +11,21 @@ use fuser::consts::{
 };
 use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, MountOption, ReplyAttr, ReplyCreate, ReplyData,
-    ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyLseek, ReplyOpen, ReplyStatfs,
-    ReplyWrite, ReplyXattr, Request, TimeOrNow,
+    ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty, ReplyEntry, ReplyIoctl, ReplyLseek, ReplyOpen,
+    ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow,
 };
 use libc::{EINVAL, ENOSYS, ERANGE};
 use nxfs::NxfsError;
 use nxfs::engine::format::{MAX_NAME, ROOT_INO};
 use nxfs::engine::fs::{
-    AtimeMode, Class, Cost, Discards, Durability, InodeItem, InodeRef, MountOptions,
-    RECLAIM_ITEMS_PER_TXN, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
-    SetAttr, Strip, SubvolInfo, Volume,
+    AtimeMode, Class, Cost, Discards, Durability, INODE_COMPRESS, InodeItem, InodeRef,
+    MountOptions, RECLAIM_ITEMS_PER_TXN, RENAME_WHITEOUT, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO,
+    S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK, SetAttr, Strip, SubvolInfo, Volume,
 };
 use nxfs::engine::fsck::{CheckOptions, format_report};
 use nxfs::engine::fsck_online::OnlineCheckCursor;
 use nxfs::engine::send::{SendCursor, SendOptions};
-use nxfs::storage::BlockDevice;
+use nxfs::storage::{BLOCK_SIZE, BlockDevice};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt::Write as _;

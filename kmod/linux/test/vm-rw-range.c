@@ -384,6 +384,56 @@ static void test_held_pages(const char *dir, const unsigned char *buf)
 	close(src);
 }
 
+/* The largest file there can be, with little in it: a hole takes no time. */
+static void test_long_holes(const char *dir)
+{
+	const off_t max = 0x7fffffffffffffffLL, far = 1LL << 62;
+	static unsigned char buf[2 * PAGE], got[2 * PAGE];
+	char ps[PATH_MAX], pd[PATH_MAX];
+	time_t start = time(NULL);
+	struct stat st;
+	int src, dst;
+	void *map;
+
+	pattern(buf, sizeof(buf), 11, 3, 0);
+	path_to(ps, dir, "long_src");
+	path_to(pd, dir, "long_dst");
+	src = open_ok(ps, O_CREAT | O_TRUNC | O_RDWR);
+	dst = open_ok(pd, O_CREAT | O_TRUNC | O_RDWR);
+	write_all(src, buf, sizeof(buf), far, "far");
+	CHECK(!ftruncate(src, max), "ftruncate max");
+	CHECK(!ioctl(dst, FICLONE, src), "FICLONE of a sparse file");
+	CHECK(!fstat(dst, &st) && st.st_size == max, "long clone size");
+	CHECK(lseek(dst, 0, SEEK_DATA) == far, "long clone: data at %lld",
+	      (long long)lseek(dst, 0, SEEK_DATA));
+	CHECK(pread(dst, got, sizeof(got), far) == sizeof(got) &&
+	      !memcmp(got, buf, sizeof(got)), "long clone data");
+
+	/* What is only in memory yet is in the middle of a hole on the disk. */
+	map = mmap(NULL, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, dst, far / 2);
+	CHECK(map != MAP_FAILED, "mmap of the hole");
+	memset(map, 0x5a, PAGE);
+	CHECK(!ioctl(src, FICLONE, dst), "FICLONE back");
+	CHECK(pread(src, got, PAGE, far / 2) == PAGE && got[0] == 0x5a &&
+	      got[PAGE - 1] == 0x5a, "a dirty page is missing in the clone");
+	memset(map, 0x6b, PAGE);
+	CHECK(!fallocate(dst, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0,
+			 max), "punch of everything");
+	CHECK(*(unsigned char *)map == 0, "a mapped page is not punched");
+	munmap(map, PAGE);
+	CHECK(lseek(dst, 0, SEEK_DATA) < 0 || lseek(dst, 0, SEEK_DATA) >=
+	      max / PAGE * PAGE, "something is left behind a punch");
+	CHECK(!fsync(dst) && !fstat(dst, &st) && st.st_blocks <= 8 &&
+	      st.st_size == max, "blocks after the punch: %lld",
+	      (long long)st.st_blocks);
+	CHECK(time(NULL) - start < 60, "holes took %lld s",
+	      (long long)(time(NULL) - start));
+	close(src);
+	close(dst);
+	/* (Nothing can read such files to compare them.) */
+	CHECK(!unlink(ps) && !unlink(pd), "unlink long files");
+}
+
 static void test_clone(const char *dir)
 {
 	static unsigned char buf[16 * PAGE], got[16 * PAGE];
@@ -538,6 +588,7 @@ static void test_clone(const char *dir)
 	close(dst);
 
 	test_held_pages(dir, buf);
+	test_long_holes(dir);
 	printf("CLONE-OK\n");
 }
 

@@ -149,6 +149,24 @@ impl Mount {
         if rc == 0 { Ok(out) } else { Err(rc) }
     }
 
+    fn unmapped(&self, ino: u64, off: u64, len: u64) -> u64 {
+        let mut out = u64::MAX;
+        assert_eq!(
+            unsafe { nxfs_k_unmapped(self.fs, ino, off, len, &mut out) },
+            0
+        );
+        out
+    }
+
+    fn next_run(&self, ino: u64, off: u64) -> Result<Option<NxfsKRun>, i32> {
+        let mut out = NxfsKRun::default();
+        match unsafe { nxfs_k_next_run(self.fs, ino, off, &mut out) } {
+            0 => Ok(None),
+            1 => Ok(Some(out)),
+            rc => Err(rc),
+        }
+    }
+
     fn clone_range(
         &mut self,
         src: u64,
@@ -303,6 +321,42 @@ fn fallocate_modes_and_errors() {
 }
 
 #[test]
+fn next_run_has_the_flags_of_fiemap() {
+    reset_write_hook();
+    let mut v = Volume::mount(formatted_disk(8192), false, (1000, 0)).unwrap();
+    let root = v.root().unwrap();
+    let comp = v.create(root, b"comp", 0o644).unwrap();
+    v.set_compression(comp, true).unwrap();
+    v.write_at(comp, 0, &alloc::vec![0x5a; 4 * PAGE]).unwrap();
+    let mut m = Mount::new(v.unmount().unwrap(), 0);
+    let p = PAGE as u64;
+
+    let run = m.next_run(comp.ino, p).unwrap().unwrap();
+    assert_eq!((run.start, run.len, run.flags), (0, 4 * p, 0x8));
+    assert_ne!(run.device, 0);
+
+    let f = m.create(b"f");
+    assert_eq!(m.next_run(f, 0), Ok(None));
+    assert_eq!(m.write(f, p, &alloc::vec![1; PAGE]), 0);
+    assert_eq!(m.fallocate(f, 0, 8 * p, 2 * p).0, 0);
+    let run = m.next_run(f, 0).unwrap().unwrap();
+    assert_eq!((run.start, run.len, run.flags), (p, p, 0));
+    let run = m.next_run(f, 2 * p).unwrap().unwrap();
+    assert_eq!((run.start, run.len, run.flags), (8 * p, 2 * p, 0x800));
+    assert_eq!(m.next_run(f, 10 * p), Ok(None));
+
+    let g = m.create(b"g");
+    assert_eq!(m.clone_range(f, p, g, 0, p).0, 0);
+    assert_eq!(unsafe { nxfs_k_commit_batch(m.fs, 30_000, 0) }, 0);
+    for ino in [f, g] {
+        assert_eq!(m.next_run(ino, 0).unwrap().unwrap().flags, 0x2000);
+    }
+
+    assert_eq!(m.next_run(m.root, 0), Err(-EINVAL));
+    assert_eq!(m.next_run(1 << 40, 0), Err(-ENOENT));
+}
+
+#[test]
 fn seek_data_and_hole_all_extent_kinds() {
     reset_write_hook();
     let mut v = Volume::mount(formatted_disk(8192), false, (1000, 0)).unwrap();
@@ -412,10 +466,6 @@ fn clone_range_shares_blocks_and_handles_edge_cases() {
 
     // Argument validation.
     assert_eq!(m.clone_range(src, 0, dst, 0, 0).0, -EINVAL);
-    assert_eq!(
-        m.clone_range(src, 0, dst, 0, NXFS_K_RANGE_MAX + 1).0,
-        -EINVAL
-    );
     assert_eq!(
         m.clone_range(src, 0, dst, i64::MAX as u64, PAGE as u64).0,
         -EFBIG
@@ -530,6 +580,11 @@ fn range_ops_fit_kernel_stack_budgets() {
                 Ok(_) => 0,
                 Err(e) => e,
             });
+            measure("run", &mut || match m.next_run(dst, 0) {
+                Ok(Some(_)) => 0,
+                Ok(None) => 1,
+                Err(e) => e,
+            });
             measure("clone", &mut || {
                 m.clone_range(src, 0, dst, 0, (32 * PAGE) as u64).0
             });
@@ -547,4 +602,87 @@ fn range_ops_fit_kernel_stack_budgets() {
         };
         assert!(peak <= limit, "{name}: {peak} B > {limit} B");
     }
+}
+
+/// Files of the largest size with a few extents: one call passes a hole of any length,
+/// and `NXFS_K_RANGE_MAX` limits what is behind it.
+#[test]
+fn range_calls_pass_a_hole_in_one_step() {
+    reset_write_hook();
+    let mut m = Mount::new(formatted_disk(16384), 0);
+    let (src, dst) = (m.create(b"src"), m.create(b"dst"));
+    let page = PAGE as u64;
+    let far = 1u64 << 62;
+    let max = i64::MAX as u64;
+    let block = alloc::vec![7; PAGE];
+    assert_eq!(m.write(src, far, &block), 0);
+    assert_eq!(m.write(src, max - 100, &block[..100]), 0);
+
+    assert_eq!(m.unmapped(src, 0, max), far);
+    assert_eq!(m.unmapped(src, 0, 5 * page + 1), 5 * page + 1);
+    assert_eq!(m.unmapped(src, 1, max), 0);
+    assert_eq!(m.unmapped(src, far, max), 0);
+    assert_eq!(m.unmapped(dst, 0, max), max);
+
+    let mut done = 0;
+    let mut calls = 0;
+    while done < max {
+        let (rc, cloned, a) = m.clone_range(src, done, dst, done, max - done);
+        assert_eq!(rc, 0);
+        assert!(cloned > 0);
+        done += cloned;
+        assert_eq!(a.size, done);
+        calls += 1;
+    }
+    assert!(calls <= 3, "{calls}");
+    assert_eq!(m.map_first(src, far / page), m.map_first(dst, far / page));
+    assert_eq!(m.seek(dst, 0, false), Ok(far));
+    assert_eq!(
+        m.seek(dst, far + page, false),
+        Ok((max - 100) / page * page)
+    );
+
+    // What the destination has at the start counts, too.
+    let other = m.create(b"other");
+    assert_eq!(m.write(other, 0, &alloc::vec![7; 8 * PAGE]), 0);
+    let (rc, cloned, _) = m.clone_range(src, 0, other, 0, max);
+    assert_eq!((rc, cloned), (0, NXFS_K_RANGE_MAX));
+
+    let punch = NXFS_K_FALLOC_PUNCH_HOLE | NXFS_K_FALLOC_KEEP_SIZE;
+    assert_eq!(m.fallocate(dst, punch, 0, max).0, -EINVAL);
+    let (rc, a) = m.fallocate(dst, punch, 0, far + NXFS_K_RANGE_MAX);
+    assert_eq!((rc, a.size), (0, max));
+    let rest = max - far - NXFS_K_RANGE_MAX;
+    let (rc, a) = m.fallocate(dst, punch, far + NXFS_K_RANGE_MAX, rest);
+    // The last block is only partly in the range: it has zeros now.
+    assert_eq!((rc, a.blocks), (0, 8));
+    assert_eq!(m.unmapped(dst, 0, max), max / page * page);
+    assert_eq!(m.commit(), 0);
+}
+
+#[test]
+fn compression_is_a_flag_of_regular_files() {
+    reset_write_hook();
+    let mut m = Mount::new(formatted_disk(8192), 0);
+    let f = m.create(b"f");
+    let data = alloc::vec![0x5c; 64 * PAGE];
+    let mut set = |m: &mut Mount, ino, on| {
+        let mut a = NxfsKAttr::default();
+        let t = m.tick();
+        let rc = unsafe { nxfs_k_set_compression(m.fs, ino, on, t, 0, &mut a) };
+        (rc, a.flags & INODE_COMPRESS != 0)
+    };
+    assert_eq!(set(&mut m, f, true), (0, true));
+    assert_eq!(m.write(f, 0, &data), 0);
+    assert_eq!(m.commit(), 0);
+    let run = m.next_run(f, 0).unwrap().unwrap();
+    assert_eq!(run.flags & 0x8, 0x8, "compressed: {run:?}");
+    assert_eq!(set(&mut m, f, false), (0, false));
+    assert_eq!(m.write(f, 0, &data[..PAGE]), 0);
+    assert_eq!(m.commit(), 0);
+    assert_eq!(m.next_run(f, 0).unwrap().unwrap().flags & 0x8, 0);
+    assert_eq!(m.read_all(f), data);
+    let root = m.root;
+    assert_eq!(set(&mut m, root, true).0, -EINVAL);
+    assert_eq!(set(&mut m, 999_999, true).0, -ENOENT);
 }

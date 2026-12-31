@@ -284,6 +284,15 @@ impl<D: BlockDevice> Volume<D> {
         Ok(())
     }
 
+    /// Give the volume up: drop the running batch, and refuse every change as
+    /// after a failed commit until it is mounted again. Reads go on from the
+    /// last commit.
+    pub fn shut_down(&mut self) {
+        self.wipe_io_block();
+        self.store.abort();
+        self.lost_batch = true;
+    }
+
     /// Allocations and frees that the running batch keeps in lists until its
     /// commit. (`max_dirty_nodes` does not limit them: one changed leaf can
     /// stand for a hundred.)

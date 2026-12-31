@@ -19,7 +19,8 @@ impl<D: BlockDevice> Volume<D> {
     ///
     /// Many extents take several transactions, as in a large `write_at`: if
     /// a later one fails, what is cloned by then stays, and the call returns
-    /// its byte count.
+    /// its byte count. A hole at the start is passed whatever its length is;
+    /// `MAX_CLONE_BYTES` limits only what comes behind it.
     pub fn clone_range(
         &mut self,
         src: InodeRef,
@@ -42,15 +43,18 @@ impl<D: BlockDevice> Volume<D> {
             .checked_add(len.min(MAX_CLONE_BYTES))
             .filter(|&n| n <= i64::MAX as u64)
             .ok_or(NxfsError::FileTooLarge)?;
-        let n = src_item
-            .size
-            .saturating_sub(src_off)
-            .min(len)
-            .min(MAX_CLONE_BYTES);
+        let n = src_item.size.saturating_sub(src_off).min(len);
         if n == 0 {
             return Ok(0);
         }
-        let dst_limit = dst_off.checked_add(n).ok_or(NxfsError::FileTooLarge)?;
+        let hole = self
+            .unmapped_bytes(src, src_off, n)?
+            .min(self.unmapped_bytes(dst, dst_off, n)?);
+        let n = n.min(hole.saturating_add(MAX_CLONE_BYTES));
+        let dst_limit = dst_off
+            .checked_add(n)
+            .filter(|&n| n <= i64::MAX as u64)
+            .ok_or(NxfsError::FileTooLarge)?;
         if src.ino == dst.ino && src_off < dst_limit && dst_off < src_off + n {
             return Err(NxfsError::Invalid);
         }
@@ -161,18 +165,20 @@ impl<D: BlockDevice> Volume<D> {
             };
         }
         // Whole blocks only: a partial tail is copied.
+        let db = dst_off / BLOCK as u64;
         if n == whole && !len.is_multiple_of(BLOCK as u64) && copies < copied {
             match self.extent_at(src, sb + n) {
                 Err(NxfsError::Io) if n > 0 => {}
                 r => {
                     r?;
+                    if !(self.is_hole(src, sb + n)? && self.is_hole(dst, db + n)?) {
+                        copies += 1;
+                        copied_runs += 1;
+                    }
                     n += 1;
-                    copies += 1;
-                    copied_runs += 1;
                 }
             }
         }
-        let db = dst_off / BLOCK as u64;
         let mut replaced = 0;
         let mut at = db;
         while let Some((fb, e)) = self.next_extent(dst, at, db + n)? {
@@ -221,6 +227,26 @@ impl<D: BlockDevice> Volume<D> {
             // (Data inside the inode's items.)
             0 => (1, Part::Copied),
             n => (n, Part::Hole),
+        })
+    }
+
+    /// Whether nothing is stored for a block: inside the inode, or lost, is no hole.
+    fn is_hole(&self, ino: u64, fb: u64) -> Result<bool> {
+        Ok(self.next_extent(ino, fb, fb + 1)?.is_none())
+    }
+
+    /// How many of the `len` bytes behind `off` come before the first extent of the
+    /// file, whether that has data or is preallocated. 0 if `off` is inside a block.
+    pub fn unmapped_bytes(&self, r: InodeRef, off: u64, len: u64) -> Result<u64> {
+        self.checked(r)?;
+        let block = BLOCK as u64;
+        if !off.is_multiple_of(block) {
+            return Ok(0);
+        }
+        let end = off.saturating_add(len).div_ceil(block);
+        Ok(match self.next_extent(r.ino, off / block, end)? {
+            Some((s, _)) => s.saturating_mul(block).saturating_sub(off).min(len),
+            None => len,
         })
     }
 
@@ -332,7 +358,7 @@ impl<D: BlockDevice> Volume<D> {
             left -= bytes;
         }
         let tail = len - aligned;
-        if tail != 0 {
+        if tail != 0 && !(self.is_hole(src, src_at / block)? && self.is_hole(dst_ino, b1)?) {
             dst.size = dst.size.max(dst_at);
             self.copy_bytes_inner(src, src_at, dst_ino, dst, dst_at, tail)?;
         }

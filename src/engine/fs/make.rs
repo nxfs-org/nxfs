@@ -27,15 +27,18 @@ impl<D: BlockDevice> Volume<D> {
         Ok(FileExtent::written(b, 1, tg))
     }
 
+    /// `name`: `None` for a file without one (`create_unnamed`).
     fn make_node(
         &mut self,
         dir: InodeRef,
-        name: &[u8],
+        name: Option<&[u8]>,
         mode: u32,
         target: Option<&[u8]>,
         rdev: u64,
     ) -> Result<(InodeRef, InodeItem)> {
-        valid_name(name)?;
+        if let Some(name) = name {
+            valid_name(name)?;
+        }
         let mut cost = Cost::CREATE;
         if let Some(target) = target {
             cost = cost + Cost::items(1, 1);
@@ -66,6 +69,17 @@ impl<D: BlockDevice> Volume<D> {
             i.uid = v.creator.0;
             i.gid = if inherit_sgid { d.gid } else { v.creator.1 };
             i.rdev = rdev;
+            let made = InodeRef {
+                ino,
+                generation: tg,
+            };
+            let Some(name) = name else {
+                i.nlink = 0;
+                i.change_seq = 0;
+                v.put_inode(ino, &mut i)?;
+                v.store.mark_set(v.store.selected(), ino)?;
+                return Ok((made, i));
+            };
             if v.locate_entry(dir.ino, name)?.is_some() {
                 return Err(NxfsError::Exist);
             }
@@ -93,18 +107,21 @@ impl<D: BlockDevice> Volume<D> {
             d.mtime = v.now;
             d.ctime = v.now;
             v.put_inode(dir.ino, &mut d)?;
-            Ok((
-                InodeRef {
-                    ino,
-                    generation: tg,
-                },
-                i,
-            ))
+            Ok((made, i))
         })
     }
 
     pub fn create(&mut self, dir: InodeRef, name: &[u8], perm: u32) -> Result<InodeRef> {
-        self.make_node(dir, name, S_IFREG | (perm & 0o7777), None, 0)
+        self.make_node(dir, Some(name), S_IFREG | (perm & 0o7777), None, 0)
+            .map(|(r, _)| r)
+    }
+
+    /// Create a regular file without a name (`O_TMPFILE` of Linux); it takes only its
+    /// group from `dir`. It is like a deleted file that is still open: a mount after a
+    /// crash deletes it, and so does the last `release`. The caller has to `open` it
+    /// before any other call. `link_unnamed` gives it a name.
+    pub fn create_unnamed(&mut self, dir: InodeRef, perm: u32) -> Result<InodeRef> {
+        self.make_node(dir, None, S_IFREG | (perm & 0o7777), None, 0)
             .map(|(r, _)| r)
     }
 
@@ -116,13 +133,13 @@ impl<D: BlockDevice> Volume<D> {
         name: &[u8],
         perm: u32,
     ) -> Result<(InodeRef, InodeItem)> {
-        let (r, i) = self.make_node(dir, name, S_IFREG | (perm & 0o7777), None, 0)?;
+        let (r, i) = self.make_node(dir, Some(name), S_IFREG | (perm & 0o7777), None, 0)?;
         self.open_item(r, &i)?;
         Ok((r, i))
     }
 
     pub fn mkdir(&mut self, dir: InodeRef, name: &[u8], perm: u32) -> Result<InodeRef> {
-        self.make_node(dir, name, S_IFDIR | (perm & 0o7777), None, 0)
+        self.make_node(dir, Some(name), S_IFDIR | (perm & 0o7777), None, 0)
             .map(|(r, _)| r)
     }
 
@@ -130,7 +147,7 @@ impl<D: BlockDevice> Volume<D> {
         if target.is_empty() || target.len() > MAX_SYMLINK || target.contains(&0) {
             return Err(NxfsError::Invalid);
         }
-        self.make_node(dir, name, S_IFLNK | 0o777, Some(target), 0)
+        self.make_node(dir, Some(name), S_IFLNK | 0o777, Some(target), 0)
             .map(|(r, _)| r)
     }
 
@@ -147,7 +164,7 @@ impl<D: BlockDevice> Volume<D> {
             S_IFCHR | S_IFBLK => rdev,
             _ => 0,
         };
-        self.make_node(dir, name, ty | (mode & 0o7777), None, rdev)
+        self.make_node(dir, Some(name), ty | (mode & 0o7777), None, rdev)
             .map(|(r, _)| r)
     }
 
@@ -177,6 +194,9 @@ impl<D: BlockDevice> Volume<D> {
         let i = self.checked(r)?;
         if i.mode & S_IFMT != S_IFLNK {
             return Err(NxfsError::Invalid);
+        }
+        if i.size > MAX_SYMLINK as u64 {
+            return Err(NxfsError::Corrupted);
         }
         let len = usize::try_from(i.size).map_err(|_| NxfsError::Corrupted)?;
         if out.len() < len {

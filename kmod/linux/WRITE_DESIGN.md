@@ -16,8 +16,7 @@ Function names without a file are in `shim/nxfs_shim.c`.
   leave a call, and stop with a message.
 - An inode is named by its number in every call. An error is a negative `errno`.
 
-A plain mount is read-only, and writing needs `-o rw`, for as long as the module
-is an experimental preview.
+A mount is writable unless `-o ro` is given, as with other Linux filesystems.
 
 ## 2. State
 
@@ -79,8 +78,10 @@ that finds no room is tried again page by page, so that a volume can be filled
 up completely.
 
 `O_SYNC`, `sync` mounts and `IOCB_DSYNC` write back and `fsync` after the copy.
-`O_DIRECT` is refused: copy-on-write and checksums need pages that do not
-change meanwhile.
+`O_DIRECT` goes through the page cache as well, because copy-on-write and
+checksums need pages that do not change meanwhile. A write then waits for its
+writeback, returns its error, and drops the pages (`nxfs_write_through()`); it is
+durable after `fsync`, as with other filesystems.
 
 ### 4.2 Writeback
 
@@ -341,9 +342,9 @@ module parameters that cause these cases in tests.
 |---|---|
 | Pools | `nxfs_k_mount_ex()`: `EOPNOTSUPP` |
 | An encrypted default subvolume | the engine: `ENOKEY` |
-| `O_DIRECT`, swap files | no `direct_IO`, `swap_activate` or `bmap` in `nxfs_aops` |
+| Swap files | no `swap_activate` or `bmap` in `nxfs_aops` |
 | Export over NFS | no `s_export_op` |
-| `RENAME_WHITEOUT` and unknown flags | `nxfs_rename()`: `EINVAL` |
+| Unknown flags of `renameat2` | `nxfs_rename()`: `EINVAL` |
 | `fallocate` (unsupported modes) | `nxfs_fallocate()`: `EOPNOTSUPP` |
 | `FIDEDUPERANGE` | `nxfs_remap_file_range()`: `EOPNOTSUPP` |
 | Writing `nex.*` attributes | `EPERM` |
@@ -358,7 +359,9 @@ Implemented in `nxfs_fallocate()`, `nxfs_llseek()`, and
   `PUNCH_HOLE | KEEP_SIZE`, and `ZERO_RANGE` (with or without `KEEP_SIZE`).
   It checks `s_maxbytes`, `inode_newsize_ok()` (when growing), strips
   privileges with `file_remove_privs()`, waits for `inode_dio_wait()`, and
-  processes the range in pieces of at most 16 MiB (`NXFS_K_RANGE_MAX`).
+  processes the range in pieces of at most 16 MiB (`NXFS_K_RANGE_MAX`). A punch
+  passes a hole in front of a piece in the same call, whatever its length is
+  (`nxfs_range_step()`); `FICLONE` does so with a hole that both files have.
   Intermediate pieces of a growing call carry `NXFS_K_FALLOC_KEEP_SIZE` so an
   early failure does not leave `i_size` partially extended. Each piece reserves
   its own space through `nxfs_reserve_calls()` (`frees = true` for

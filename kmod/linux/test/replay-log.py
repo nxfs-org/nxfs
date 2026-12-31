@@ -9,9 +9,10 @@
 LOG has every write and flush that the guest sent, in the format of
 dm-log-writes. OUT gets BASE plus all writes before the last flush, and from
 the writes after it (they were only in the disk's cache) a random part, one of
-them torn at a 512-byte boundary. CUT in [0, 1) ends the log at that fraction
+them torn at a 512-byte boundary. If OUT is BASE, it is changed in place. CUT in [0, 1) ends the log at that fraction
 of its entries; without it the whole log counts, up to the reset.
 """
+import os
 import random
 import struct
 import sys
@@ -52,7 +53,8 @@ def main():
     kept = {i for i in cached if rng.random() < 0.5}
     torn = rng.choice(cached) if cached else None
 
-    image = bytearray(open(base, "rb").read())
+    in_place = os.path.exists(out) and os.path.samefile(base, out)
+    image = open(out, "r+b") if in_place else bytearray(open(base, "rb").read())
     for i, (off, length, flags, data) in enumerate(todo):
         if flags & DISCARD or not length:
             continue  # a discarded block may keep its content
@@ -63,14 +65,21 @@ def main():
         buf += bytes(length - len(buf))
         if i == torn and i >= safe:
             buf = buf[: rng.randrange(length // 512) * 512]
-        image[off : off + len(buf)] = buf
-    with open(out, "wb") as f:  # with holes: most of it is empty
-        for at in range(0, len(image), 1 << 16):
-            part = image[at : at + (1 << 16)]
-            if any(part):
-                f.seek(at)
-                f.write(part)
-        f.truncate(len(image))
+        if in_place:
+            image.seek(off)
+            image.write(buf)
+        else:
+            image[off : off + len(buf)] = buf
+    if in_place:
+        image.close()
+    else:
+        with open(out, "wb") as f:  # with holes: most of it is empty
+            for at in range(0, len(image), 1 << 16):
+                part = image[at : at + (1 << 16)]
+                if any(part):
+                    f.seek(at)
+                    f.write(part)
+            f.truncate(len(image))
     print(f"{len(todo)} entries, {len(cached)} after the last flush, {len(kept)} kept")
 
 

@@ -217,13 +217,13 @@ impl<D: BlockDevice + Send + Sync + 'static> Nxfs<D> {
         }
     }
 
+    /// `creator`: the user and group of the process, who own a whiteout.
     pub(super) fn rename_body(
         &mut self,
-        parent: u64,
-        name: &[u8],
-        newparent: u64,
-        newname: &[u8],
+        (parent, name): (u64, &[u8]),
+        (newparent, newname): (u64, &[u8]),
         flags: u32,
+        creator: (u32, u32),
         reply: ReplyEmpty,
     ) {
         let moved = Arc::clone(&self.moved);
@@ -231,6 +231,9 @@ impl<D: BlockDevice + Send + Sync + 'static> Nxfs<D> {
         let res = self.with_vol(Op::Rename, |v| {
             let p = inode_of(v, parent)?;
             let np = inode_of(v, newparent)?;
+            if flags & RENAME_WHITEOUT != 0 {
+                v.set_creator(creator.0, creator.1);
+            }
             v.rename(p, name, np, newname, flags).map_err(e)?;
             if p.ino != np.ino {
                 let mut moved = moved.lock().unwrap_or_else(|p| p.into_inner());

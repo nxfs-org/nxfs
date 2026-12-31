@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// `FS_IOC_GETFLAGS`, `FS_IOC_SETFLAGS`, `FS_IOC_FSGETXATTR` and `FS_IOC_FSSETXATTR`.
+const GET_FLAGS: u32 = 0x8008_6601;
+const SET_FLAGS: u32 = 0x4008_6602;
+const GET_FSXATTR: u32 = 0x801c_581f;
+const SET_FSXATTR: u32 = 0x401c_5820;
+/// `sizeof(struct fsxattr)`.
+const FSXATTR_LEN: usize = 28;
+/// `FS_COMPR_FL`.
+const FLAG_COMPRESS: u32 = 4;
+
 impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
     fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
         // Writes already negotiate 1 MiB on Linux 7.0 via fuser's default max_write +
@@ -330,7 +340,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
 
     fn rename(
         &mut self,
-        _req: &Request<'_>,
+        req: &Request<'_>,
         parent: u64,
         name: &OsStr,
         newparent: u64,
@@ -339,11 +349,10 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
         reply: ReplyEmpty,
     ) {
         self.rename_body(
-            parent,
-            name.as_bytes(),
-            newparent,
-            newname.as_bytes(),
+            (parent, name.as_bytes()),
+            (newparent, newname.as_bytes()),
             flags,
+            (req.uid(), req.gid()),
             reply,
         );
     }
@@ -549,6 +558,8 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
         }
         let req_uid = req.uid();
         let killpriv = self.handle_killpriv.load(Ordering::Relaxed);
+        // The answer has 32 bits; the caller asks again for the rest.
+        let most = len.min(u64::from(u32::MAX) & !(BLOCK_SIZE as u64 - 1));
         self.dispatch(move |this| {
             let privs = Arc::clone(&this.privs);
             let res = this.with_vol_bytes(Op::CopyRange, |v| {
@@ -560,7 +571,7 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
                     dst,
                     killpriv && len != 0,
                     killpriv && len != 0 && req_uid != 0,
-                    |v| v.clone_range(src, off_in, dst, off_out, len).map_err(e),
+                    |v| v.clone_range(src, off_in, dst, off_out, most).map_err(e),
                 )?;
                 if n != 0 {
                     commit_if_sync(v, dst_flags)?;
@@ -890,6 +901,60 @@ impl<D: BlockDevice + Send + Sync + 'static> Filesystem for Nxfs<D> {
             match res {
                 // The kernel drops its pages of a range set to zero.
                 Ok(()) => reply.ok(),
+                Err(code) => reply.error(code),
+            }
+        });
+    }
+
+    /// The attributes of `chattr` and `lsattr`. Linux checks who may change them, asks
+    /// for the `fsxattr` first, and gives only "c" (compress what is written) back.
+    fn ioctl(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        _flags: u32,
+        cmd: u32,
+        in_data: &[u8],
+        out_size: u32,
+        reply: ReplyIoctl,
+    ) {
+        let flags = self.handle_flags(fh).unwrap_or(0);
+        let given = in_data.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b));
+        // Nothing of `struct fsxattr` is supported: it is all zeros.
+        let all_zero = in_data.iter().all(|&b| b == 0);
+        let size = out_size as usize;
+        self.dispatch(move |this| {
+            let res = match (cmd, given) {
+                (GET_FLAGS, _) if size >= 4 => this.with_vol(Op::Getattr, |v| {
+                    let item = inode_of(v, ino).and_then(|r| v.getattr(r).map_err(e))?;
+                    let on = item.flags & INODE_COMPRESS != 0;
+                    Ok(u32::to_ne_bytes(if on { FLAG_COMPRESS } else { 0 }).to_vec())
+                }),
+                (GET_FSXATTR, _) if size >= FSXATTR_LEN => Ok(vec![0; FSXATTR_LEN]),
+                (SET_FLAGS, Some(new)) if new & !FLAG_COMPRESS == 0 => {
+                    this.with_vol(Op::Setattr, |v| {
+                        let r = inode_of(v, ino)?;
+                        let item = v.getattr(r).map_err(e)?;
+                        let on = new != 0;
+                        if on == (item.flags & INODE_COMPRESS != 0) {
+                            return Ok(Vec::new());
+                        }
+                        if item.mode & libc::S_IFMT != libc::S_IFREG {
+                            return Err(libc::EOPNOTSUPP);
+                        }
+                        v.set_compression(r, on).map_err(e)?;
+                        commit_if_sync(v, flags)?;
+                        Ok(Vec::new())
+                    })
+                }
+                (SET_FSXATTR, Some(_)) if all_zero => Ok(Vec::new()),
+                (SET_FLAGS | SET_FSXATTR, Some(_)) => Err(libc::EOPNOTSUPP),
+                (GET_FLAGS | GET_FSXATTR | SET_FLAGS | SET_FSXATTR, _) => Err(EINVAL),
+                _ => Err(libc::ENOTTY),
+            };
+            match res {
+                Ok(data) => reply.ioctl(0, &data),
                 Err(code) => reply.error(code),
             }
         });

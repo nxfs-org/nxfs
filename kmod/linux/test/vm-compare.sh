@@ -5,7 +5,7 @@
 insmod /nxfs.ko || { echo "INSMOD FAILED"; exit 1; }
 grep nxfs /proc/filesystems
 mkdir -p /mnt/n
-# Bare mount stays read-only.
+# The device is write-protected: `mount` falls back to a read-only mount.
 mount -t nxfs /dev/vda /mnt/n && grep -q ' /mnt/n nxfs ro,' /proc/mounts && umount /mnt/n || { echo "BARE MOUNT NOT RO"; exit 1; }
 mount -t nxfs -o ro /dev/vda /mnt/n || { echo "RO MOUNT FAILED"; exit 1; }
 grep ' /mnt/n ' /proc/mounts

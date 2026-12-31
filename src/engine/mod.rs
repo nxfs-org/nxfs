@@ -255,6 +255,8 @@ mod stream_tests;
 #[cfg(all(test, feature = "test-internals"))]
 mod subvol_bits_tests;
 #[cfg(test)]
+mod unnamed_tests;
+#[cfg(test)]
 mod view_tests;
 #[cfg(test)]
 mod volsize_tests;

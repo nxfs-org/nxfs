@@ -16,7 +16,7 @@ use nxfs::engine::format::MAX_NAME;
 use nxfs::engine::fs::{
     AtimeMode, Class, Cost, Durability, FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE,
     INODE_COMPRESS, InodeItem, MAX_INLINE, MountOptions, RENAME_EXCHANGE, RENAME_NOREPLACE,
-    S_IFDIR, S_IFMT, S_IFREG, SetAttr, XATTR_VALUE_MAX,
+    RENAME_WHITEOUT, S_IFDIR, S_IFMT, S_IFREG, SetAttr, XATTR_VALUE_MAX,
 };
 use nxfs::{BlockDevice, InodeRef, NxfsError, Volume};
 
@@ -81,7 +81,8 @@ pub const NXFS_K_FALLOC_KEEP_SIZE: u32 = 0x01;
 pub const NXFS_K_FALLOC_PUNCH_HOLE: u32 = 0x02;
 pub const NXFS_K_FALLOC_ZERO_RANGE: u32 = 0x10;
 
-/// Maximum bytes handled by one `nxfs_k_fallocate` or `nxfs_k_clone_range` call.
+/// Maximum bytes handled by one `nxfs_k_fallocate` or `nxfs_k_clone_range` call,
+/// without the hole at the start that `nxfs_k_unmapped` counts.
 pub const NXFS_K_RANGE_MAX: u64 = 16 * 1024 * 1024;
 
 const _: () = assert!(NXFS_K_FALLOC_KEEP_SIZE == FALLOC_KEEP_SIZE);
@@ -90,9 +91,11 @@ const _: () = assert!(NXFS_K_FALLOC_ZERO_RANGE == FALLOC_ZERO_RANGE);
 
 pub const NXFS_K_RENAME_NOREPLACE: u32 = 1 << 0;
 pub const NXFS_K_RENAME_EXCHANGE: u32 = 1 << 1;
+pub const NXFS_K_RENAME_WHITEOUT: u32 = 1 << 2;
 
 const _: () = assert!(NXFS_K_RENAME_NOREPLACE == RENAME_NOREPLACE);
 const _: () = assert!(NXFS_K_RENAME_EXCHANGE == RENAME_EXCHANGE);
+const _: () = assert!(NXFS_K_RENAME_WHITEOUT == RENAME_WHITEOUT);
 
 /// Bound per-mount B-tree node cache in kernel space so a mounted volume
 /// cannot pin tens of MiB of non-reclaimable slab memory under low RAM. The
@@ -340,6 +343,7 @@ pub struct NxfsKXattr {
 const _: () = assert!(core::mem::size_of::<NxfsKAttr>() == 120);
 const _: () = assert!(core::mem::size_of::<NxfsKMountOpts>() == 24);
 const _: () = assert!(core::mem::size_of::<NxfsKSetAttr>() == 72);
+const _: () = assert!(core::mem::size_of::<NxfsKRun>() == 32);
 const _: () = assert!(core::mem::size_of::<NxfsKXattr>() == 4 * core::mem::size_of::<usize>());
 
 pub type NxfsKDirCb = Option<
@@ -1271,7 +1275,7 @@ pub unsafe extern "C" fn nxfs_k_readlink(
             Ok(fs) => fs,
             Err(errno) => return errno as isize,
         };
-        if buf.is_null() {
+        if buf.is_null() || len > isize::MAX as usize {
             return -EINVAL as isize;
         }
         let inode = match fs.volume.inode_ref(ino) {
@@ -1391,42 +1395,39 @@ pub unsafe extern "C" fn nxfs_k_listxattr(
             Ok(inode) => inode,
             Err(err) => return linux_errno(err) as isize,
         };
-        let mut names = match fs.volume.list_xattr(inode) {
-            Ok(names) => names,
-            Err(err) => return linux_errno(err) as isize,
+        let mut out = if size == 0 {
+            &mut [][..]
+        } else {
+            // SAFETY: `buf` is non-null and valid for `size` writable bytes.
+            unsafe { slice::from_raw_parts_mut(buf, size) }
         };
-        names.retain(|n| known_xattr(n) && (trusted != 0 || !n.starts_with(b"trusted.")));
+        // Name by name into the buffer: a file can have more of them than
+        // should be in the memory of the kernel.
         let mut total: usize = 0;
-        for name in &names {
-            let Some(entry_len) = name.len().checked_add(1) else {
-                return -ERANGE as isize;
-            };
-            let Some(next) = total.checked_add(entry_len) else {
-                return -ERANGE as isize;
-            };
-            total = next;
-        }
-        if total > isize::MAX as usize {
-            return -ERANGE as isize;
-        }
-        if size == 0 {
-            return total as isize;
-        }
-        if total > size {
-            return -ERANGE as isize;
-        }
-        if total > 0 {
-            // SAFETY: `buf` is non-null and `size >= total > 0`.
-            let out = unsafe { slice::from_raw_parts_mut(buf, total) };
-            let mut off = 0;
-            for name in &names {
-                let end = off + name.len();
-                out[off..end].copy_from_slice(name);
-                out[end] = 0;
-                off = end + 1;
+        let mut fits = true;
+        let seen = fs.volume.list_xattr_visit_shared(inode, |name| {
+            if !known_xattr(name) || (trusted == 0 && name.starts_with(b"trusted.")) {
+                return true;
             }
+            let len = name.len() + 1;
+            total = total.saturating_add(len);
+            if size == 0 {
+                return true;
+            }
+            let Some((to, rest)) = core::mem::take(&mut out).split_at_mut_checked(len) else {
+                fits = false;
+                return false;
+            };
+            to[..len - 1].copy_from_slice(name);
+            to[len - 1] = 0;
+            out = rest;
+            true
+        });
+        match seen {
+            Err(err) => linux_errno(err) as isize,
+            Ok(()) if !fits => -ERANGE as isize,
+            Ok(()) => isize::try_from(total).unwrap_or(-ERANGE as isize),
         }
-        total as isize
     })
 }
 
@@ -1570,11 +1571,12 @@ pub unsafe extern "C" fn nxfs_k_remount(fs: *mut NxfsK, opts: *const NxfsKMountO
         }
         let prev_writable = fs.volume.store.dev.writable;
         fs.volume.store.dev.writable = true;
+        // Before the call, which else reclaims all that is pending at once.
+        fs.volume.set_reclaim_on_request(true);
         if let Err(err) = fs.volume.remount(false, parsed.now) {
             fs.volume.store.dev.writable = prev_writable;
             return linux_errno(err);
         }
-        fs.volume.set_reclaim_on_request(true);
         fs.volume.set_client_keeps_times(true);
         fs.volume.set_atime_mode(parsed.atime, parsed.no_dir_atime);
         if let Err(err) = fs.volume.set_durability(parsed.durability) {
@@ -1756,6 +1758,40 @@ pub unsafe extern "C" fn nxfs_k_is_aborted(fs: *mut NxfsK) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+/// Give the volume up, for the shutdown call of Linux: drop the open batch, or commit
+/// it first (`commit`), and refuse every change from here on, as after a failed commit.
+/// Returns the error of that commit.
+///
+/// # Safety
+/// `fs` must be valid for the call.
+pub unsafe extern "C" fn nxfs_k_shut_down(
+    fs: *mut NxfsK,
+    commit: bool,
+    sec: i64,
+    nsec: u32,
+) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(errno) => return errno,
+        };
+        let fs = match checked_mut(fs) {
+            Ok(fs) => fs,
+            Err(errno) => return errno,
+        };
+        let mut ret = 0;
+        if commit {
+            let done = fs.volume.set_now((sec as u64, nsec));
+            if let Err(err) = done.and_then(|()| fs.volume.commit_batch()) {
+                ret = linux_errno(err);
+            }
+        }
+        fs.volume.shut_down();
+        ret
+    })
+}
+
+#[unsafe(no_mangle)]
 /// Whether a call on this handle has panicked (`guarded`): the shim then gives the mount up.
 ///
 /// # Safety
@@ -1788,10 +1824,12 @@ pub unsafe extern "C" fn nxfs_k_avail_blocks(fs: *mut NxfsK, out_avail: *mut u64
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-/// Create a new regular file in `dir_ino` and return its attributes.
+/// Create a new regular file in `dir_ino` and return its attributes. If `name` is null,
+/// it has no name (`O_TMPFILE`) and is pinned, as by [`nxfs_k_open_pin`].
 ///
 /// # Safety
-/// `fs`, `out`, and the `name_len`-byte `name` slice must be valid for the call.
+/// `fs`, `out`, and the `name_len`-byte `name` slice must be valid for the call; `name`
+/// can be null.
 pub unsafe extern "C" fn nxfs_k_create(
     fs: *mut NxfsK,
     dir_ino: u64,
@@ -1819,7 +1857,12 @@ pub unsafe extern "C" fn nxfs_k_create(
             Ok(out) => out,
             Err(errno) => return errno,
         };
-        let name = match checked_bytes(name, name_len) {
+        let unnamed = name.is_null() && name_len == 0;
+        let name = match unnamed {
+            true => Ok(&[][..]),
+            false => checked_bytes(name, name_len),
+        };
+        let name = match name {
             Ok(name) => name,
             Err(errno) => return errno,
         };
@@ -1835,10 +1878,20 @@ pub unsafe extern "C" fn nxfs_k_create(
             Err(err) => return linux_errno(err),
         };
         let made = acls.with(xattrs, &mut fs.volume, Cost::CREATE, false, |v| {
-            let child = v.create(dir, name, mode & 0o7777)?;
+            let child = match unnamed {
+                true => v.create_unnamed(dir, mode & 0o7777)?,
+                false => v.create(dir, name, mode & 0o7777)?,
+            };
             Ok((child, ()))
         });
-        match made.and_then(|(child, ())| fs.volume.getattr(child).map(|item| (child.ino, item))) {
+        let made = made.and_then(|(child, ())| {
+            let item = fs.volume.getattr(child)?;
+            if unnamed {
+                fs.volume.open(child)?;
+            }
+            Ok((child.ino, item))
+        });
+        match made {
             Ok((ino, item)) => {
                 *out = attr(ino, &item);
                 0
@@ -2042,6 +2095,7 @@ pub unsafe extern "C" fn nxfs_k_symlink(
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 /// Create a hard link to `ino` inside `new_dir_ino` and return updated attributes.
+/// `unnamed`: `ino` can be a pinned file without a name, which gets its first one.
 ///
 /// # Safety
 /// `fs`, `out`, and the `name_len`-byte `name` slice must be valid for the call.
@@ -2051,6 +2105,7 @@ pub unsafe extern "C" fn nxfs_k_link(
     new_dir_ino: u64,
     name: *const u8,
     name_len: usize,
+    unnamed: bool,
     sec: i64,
     nsec: u32,
     out: *mut NxfsKAttr,
@@ -2083,11 +2138,11 @@ pub unsafe extern "C" fn nxfs_k_link(
             Ok(dir) => dir,
             Err(err) => return linux_errno(err),
         };
-        match fs
-            .volume
-            .link(target, new_dir, name)
-            .and_then(|()| fs.volume.getattr(target))
-        {
+        let linked = match unnamed {
+            true => fs.volume.link_unnamed(target, new_dir, name),
+            false => fs.volume.link(target, new_dir, name),
+        };
+        match linked.and_then(|()| fs.volume.getattr(target)) {
             Ok(item) => {
                 *out = attr(target.ino, &item);
                 0
@@ -2180,7 +2235,8 @@ pub unsafe extern "C" fn nxfs_k_rmdir(
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 /// Rename or exchange directory entries (`0`, `NXFS_K_RENAME_NOREPLACE`, or
-/// `NXFS_K_RENAME_EXCHANGE`).
+/// `NXFS_K_RENAME_EXCHANGE`). With `NXFS_K_RENAME_WHITEOUT` a character device 0/0 of
+/// user `uid` and group `gid` takes the old name.
 ///
 /// # Safety
 /// `fs`, `old_name` (`old_len` bytes), and `new_name` (`new_len` bytes) must
@@ -2194,6 +2250,8 @@ pub unsafe extern "C" fn nxfs_k_rename(
     new_name: *const u8,
     new_len: usize,
     flags: u32,
+    uid: u32,
+    gid: u32,
     sec: i64,
     nsec: u32,
 ) -> i32 {
@@ -2206,6 +2264,7 @@ pub unsafe extern "C" fn nxfs_k_rename(
             Ok(fs) => fs,
             Err(errno) => return errno,
         };
+        let xattrs = core::mem::take(&mut fs.next_xattrs);
         let old_name = match checked_bytes(old_name, old_len) {
             Ok(name) => name,
             Err(errno) => return errno,
@@ -2225,7 +2284,20 @@ pub unsafe extern "C" fn nxfs_k_rename(
             Ok(dir) => dir,
             Err(err) => return linux_errno(err),
         };
-        match fs.volume.rename(sdir, old_name, ddir, new_name, flags) {
+        let renamed = if flags & RENAME_WHITEOUT == 0 {
+            fs.volume.rename(sdir, old_name, ddir, new_name, flags)
+        } else {
+            fs.volume.set_creator(uid, gid);
+            let cost = Cost::RENAME + Cost::CREATE;
+            NextAcls::default()
+                .with(xattrs, &mut fs.volume, cost, false, |v| {
+                    // (None: both names are the same file already, and `sdir` gets nothing.)
+                    let made = v.rename_made(sdir, old_name, ddir, new_name, flags)?;
+                    made.map(|r| (r, ())).ok_or(NxfsError::Exist)
+                })
+                .map(|_| ())
+        };
+        match renamed {
             Ok(()) => 0,
             Err(err) => linux_errno(err),
         }
@@ -2335,6 +2407,7 @@ pub unsafe extern "C" fn nxfs_k_fsync(fs: *mut NxfsK, ino: u64, sec: i64, nsec: 
 #[unsafe(no_mangle)]
 /// Pin an inode open inside the engine so unlinking or renaming over it keeps
 /// its extents alive as an orphan until [`nxfs_k_release_pin`].
+/// `-EOPNOTSUPP`: what is in it is of a later version, and nobody can use it.
 ///
 /// # Safety
 /// `fs` must be valid for the call.
@@ -2462,6 +2535,7 @@ pub unsafe extern "C" fn nxfs_k_write(
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
 /// Preallocate, punch, or zero a file range of at most `NXFS_K_RANGE_MAX` bytes.
+/// With `NXFS_K_FALLOC_PUNCH_HOLE`, what `nxfs_k_unmapped` returns for it comes on top.
 ///
 /// # Safety
 /// `fs` must be valid; `out` may be null or writable for one `NxfsKAttr`.
@@ -2484,7 +2558,7 @@ pub unsafe extern "C" fn nxfs_k_fallocate(
             Ok(fs) => fs,
             Err(errno) => return errno,
         };
-        if len == 0 || len > NXFS_K_RANGE_MAX {
+        if len == 0 || (len > NXFS_K_RANGE_MAX && mode & NXFS_K_FALLOC_PUNCH_HOLE == 0) {
             return -EINVAL;
         }
         if let Err(errno) = prepare_mutation(fs, sec, nsec) {
@@ -2494,6 +2568,13 @@ pub unsafe extern "C" fn nxfs_k_fallocate(
             Ok(target) => target,
             Err(err) => return linux_errno(err),
         };
+        if len > NXFS_K_RANGE_MAX {
+            match fs.volume.unmapped_bytes(target, off, len) {
+                Ok(hole) if len - hole <= NXFS_K_RANGE_MAX => {}
+                Ok(_) => return -EINVAL,
+                Err(err) => return linux_errno(err),
+            }
+        }
         if let Err(err) = fs.volume.fallocate(target, mode, off, len) {
             return linux_errno(err);
         }
@@ -2507,6 +2588,81 @@ pub unsafe extern "C" fn nxfs_k_fallocate(
             }
         }
         0
+    })
+}
+
+#[unsafe(no_mangle)]
+/// Whether what is written to a regular file from now on is compressed.
+///
+/// # Safety
+/// `fs` must be valid; `out` may be null or writable for one `NxfsKAttr`.
+pub unsafe extern "C" fn nxfs_k_set_compression(
+    fs: *mut NxfsK,
+    ino: u64,
+    on: bool,
+    sec: i64,
+    nsec: u32,
+    out: *mut NxfsKAttr,
+) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(errno) => return errno,
+        };
+        let fs = match checked_mut(fs) {
+            Ok(fs) => fs,
+            Err(errno) => return errno,
+        };
+        if let Err(errno) = prepare_mutation(fs, sec, nsec) {
+            return errno;
+        }
+        let res = fs.volume.inode_ref(ino).and_then(|target| {
+            fs.volume.set_compression(target, on)?;
+            fs.volume.getattr(target)
+        });
+        match res {
+            Ok(item) => {
+                if !out.is_null() {
+                    // SAFETY: caller supplied a writable `NxfsKAttr` output pointer.
+                    unsafe { *out = attr(ino, &item) };
+                }
+                0
+            }
+            Err(err) => linux_errno(err),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+/// How many of the `len` bytes behind `off` come before the first extent of the file.
+///
+/// # Safety
+/// `fs` and `out` must be valid for the call.
+pub unsafe extern "C" fn nxfs_k_unmapped(
+    fs: *mut NxfsK,
+    ino: u64,
+    off: u64,
+    len: u64,
+    out: *mut u64,
+) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = AllocCtxGuard::read_only();
+        let fs = match checked_mut(fs) {
+            Ok(fs) => fs,
+            Err(errno) => return errno,
+        };
+        let out = match checked_mut(out) {
+            Ok(out) => out,
+            Err(errno) => return errno,
+        };
+        let res = fs.volume.inode_ref(ino);
+        match res.and_then(|target| fs.volume.unmapped_bytes(target, off, len)) {
+            Ok(n) => {
+                *out = n;
+                0
+            }
+            Err(err) => linux_errno(err),
+        }
     })
 }
 
@@ -2555,6 +2711,73 @@ pub unsafe extern "C" fn nxfs_k_seek(
     })
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NxfsKRun {
+    pub start: u64,
+    pub len: u64,
+    pub device: u64,
+    /// `FIEMAP_EXTENT_*` of Linux.
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+#[unsafe(no_mangle)]
+/// Where a file is on the device: the first run that ends behind `off`. Returns 1, 0 if
+/// only holes follow, or a negative errno.
+///
+/// # Safety
+/// `fs` and `out` must be valid for the call.
+pub unsafe extern "C" fn nxfs_k_next_run(
+    fs: *mut NxfsK,
+    ino: u64,
+    off: u64,
+    out: *mut NxfsKRun,
+) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = AllocCtxGuard::read_only();
+        let fs = match checked_mut(fs) {
+            Ok(fs) => fs,
+            Err(errno) => return errno,
+        };
+        let out = match checked_mut(out) {
+            Ok(out) => out,
+            Err(errno) => return errno,
+        };
+        let run = match fs
+            .volume
+            .inode_ref(ino)
+            .and_then(|inode| fs.volume.next_run(inode, off))
+        {
+            Ok(Some(run)) => run,
+            Ok(None) => return 0,
+            Err(err) => return linux_errno(err),
+        };
+        let mut flags = 0;
+        for (is, flag) in [
+            // ENCODED: what is on the device is not what a read returns.
+            (run.compressed, 0x8),
+            (run.encrypted, 0x80 | 0x8),
+            // DATA_INLINE comes with NOT_ALIGNED.
+            (run.device.is_none(), 0x200 | 0x100),
+            (run.unwritten, 0x800),
+            (run.shared, 0x2000),
+        ] {
+            if is {
+                flags |= flag;
+            }
+        }
+        *out = NxfsKRun {
+            start: run.start,
+            len: run.len,
+            device: run.device.unwrap_or(0),
+            flags,
+            reserved: 0,
+        };
+        1
+    })
+}
+
 #[unsafe(no_mangle)]
 /// 1 if a write of `len` bytes at `off` goes only to blocks that `nxfs_k_fallocate` has
 /// reserved, 0 if not, or an error. Such a write may use the reserve
@@ -2587,7 +2810,7 @@ pub unsafe extern "C" fn nxfs_k_write_is_reserved(
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-/// Clone up to `NXFS_K_RANGE_MAX` bytes from `src_ino` to `dst_ino`, sharing
+/// Clone up to `NXFS_K_RANGE_MAX` bytes, and a hole before them, from `src_ino` to `dst_ino`, sharing
 /// aligned plain extents where possible and copying otherwise.
 ///
 /// # Safety
@@ -2619,7 +2842,7 @@ pub unsafe extern "C" fn nxfs_k_clone_range(
             Err(errno) => return errno,
         };
         *cloned = 0;
-        if len == 0 || len > NXFS_K_RANGE_MAX {
+        if len == 0 {
             return -EINVAL;
         }
         if let Err(errno) = prepare_mutation(fs, sec, nsec) {
@@ -2633,6 +2856,19 @@ pub unsafe extern "C" fn nxfs_k_clone_range(
             Ok(dst) => dst,
             Err(err) => return linux_errno(err),
         };
+        // Only a hole in both files makes the call longer.
+        let mut most = NXFS_K_RANGE_MAX;
+        if len > most {
+            let hole = fs
+                .volume
+                .unmapped_bytes(src, src_off, len)
+                .and_then(|a| Ok(a.min(fs.volume.unmapped_bytes(dst, dst_off, len)?)));
+            match hole {
+                Ok(hole) => most = most.saturating_add(hole),
+                Err(err) => return linux_errno(err),
+            }
+        }
+        let len = len.min(most);
         // Copy fallback writes go through stamp_write(); let them update
         // mtime/ctime even when the destination is newly created.
         fs.volume.set_client_keeps_times(false);
@@ -2683,6 +2919,9 @@ pub unsafe extern "C" fn nxfs_k_next_acls(
         let copy = |p: *const u8, len: usize| -> Result<Option<Vec<u8>>, i32> {
             if p.is_null() {
                 return Ok(None);
+            }
+            if len > XATTR_VALUE_MAX {
+                return Err(-E2BIG);
             }
             let from = checked_bytes(p, len)?;
             let mut to = Vec::new();
@@ -5928,6 +6167,7 @@ mod tests {
                     root_a.ino,
                     b"f1_hl".as_ptr(),
                     5,
+                    false,
                     2010,
                     0,
                     &mut lnk_a,
@@ -5950,6 +6190,7 @@ mod tests {
                     root_a.ino,
                     b"dir_hl".as_ptr(),
                     6,
+                    false,
                     2010,
                     0,
                     &mut bad_lnk,
@@ -6035,6 +6276,8 @@ mod tests {
                     b"f1".as_ptr(),
                     2,
                     NXFS_K_RENAME_NOREPLACE,
+                    0,
+                    0,
                     2013,
                     0,
                 )
@@ -6052,6 +6295,8 @@ mod tests {
                     b"f1_nr".as_ptr(),
                     5,
                     NXFS_K_RENAME_NOREPLACE,
+                    0,
+                    0,
                     2013,
                     0,
                 )
@@ -6074,6 +6319,8 @@ mod tests {
                     b"sub".as_ptr(),
                     3,
                     NXFS_K_RENAME_EXCHANGE,
+                    0,
+                    0,
                     2014,
                     0,
                 )
@@ -6090,7 +6337,7 @@ mod tests {
                 &vol.getattr(vol.inode_ref(sub_b.ino).unwrap()).unwrap()
             )
         );
-        // Dir-into-self -> -EINVAL; unknown flag (RENAME_WHITEOUT) -> -EINVAL
+        // Dir-into-self -> -EINVAL; unknown flag -> -EINVAL
         assert_eq!(
             unsafe {
                 nxfs_k_rename(
@@ -6101,6 +6348,8 @@ mod tests {
                     sgid_a.ino,
                     b"self".as_ptr(),
                     4,
+                    0,
+                    0,
                     0,
                     2015,
                     0,
@@ -6118,7 +6367,9 @@ mod tests {
                     root_a.ino,
                     b"f2".as_ptr(),
                     2,
-                    1 << 2,
+                    1 << 3,
+                    0,
+                    0,
                     2015,
                     0,
                 )
@@ -6396,8 +6647,19 @@ mod tests {
             },
             0
         );
-        let rc =
-            unsafe { nxfs_k_link(fs, a.ino, root.ino, b"a_hl".as_ptr(), 4, 4002, 0, &mut a_hl) };
+        let rc = unsafe {
+            nxfs_k_link(
+                fs,
+                a.ino,
+                root.ino,
+                b"a_hl".as_ptr(),
+                4,
+                false,
+                4002,
+                0,
+                &mut a_hl,
+            )
+        };
         assert_eq!(rc, 0);
         let sa = NxfsKSetAttr {
             valid: NXFS_K_ATTR_MODE | NXFS_K_ATTR_UID,
@@ -6424,6 +6686,8 @@ mod tests {
                     b"b_moved".as_ptr(),
                     7,
                     0,
+                    0,
+                    0,
                     4005,
                     0,
                 )
@@ -6441,6 +6705,8 @@ mod tests {
                     b"d2".as_ptr(),
                     2,
                     NXFS_K_RENAME_EXCHANGE,
+                    0,
+                    0,
                     4006,
                     0,
                 )

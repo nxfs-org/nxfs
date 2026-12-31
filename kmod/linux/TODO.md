@@ -18,13 +18,13 @@ that must be met before the module can leave preview status.
 
 | Item | Notes |
 |---|---|
-| `chattr +c`, and the flags "immutable" and "append only" | The engine supports the first, but not the others. |
+| The flags "immutable" and "append only" of `chattr` | The format reserves them; the engine does not support them yet. |
 | Mounting another subvolume, `subvol=` | Supported through FUSE (`-o subvol=NAME`, `-o subvolid=N`); not yet in the kernel module. |
 | Pools | The module opens a single device. Pools require the member set, degraded reads, and repair. |
 | Encrypted subvolumes | Require a mechanism for passing the key, and the kernel ciphers. |
 | NFS export | Inode numbers are never reused, which simplifies the implementation. Requires file handles and a lookup from an inode to its parent. |
-| `O_DIRECT` | Copy-on-write and checksums require stable pages, so it would be implemented as a buffered write. |
-| `RENAME_WHITEOUT` | Required by overlayfs. |
+| `O_DIRECT` without a copy | Such reads and writes pass through the page cache. A read could go directly into the memory of the program where the file is not compressed. |
+| Names after a failed commit | Reads continue from the last commit, but names and attributes that the kernel has cached can still show the lost changes until the volume is mounted again. |
 
 ## Performance
 

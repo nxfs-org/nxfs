@@ -7,6 +7,7 @@
  *
  *   workload <dir> <seed> <ops>    random writes, truncates, renames and syncs
  *                                  against a copy in memory
+ *   workload-compressed <dir> ...  the same, with every second file compressed
  *   semantics <dir>                what write(2) & Co. promise (needs root)
  *   concurrent <dir>               writers and readers of the same files
  *   capability <file>              a write removes security.capability
@@ -21,6 +22,18 @@
  *   mem <dir> <MiB> <hog MiB>      write and check more than the memory holds
  */
 #include "vm-common.h"
+#include <linux/fiemap.h>
+
+/* (<linux/fs.h> does not go with <sys/mount.h> everywhere.) */
+#ifndef FS_IOC_GETFLAGS
+#define FS_IOC_GETFLAGS		_IOR('f', 1, long)
+#define FS_IOC_SETFLAGS		_IOW('f', 2, long)
+#define FS_COMPR_FL		0x00000004
+#define FS_IMMUTABLE_FL		0x00000010
+#endif
+#ifndef FS_IOC_FIEMAP
+#define FS_IOC_FIEMAP _IOWR('f', 11, struct fiemap)
+#endif
 
 /* --- workload -------------------------------------------------------- */
 
@@ -50,6 +63,22 @@ static void w_verify(struct wfile *f, size_t off, size_t len, unsigned long op)
 		      f->name, off + i, buf[i], f->data[off + i], f->size);
 }
 
+/* `workload-compressed`: every second file is compressed. */
+static bool some_compressed;
+
+static void set_flags(int fd, unsigned int flags, const char *what)
+{
+	CHECK(!ioctl(fd, FS_IOC_SETFLAGS, &flags), "SETFLAGS %s", what);
+}
+
+static unsigned int get_flags(int fd, const char *what)
+{
+	unsigned int flags = ~0;
+
+	CHECK(!ioctl(fd, FS_IOC_GETFLAGS, &flags), "GETFLAGS %s", what);
+	return flags;
+}
+
 static void workload(const char *dir, uint64_t seed, unsigned long ops)
 {
 	struct wfile files[W_FILES];
@@ -67,6 +96,8 @@ static void workload(const char *dir, uint64_t seed, unsigned long ops)
 		files[i].name = i;
 		path_to(p, dir, "w%d", i);
 		files[i].fd = open_ok(p, O_CREAT | O_EXCL | O_RDWR);
+		if (some_compressed && i % 2)
+			set_flags(files[i].fd, FS_COMPR_FL, p);
 	}
 	for (op = 1; op <= ops; op++) {
 		struct wfile *f = &files[below(W_FILES)];
@@ -83,7 +114,7 @@ static void workload(const char *dir, uint64_t seed, unsigned long ops)
 			if (len > max - off)
 				len = max - off;
 write_it:
-			if (below(4))
+			if (below(some_compressed ? 2 : 4))
 				pattern(buf, len, seed, op, off);
 			else
 				memset(buf, (int)op, len);	/* compressible */
@@ -149,6 +180,8 @@ write_it:
 			pattern(buf, len, seed, op, 0);
 			path_to(q, dir, "w%d", next_name++);
 			fd = open_ok(q, O_CREAT | O_EXCL | O_RDWR);
+			if (some_compressed && next_name % 2)
+				set_flags(fd, FS_COMPR_FL, q);
 			write_all(fd, buf, len, 0, "workload");
 			CHECK(!rename(q, p), "rename %s %s", q, p);
 			/* The old file lives on in its descriptor. */
@@ -211,6 +244,124 @@ static void truncate_one(const char *path)
 	CHECK(!truncate(path, 1), "truncate %s", path);
 }
 
+/* FIEMAP of the whole file into `m`, with room for `room` extents. */
+static void fiemap_ok(int fd, struct fiemap *m, unsigned int room)
+{
+	memset(m, 0, sizeof(*m));
+	m->fm_length = FIEMAP_MAX_OFFSET;
+	m->fm_extent_count = room;
+	CHECK(!ioctl(fd, FS_IOC_FIEMAP, m), "FIEMAP");
+}
+
+static void where_it_is(const char *dir)
+{
+	static uint64_t space[1024];
+	static unsigned char buf[4 * PAGE];
+	struct fiemap *m = (struct fiemap *)space;
+	struct fiemap_extent *e = m->fm_extents;
+	char p[PATH_MAX];
+	uint64_t was;
+	int fd;
+
+	path_to(p, dir, "where");
+	fd = open_ok(p, O_CREAT | O_RDWR);
+	fiemap_ok(fd, m, 8);
+	CHECK(m->fm_mapped_extents == 0, "an empty file has a place");
+
+	memset(buf, 0x3c, sizeof(buf));
+	write_all(fd, buf, 3 * PAGE, PAGE, "where");
+	write_all(fd, buf, 100, 20 * PAGE, "where");
+	/* What is only in memory has no place: the call writes it. */
+	fiemap_ok(fd, m, 0);
+	CHECK(m->fm_mapped_extents == 2, "%u extents", m->fm_mapped_extents);
+	fiemap_ok(fd, m, 8);
+	CHECK(m->fm_mapped_extents == 2, "%u extents", m->fm_mapped_extents);
+	CHECK(e[0].fe_logical == PAGE && e[0].fe_length == 3 * PAGE &&
+	      e[0].fe_physical && !(e[0].fe_physical % PAGE) && !e[0].fe_flags,
+	      "first extent: at %llu, %llu bytes, flags %x",
+	      (unsigned long long)e[0].fe_logical,
+	      (unsigned long long)e[0].fe_length, e[0].fe_flags);
+	CHECK(e[1].fe_logical == 20 * PAGE && e[1].fe_length == PAGE &&
+	      e[1].fe_flags == FIEMAP_EXTENT_LAST, "last extent: flags %x",
+	      e[1].fe_flags);
+	was = e[0].fe_physical;
+	/* No room for all: the last one is not marked. */
+	fiemap_ok(fd, m, 1);
+	CHECK(m->fm_mapped_extents == 1 && !e[0].fe_flags &&
+	      e[0].fe_physical == was, "one extent: flags %x", e[0].fe_flags);
+	/* A part of the file. */
+	memset(m, 0, sizeof(*m));
+	m->fm_start = 2 * PAGE;
+	m->fm_length = PAGE;
+	m->fm_extent_count = 8;
+	CHECK(!ioctl(fd, FS_IOC_FIEMAP, m) && m->fm_mapped_extents == 1 &&
+	      e[0].fe_logical <= 2 * PAGE &&
+	      e[0].fe_logical + e[0].fe_length >= 3 * PAGE &&
+	      e[0].fe_physical - e[0].fe_logical == was - PAGE,
+	      "FIEMAP of one page");
+
+	CHECK(!fallocate(fd, 0, 30 * PAGE, 4 * PAGE), "fallocate");
+	fiemap_ok(fd, m, 8);
+	CHECK(m->fm_mapped_extents == 3 && e[2].fe_flags ==
+	      (FIEMAP_EXTENT_UNWRITTEN | FIEMAP_EXTENT_LAST),
+	      "preallocated: %u extents, flags %x", m->fm_mapped_extents,
+	      e[2].fe_flags);
+	close(fd);
+}
+
+static void compress_flag(const char *dir)
+{
+	const size_t len = 512 * PAGE;
+	unsigned char *buf = malloc(len), *got = malloc(len);
+	unsigned int flags = FS_IMMUTABLE_FL;
+	struct statvfs v0, v1;
+	struct stat a, b;
+	char p[PATH_MAX];
+	int fd, dfd;
+
+	CHECK(buf && got, "malloc");
+	path_to(p, dir, "chattr");
+	fd = open_ok(p, O_CREAT | O_RDWR);
+	CHECK(!get_flags(fd, "of a new file"), "a new file has flags");
+	CHECK(!fstat(fd, &a), "fstat");
+	usleep(30000);
+	set_flags(fd, FS_COMPR_FL, "+c");
+	CHECK(get_flags(fd, "+c") == FS_COMPR_FL, "+c is not there");
+	CHECK(!fstat(fd, &b) && ns(b.st_ctim) > ns(a.st_ctim) &&
+	      ns(b.st_mtim) == ns(a.st_mtim), "times after +c");
+	/* No other flag, and a refused call changes nothing. */
+	CHECK(ioctl(fd, FS_IOC_SETFLAGS, &flags) < 0 && errno == EOPNOTSUPP,
+	      "+i: errno %d", errno);
+	CHECK(get_flags(fd, "after +i") == FS_COMPR_FL, "+i dropped +c");
+	dfd = open_ok(dir, O_RDONLY | O_DIRECTORY);
+	flags = FS_COMPR_FL;
+	CHECK(!get_flags(dfd, "of a directory"), "a directory has flags");
+	CHECK(ioctl(dfd, FS_IOC_SETFLAGS, &flags) < 0 && errno == EOPNOTSUPP,
+	      "+c of a directory: errno %d", errno);
+	close(dfd);
+
+	memset(buf, 0x5c, len);
+	pattern(buf, 20 * PAGE, 13, 1, 0);
+	sync();
+	CHECK(!statvfs(dir, &v0), "statvfs");
+	write_all(fd, buf, len, 0, p);
+	sync();
+	CHECK(!statvfs(dir, &v1), "statvfs");
+	CHECK(v1.f_bfree + 200 > v0.f_bfree, "a compressed file took %lld blocks",
+	      (long long)v0.f_bfree - (long long)v1.f_bfree);
+	/* What is there stays as it is; new data is stored plain. */
+	set_flags(fd, 0, "-c");
+	CHECK(!get_flags(fd, "-c"), "-c is still there");
+	memset(buf + 100 * PAGE, 0x77, 7 * PAGE + 5);
+	write_all(fd, buf + 100 * PAGE, 7 * PAGE + 5, 100 * PAGE, p);
+	drop_caches();
+	CHECK(read_all(fd, got, len, 0, p) == len && !memcmp(got, buf, len),
+	      "data of a file that was compressed");
+	close(fd);
+	free(buf);
+	free(got);
+}
+
 static void semantics(const char *dir)
 {
 	static unsigned char buf[64 * PAGE], got[64 * PAGE];
@@ -247,6 +398,31 @@ static void semantics(const char *dir)
 	for (off = 1000; off < 30000; off++)
 		CHECK(!got[off], "hole: byte %lld", (long long)off);
 	close(fd);
+
+	/* O_DIRECT, at any place and of any length, beside normal calls. */
+	path_to(p, dir, "direct");
+	fd = open_ok(p, O_CREAT | O_RDWR | O_DIRECT);
+	fd2 = open_ok(p, O_RDWR);
+	write_all(fd, buf, 5000, 7, "direct");
+	write_all(fd2, buf + 9000, 100, 2000, "beside direct");
+	write_all(fd, buf, 2 * PAGE, 4 * PAGE, "direct, whole pages");
+	for (i = 0; i < 2; i++) {
+		CHECK(read_all(fd, got, sizeof(got), 0, "direct") == 6 * PAGE,
+		      "size");
+		CHECK(!memcmp(got + 7, buf, 1993), "direct: before");
+		CHECK(!memcmp(got + 2000, buf + 9000, 100), "direct: beside");
+		CHECK(!memcmp(got + 2100, buf + 2093, 2907), "direct: after");
+		CHECK(!memcmp(got + 4 * PAGE, buf, 2 * PAGE), "direct: pages");
+		CHECK(read_all(fd2, got, 100, 4 * PAGE, "normal") == 100 &&
+		      !memcmp(got, buf, 100), "a normal read of it");
+		CHECK(!fsync(fd), "fsync");
+		drop_caches();
+	}
+	close(fd);
+	close(fd2);
+
+	where_it_is(dir);
+	compress_flag(dir);
 
 	/* O_APPEND goes to the end that another descriptor made. */
 	path_to(p, dir, "append");
@@ -354,9 +530,6 @@ static void semantics(const char *dir)
 	close(fd);
 
 	/* Still refused. */
-	errno = 0;
-	fd = open(p, O_RDWR | O_DIRECT);
-	CHECK(fd < 0 && errno == EINVAL, "O_DIRECT gave %d", fd);
 	fd = open_ok(p, O_RDWR);
 	write_all(fd, buf, 3 * PAGE, 0, "mmap");
 	CHECK(fallocate(fd, FALLOC_FL_COLLAPSE_RANGE, 0, PAGE) < 0 &&
@@ -934,6 +1107,15 @@ static void rename_of_lost_data(const char *dir)
 	close(fd);
 }
 
+/*
+ * syncfs() also starts a commit in the background. On a busy machine it can come
+ * late, and would then commit what must be lost, or meet the injected error.
+ */
+static void kicked_commit_is_over(void)
+{
+	usleep(500 * 1000);
+}
+
 static void abort_data(const char *dir, const char *mode)
 {
 	static unsigned char buf[200 * PAGE], got[200 * PAGE];
@@ -951,6 +1133,7 @@ static void abort_data(const char *dir, const char *mode)
 	path_to(p, dir, "dirty");
 	dirty = open_ok(p, O_CREAT | O_RDWR);
 	CHECK(!syncfs(dirty), "syncfs");
+	kicked_commit_is_over();
 	dfd = open_ok(dir, O_RDONLY | O_DIRECTORY);
 
 	if (!lost) {
@@ -971,6 +1154,7 @@ static void abort_data(const char *dir, const char *mode)
 		      20 * PAGE && !memcmp(got, buf, 20 * PAGE), "new data");
 		CHECK(syncfs(dirty) && errno == EIO, "syncfs");
 		CHECK(!syncfs(dirty), "second syncfs");
+		kicked_commit_is_over();
 		rename_of_lost_data(dir);
 		printf("ABORT-DATA-OK mode=%s\n", mode);
 		return;
@@ -1901,13 +2085,31 @@ static void link_count(const char *dir)
 	printf("LINK-COUNT-OK\n");
 }
 
+/* EXT4_IOC_SHUTDOWN; again on a volume that is down already: nothing. */
+static void shut_down(const char *dir, uint32_t how, bool again)
+{
+	uint32_t wrong = 3;
+	int fd = open(dir, O_RDONLY | O_DIRECTORY);
+
+	CHECK(fd >= 0, "open %s", dir);
+	CHECK(ioctl(fd, _IOR('X', 125, uint32_t), &wrong) == -1 &&
+	      errno == EINVAL, "shutdown with an unknown flag");
+	CHECK(!ioctl(fd, _IOR('X', 125, uint32_t), &how), "shutdown %u", how);
+	/* Who opened it before hears of the error, once. */
+	errno = 0;
+	CHECK(again || (syncfs(fd) == -1 && errno == EIO),
+	      "syncfs after a shutdown");
+	close(fd);
+}
+
 int main(int argc, char **argv)
 {
 	const char *cmd = argc > 2 ? argv[1] : "";
 	const char *dir = argc > 2 ? argv[2] : "";
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
-	if (!strcmp(cmd, "workload") && argc == 5)
+	some_compressed = !strcmp(cmd, "workload-compressed");
+	if ((some_compressed || !strcmp(cmd, "workload")) && argc == 5)
 		workload(dir, strtoull(argv[3], NULL, 0),
 			 strtoul(argv[4], NULL, 0));
 	else if (!strcmp(cmd, "semantics"))
@@ -1929,6 +2131,8 @@ int main(int argc, char **argv)
 		scattered(dir, strtoul(argv[3], NULL, 0));
 	else if (!strcmp(cmd, "append-full") && argc == 4)
 		append_full(dir, atoi(argv[3]));
+	else if (!strcmp(cmd, "shutdown") && argc >= 4)
+		shut_down(dir, strtoul(argv[3], NULL, 0), argc == 5);
 	else if (!strcmp(cmd, "fsync-readonly"))
 		fsync_readonly(dir);
 	else if (!strcmp(cmd, "forced-release") && argc == 4)

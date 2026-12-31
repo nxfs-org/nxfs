@@ -40,7 +40,7 @@ the FUSE mount on Linux. Section 5 describes the maturity of the release.
 | | Available | Missing |
 |---|---|---|
 | **Encrypted subvolumes** | AES-256-GCM-SIV for contents, names and attributes; passphrases, key files, recovery key | independent review; snapshots, clones and `send`; access to more than one subvolume at a time. For test data only |
-| **LZ4 compression** | reading and writing in the engine; compressed backups with `send --lz4`; mount option `-o compress` for new writes on volumes formatted with `mkfs --lz4` (and `crypt create --lz4` for encrypted subvolumes) | per-file control (`chattr +c` / `FS_IOC_GETFLAGS` and `FS_IOC_SETFLAGS`) |
+| **LZ4 compression** | reading and writing in the engine; compressed backups with `send --lz4`; mount option `-o compress` for new writes on volumes formatted with `mkfs --lz4` (and `crypt create --lz4` for encrypted subvolumes); per file with `chattr +c` | a directory does not pass the attribute on to new files |
 | **Linux kernel module** | reading and writing single-device volumes | see [`../kmod/linux/TODO.md`](../kmod/linux/TODO.md). For virtual machines only |
 
 ## 3. Limitations
@@ -67,7 +67,6 @@ No release dates are given. "Existing volumes" states whether a volume created t
 
 | Next | Existing volumes |
 |---|---|
-| Per-file compression control (`chattr +c`) | yes |
 | Online `fsck` of names and file data, followed by online `scrub` | yes |
 | Rebalancing pool data across added members | yes |
 | Snapshots and `send` for encrypted subvolumes, after an independent review | yes |

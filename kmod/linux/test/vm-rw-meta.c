@@ -9,7 +9,8 @@
  *   mount-rw <dev> <mnt> [comma-opts]   Mount via fsopen/fsconfig("rw")/fsmount
  *   mount-bare <dev> <mnt>              Legacy mount(2) with flags=0, data=NULL
  *   workload <mnt> [uid gid]            Deterministic metadata workload (FUSE & kmod)
- *   priv <mnt>                          Privileged ops, refusals, freeze, open-unlinked
+ *   priv <mnt>                          Privileged ops, refusals, freeze, open-unlinked,
+ *                                       O_TMPFILE, RENAME_WHITEOUT
  *   orphan-crash <mnt>                  Hold open-unlinked file+dir across QEMU reset
  *   fuzz <mnt> <seed>                   Metadata fuzzing with durable fsync markers
  *   verify-fuzz <mnt> <max_seq>         Verify every fsynced checkpoint 1..max_seq
@@ -377,12 +378,14 @@ static int do_workload(const char *mnt, int has_ids, uid_t uid, gid_t gid)
 	if (lstat(p2, &st) != 0 || !S_ISREG(st.st_mode))
 		die_msg("d2/sub_moved should be reg after EXCHANGE");
 
-	/* RENAME_WHITEOUT must be refused (EPERM without CAP_MKNOD, EINVAL with it) */
-	join_path(p1, sizeof(p1), mnt, "f1");
-	join_path(p2, sizeof(p2), mnt, "f1_wo");
-	if (renameat2(AT_FDCWD, p1, AT_FDCWD, p2, RENAME_WHITEOUT) == 0 ||
-	    (errno != EINVAL && errno != EPERM))
-		die_msg("RENAME_WHITEOUT unexpectedly succeeded or wrong errno");
+	/* RENAME_WHITEOUT needs no privilege. */
+	create_empty(mnt, "wo_from", 0644);
+	join_path(p1, sizeof(p1), mnt, "wo_from");
+	join_path(p2, sizeof(p2), mnt, "d2/wo_to");
+	if (renameat2(AT_FDCWD, p1, AT_FDCWD, p2, RENAME_WHITEOUT) != 0)
+		die("renameat2 RENAME_WHITEOUT");
+	if (lstat(p1, &st) != 0 || !S_ISCHR(st.st_mode) || st.st_rdev != 0)
+		die_msg("RENAME_WHITEOUT left no whiteout");
 
 	/* 7. setattr (chmod + utimensat) and fsync on file & directory */
 	join_path(p1, sizeof(p1), mnt, "f1");
@@ -411,6 +414,8 @@ static int do_workload(const char *mnt, int has_ids, uid_t uid, gid_t gid)
 			"d2/a_hl",
 			"d2/a_moved",
 			"d2/sub_moved",
+			"d2/wo_to",
+			"wo_from",
 			"f1",
 			"f_nr",
 			"fifo0",
@@ -692,6 +697,135 @@ static void do_attributes(const char *mnt)
 	printf("ATTRIBUTES-OK\n");
 }
 
+static void link_fd(int fd, const char *to, int want)
+{
+	char from[64];
+	int ret;
+
+	snprintf(from, sizeof(from), "/proc/self/fd/%d", fd);
+	ret = linkat(AT_FDCWD, from, AT_FDCWD, to, AT_SYMLINK_FOLLOW);
+	if ((ret ? errno : 0) != want)
+		die("linkat of an unnamed file");
+}
+
+/* O_TMPFILE: files without a name, and one that gets its name later. */
+static void do_unnamed(const char *mnt)
+{
+	const struct timespec set[2] = { { 1111, 1 }, { 2222, 2 } };
+	char dir[PATH_MAX], p[PATH_MAX], q[PATH_MAX], buf[10000], got[10001];
+	struct stat st;
+	char *map;
+	int fd, i;
+
+	memset(buf, 0x5b, sizeof(buf));
+	join_path(dir, sizeof(dir), mnt, "unnamed");
+	if (mkdir(dir, 0755) || chown(dir, 0, 2222) || chmod(dir, 02755))
+		die("mkdir unnamed");
+	join_path(p, sizeof(p), dir, "name");
+	join_path(q, sizeof(q), dir, "second");
+
+	/* One that nobody names. */
+	fd = open(dir, O_TMPFILE | O_RDWR, 0640);
+	if (fd < 0)
+		die("O_TMPFILE");
+	if (write(fd, buf, sizeof(buf)) != sizeof(buf) || fsync(fd))
+		die("write to an unnamed file");
+	if (fstat(fd, &st) || st.st_nlink != 0 || st.st_gid != 2222 ||
+	    st.st_mode != (S_IFREG | 0640) || st.st_size != sizeof(buf))
+		die_msg("fstat of an unnamed file");
+	close(fd);
+	if (rmdir(dir) || mkdir(dir, 0755))
+		die("an unnamed file is in its directory");
+
+	/* One that is never to get a name. */
+	fd = open(dir, O_TMPFILE | O_EXCL | O_WRONLY, 0600);
+	if (fd < 0)
+		die("O_TMPFILE | O_EXCL");
+	link_fd(fd, p, ENOENT);
+	close(fd);
+
+	/* One that is written, partly through a mapping, and then named. */
+	for (i = 0; i < 2; i++) {
+		fd = open(dir, O_TMPFILE | O_RDWR, 0600);
+		if (fd < 0)
+			die("O_TMPFILE");
+		if (write(fd, buf, sizeof(buf)) != sizeof(buf))
+			die("write to an unnamed file");
+		if (i && fsync(fd))
+			die("fsync of an unnamed file");
+		map = mmap(NULL, sizeof(buf), PROT_READ | PROT_WRITE,
+			   MAP_SHARED, fd, 0);
+		if (map == MAP_FAILED)
+			die("mmap of an unnamed file");
+		map[5000] = 1;
+		munmap(map, sizeof(buf));
+		if (futimens(fd, set))
+			die("futimens of an unnamed file");
+		link_fd(fd, p, 0);
+		link_fd(fd, p, EEXIST);
+		if (link(p, q))
+			die("second name");
+		close(fd);
+		drop_caches();
+		if (lstat(p, &st) || st.st_nlink != 2 ||
+		    st.st_mode != (S_IFREG | 0600) ||
+		    st.st_mtim.tv_sec != 2222 || st.st_mtim.tv_nsec != 2)
+			die_msg("stat of a file that was unnamed");
+		fd = open(q, O_RDONLY);
+		if (fd < 0 || read(fd, got, sizeof(got)) != sizeof(buf))
+			die("read of a file that was unnamed");
+		if (got[5000] != 1 || memcmp(got, buf, 5000) ||
+		    memcmp(got + 5001, buf + 5001, sizeof(buf) - 5001))
+			die_msg("data of a file that was unnamed");
+		if (unlink(p) || unlink(q))
+			die("unlink of a file that was unnamed");
+		/* A deleted file gets no name again. */
+		link_fd(fd, p, ENOENT);
+		close(fd);
+	}
+	if (rmdir(dir))
+		die("rmdir unnamed");
+}
+
+/* RENAME_WHITEOUT, for overlayfs. */
+static void do_whiteout(const char *mnt)
+{
+	char a[PATH_MAX], b[PATH_MAX], d[PATH_MAX], c[PATH_MAX];
+	struct stat was, st;
+	int i;
+
+	join_path(a, sizeof(a), mnt, "wo_a");
+	join_path(b, sizeof(b), mnt, "wo_b");
+	join_path(d, sizeof(d), mnt, "wo_d");
+	join_path(c, sizeof(c), d, "c");
+	create_empty(mnt, "wo_a", 0644);
+	if (lstat(a, &was) || mkdir(d, 0755))
+		die("mkdir wo_d");
+	create_empty(d, "c", 0644);
+	/* To a new name, then over a file in another directory. */
+	for (i = 0; i < 2; i++) {
+		const char *from = i ? b : a, *to = i ? c : b;
+
+		if (renameat2(AT_FDCWD, from, AT_FDCWD, to, RENAME_WHITEOUT))
+			die("RENAME_WHITEOUT");
+		if (lstat(to, &st) || st.st_ino != was.st_ino)
+			die_msg("RENAME_WHITEOUT did not move the file");
+		if (i)
+			drop_caches();
+		if (lstat(from, &st) || !S_ISCHR(st.st_mode) || st.st_rdev ||
+		    st.st_nlink != 1)
+			die_msg("RENAME_WHITEOUT left no whiteout");
+	}
+	if (!renameat2(AT_FDCWD, c, AT_FDCWD, a,
+		       RENAME_WHITEOUT | RENAME_NOREPLACE) || errno != EEXIST)
+		die_msg("RENAME_WHITEOUT | RENAME_NOREPLACE replaced a file");
+	if (!renameat2(AT_FDCWD, c, AT_FDCWD, a,
+		       RENAME_WHITEOUT | RENAME_EXCHANGE) || errno != EINVAL)
+		die_msg("RENAME_WHITEOUT | RENAME_EXCHANGE");
+	if (unlink(a) || unlink(b) || unlink(c) || rmdir(d))
+		die("unlink of a whiteout");
+}
+
 static int do_priv(const char *mnt)
 {
 	char p1[PATH_MAX], p2[PATH_MAX];
@@ -732,11 +866,8 @@ static int do_priv(const char *mnt)
 	close(fd);
 	do_attributes(mnt);
 
-	/* RENAME_WHITEOUT as root (with CAP_MKNOD) must reach nxfs_rename -> EINVAL */
-	join_path(p2, sizeof(p2), mnt, "refuse_wo");
-	if (renameat2(AT_FDCWD, p1, AT_FDCWD, p2, RENAME_WHITEOUT) == 0 ||
-	    errno != EINVAL)
-		die_msg("privileged RENAME_WHITEOUT did not return EINVAL");
+	do_unnamed(mnt);
+	do_whiteout(mnt);
 
 	/* 3. Privileged mknod (chr & blk), chown, and cross-GID S_ISGID */
 	join_path(p1, sizeof(p1), mnt, "dev_chr");
@@ -846,7 +977,7 @@ static int do_orphan_crash(const char *mnt)
 {
 	char p1[PATH_MAX], p2[PATH_MAX];
 	struct stat st;
-	int fd, dfd, rfd;
+	int fd, dfd, rfd, tfd;
 
 	join_path(p1, sizeof(p1), mnt, "orph_crash_f");
 	fd = open(p1, O_CREAT | O_EXCL | O_RDWR, 0644);
@@ -868,6 +999,10 @@ static int do_orphan_crash(const char *mnt)
 	if (fstat(dfd, &st) != 0 || st.st_nlink != 0)
 		die_msg("orph_crash_d fstat failed");
 
+	tfd = open(mnt, O_TMPFILE | O_RDWR, 0600);
+	if (tfd < 0 || write(tfd, p1, sizeof(p1)) != sizeof(p1) || fsync(tfd))
+		die("unnamed file");
+
 	rfd = open(mnt, O_RDONLY | O_DIRECTORY);
 	if (rfd < 0)
 		die("open root");
@@ -875,12 +1010,13 @@ static int do_orphan_crash(const char *mnt)
 		die("fsync root");
 	close(rfd);
 
-	/* Keep fd and dfd open until host sends hard QEMU power-cut. */
+	/* Keep all of them open until host sends hard QEMU power-cut. */
 	printf("ORPHAN-FSYNC-OK\n");
 	fflush(stdout);
 	sleep(60);
 	close(fd);
 	close(dfd);
+	close(tfd);
 	return 0;
 }
 

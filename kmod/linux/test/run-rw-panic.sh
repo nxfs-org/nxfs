@@ -67,6 +67,8 @@ given_up() { # the mount says so, and everything ends
   data given-up $N
   cat $N/* > /dev/null 2>&1
   grep " $N nxfs ro," /proc/mounts > /dev/null || fail "still read-write"
+  # A program that a killed loop had started can still be at work.
+  for _ in $(seq 50); do umount $N 2> /dev/null && return; usleep 100000; done
   um
 }
 '

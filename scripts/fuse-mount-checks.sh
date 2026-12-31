@@ -156,6 +156,30 @@ for i in range(0, 300, 2):
     os.unlink(os.path.join(d, f"f{i:04}"))
 names = sorted(os.listdir(d))
 check(names == [f"f{i:04}" for i in range(1, 300, 2)], "300 creates, 150 unlinks, listing")
+
+# chattr +c and lsattr: one attribute, for regular files
+import fcntl, struct
+GETFLAGS, SETFLAGS, COMPR, NODUMP = 0x80086601, 0x40086602, 0x4, 0x40
+def flags_of(fd):
+    return struct.unpack("I", fcntl.ioctl(fd, GETFLAGS, bytes(4)))[0]
+def set_flags(fd, flags):
+    try:
+        fcntl.ioctl(fd, SETFLAGS, struct.pack("I", flags))
+        return 0
+    except OSError as err:
+        return err.errno
+c = os.path.join(m, "chattr")
+fd = os.open(c, os.O_CREAT | os.O_RDWR)
+check(flags_of(fd) == 0 and set_flags(fd, COMPR) == 0 and flags_of(fd) == COMPR, "chattr +c")
+check(set_flags(fd, NODUMP) == errno.EOPNOTSUPP and flags_of(fd) == COMPR, "chattr +d is refused")
+free = os.statvfs(m).f_bfree
+os.write(fd, b"compressible" * 200000); os.fsync(fd)
+check(free - os.statvfs(m).f_bfree < 200, "the data of a file with +c is compressed")
+check(set_flags(fd, 0) == 0 and flags_of(fd) == 0, "chattr -c")
+check(open(c, "rb").read() == b"compressible" * 200000, "data after chattr -c"); os.close(fd)
+d = os.open(m, os.O_RDONLY | os.O_DIRECTORY)
+check(flags_of(d) == 0 and set_flags(d, COMPR) == errno.EOPNOTSUPP, "a directory has no such attribute")
+os.close(d)
 # open vs rename/unlink race: readers open and read a name
 # while a writer keeps replacing and unlinking it; every successful open
 # must read one complete version, never garbage, and nothing may leak.

@@ -52,16 +52,18 @@ diff <(grep -v '^\.|' ref.txt) <(grep -v '^\.|' vm.txt) > compare.diff && r=ok |
 check $r "listing identical to FUSE ($(wc -l < ref.txt) paths)"
 [ "$(crashes compare.log)" = 0 ] && grep -q 'rmmod ok' compare.log && r=ok || r=no; check $r "clean mount/umount/rmmod"
 
-# 3. Bare mount and -o ro stay read-only on a writable disk, image untouched.
+# 3. On a writable disk, -o ro leaves the image untouched and a bare mount can write.
 "$here/mkinitrd.sh" rw.cpio.gz "$here/vm-rw.sh" "$ko"
-cp ref.img rw.img; before=$(sha256sum < rw.img)
+cp ref.img rw.img
 RO=off "$here/runvm.sh" rw.cpio.gz rw.img > rw.log 2>&1
-grep -q 'default mount exit 0' rw.log && grep -q 'default mkdir exit 1' rw.log \
-  && grep -q 'ro mount exit 0' rw.log && grep -q 'ro mkdir exit 1' rw.log \
-  && [ "$(tr -d '\r' < rw.log | grep -c ' /mnt/n nxfs ro,')" = 2 ] \
-  && [ "$(crashes rw.log)" = 0 ] && grep -q 'rmmod ok' rw.log && r=ok || r=no
-check $r "bare mount and -o ro stay read-only"
-[ "$(sha256sum < rw.img)" = "$before" ] && r=ok || r=no; check $r "image unchanged by the kernel"
+tr -d '\r' < rw.log > rw.txt
+grep -q 'ro mount exit 0' rw.txt && grep -q 'ro mkdir exit 1' rw.txt \
+  && [ "$(grep -c ' /mnt/n nxfs ro,' rw.txt)" = 1 ] && grep -q 'ro unchanged' rw.txt && r=ok || r=no
+check $r "-o ro refuses changes and leaves the image unchanged"
+grep -q 'default mount exit 0' rw.txt && grep -q 'default mkdir exit 0' rw.txt \
+  && [ "$(grep -c ' /mnt/n nxfs rw,' rw.txt)" = 1 ] && [ "$(crashes rw.log)" = 0 ] && grep -q 'rmmod ok' rw.txt \
+  && "$nxfs" ls rw.img / | grep -q made_in_vm && "$nxfs" fsck rw.img > /dev/null && r=ok || r=no
+check $r "a mount without options is writable"
 
 # 4. Four concurrent readers agree with the reference.
 EXTRA="$here/listing.sh" "$here/mkinitrd.sh" conc.cpio.gz "$here/vm-concurrent.sh" "$ko"

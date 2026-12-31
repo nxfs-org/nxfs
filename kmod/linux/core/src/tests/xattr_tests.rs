@@ -318,6 +318,161 @@ fn xattr_of_no_known_kind_stays() {
     assert_eq!(v.list_xattr(f).unwrap(), [b"other.x"]);
 }
 
+/// The list has the length that was asked for before, it is right in a buffer of
+/// exactly that length, and nothing is written behind a shorter one.
+#[test]
+fn xattr_lists_fit_the_buffer_exactly() {
+    let mut m = Mount::new(4096);
+    let ino = m.create(b"f").unwrap();
+    let list = |fs, len: usize, trusted| {
+        let mut buf = vec![0xAA_u8; len + 8];
+        let got = unsafe { nxfs_k_listxattr(fs, ino, buf.as_mut_ptr(), len, trusted) };
+        assert_eq!(buf[len..], [0xAA; 8]);
+        (got, buf)
+    };
+    assert_eq!(list(m.fs, 0, 1).0, 0);
+    assert_eq!(list(m.fs, 10, 1).0, 0);
+    for name in [&b"user.first"[..], b"trusted.t", b"security.s", b"user.b"] {
+        assert_eq!(m.set(ino, name, b"value", 0), 0);
+    }
+    for (trusted, count, len) in [(0, 3, 11 + 11 + 7), (1, 4, 11 + 10 + 11 + 7)] {
+        assert_eq!(list(m.fs, 0, trusted).0, len as isize);
+        for short in 1..len {
+            assert_eq!(list(m.fs, short, trusted).0, -34, "{short}");
+        }
+        for size in [len, len + 1, 65_536] {
+            let (got, buf) = list(m.fs, size, trusted);
+            assert_eq!(got, len as isize);
+            assert_eq!(buf[len - 1], 0);
+            let names: Vec<_> = buf[..len - 1].split(|&c| c == 0).collect();
+            assert_eq!(names.len(), count);
+            assert!(names.contains(&&b"user.first"[..]) && names.contains(&&b"user.b"[..]));
+            assert_eq!(names.contains(&&b"trusted.t"[..]), trusted == 1);
+        }
+    }
+}
+
+/// After a shutdown nothing changes any more. A new mount has the calls before it, or
+/// only those before the last commit.
+#[test]
+fn a_shutdown_keeps_or_drops_the_open_batch() {
+    for commit in [true, false] {
+        let mut m = Mount::new(4096);
+        m.create(b"old").unwrap();
+        assert_eq!(unsafe { nxfs_k_commit_batch(m.fs, 20_000, 0) }, 0);
+        m.create(b"new").unwrap();
+        assert_eq!(unsafe { nxfs_k_shut_down(m.fs, commit, 20_001, 0) }, 0);
+        assert_eq!(unsafe { nxfs_k_is_aborted(m.fs) }, 1);
+        assert_eq!(m.create(b"more"), Err(-EIO));
+        assert_eq!(m.exists(b"new"), commit);
+        assert_eq!(unsafe { nxfs_k_umount_clean(m.fs, 20_002, 0) }, -EIO);
+        m.fs = ptr::null_mut();
+        m.mount();
+        assert!(m.exists(b"old") && !m.exists(b"more"));
+        assert_eq!(m.exists(b"new"), commit);
+        m.create(b"more").unwrap();
+    }
+}
+
+/// `remount,rw` of a mount that is writable already works with changes that are
+/// not committed yet, and `remount,ro` commits them.
+#[test]
+fn remount_works_while_a_batch_is_open() {
+    let mut m = Mount::new(4096);
+    m.create(b"f").unwrap();
+    let opts = |flags| NxfsKMountOpts {
+        flags,
+        max_dirty_nodes: 1024,
+        now_sec: 30_000,
+        now_nsec: 0,
+        cache_mib: 0,
+    };
+    for flags in [
+        NXFS_K_MNT_DEFER_RECLAIM,
+        NXFS_K_MNT_RDONLY,
+        NXFS_K_MNT_DEFER_RECLAIM,
+    ] {
+        assert_eq!(unsafe { nxfs_k_remount(m.fs, &opts(flags)) }, 0, "{flags}");
+        assert!(m.exists(b"f"));
+    }
+}
+
+/// `O_TMPFILE`: pinned from the start, with the ACL and the label of its creation, and
+/// deleted by the release unless it got a name.
+#[test]
+fn an_unnamed_file_is_pinned_until_it_has_a_name() {
+    let mut m = Mount::new(4096);
+    let root = m.root();
+    for named in [false, true] {
+        assert_eq!(m.acls(Some(b"acl"), None), 0);
+        assert_eq!(m.next_xattrs(&[(SELINUX, b"label")]), 0);
+        let (t, mut a) = (m.tick(), NxfsKAttr::default());
+        let rc = unsafe { nxfs_k_create(m.fs, root, ptr::null(), 0, 0o600, 7, 8, t, 0, &mut a) };
+        assert_eq!(rc, 0);
+        assert_eq!((a.nlink, a.uid, a.gid, a.mode & 0o777), (0, 7, 8, 0o600));
+        assert_eq!(m.get(a.ino, ACL_ACCESS).unwrap(), b"acl");
+        assert_eq!(m.get(a.ino, SELINUX).unwrap(), b"label");
+        assert_eq!(unsafe { nxfs_k_commit_batch(m.fs, t, 0) }, 0);
+
+        let link = |unnamed| {
+            let (t, mut a2) = (t + 1, NxfsKAttr::default());
+            let (name, len) = (b"name".as_ptr(), 4);
+            let rc = unsafe { nxfs_k_link(m.fs, a.ino, root, name, len, unnamed, t, 0, &mut a2) };
+            (rc, a2.nlink)
+        };
+        assert_eq!(link(false).0, -ENOENT);
+        if named {
+            assert_eq!(link(true), (0, 1));
+        }
+        assert_eq!(unsafe { nxfs_k_release_pin(m.fs, a.ino, t + 2, 0) }, 0);
+        assert_eq!(unsafe { nxfs_k_commit_batch(m.fs, t + 3, 0) }, 0);
+        let mut more = 1;
+        while more != 0 {
+            let rc = unsafe { nxfs_k_reclaim_step(m.fs, 100, 0, t + 3, 0, &mut more) };
+            assert_eq!(rc, 0);
+        }
+        assert_eq!(m.exists(b"name"), named);
+        let mut now = NxfsKAttr::default();
+        let rc = unsafe { nxfs_k_getattr(m.fs, a.ino, &mut now) };
+        assert_eq!(rc, if named { 0 } else { -ENOENT });
+        m.remount();
+        assert_eq!(m.exists(b"name"), named);
+    }
+}
+
+#[test]
+fn a_whiteout_has_an_owner_and_a_label() {
+    let mut m = Mount::new(4096);
+    let root = m.root();
+    let f = m.create(b"f").unwrap();
+    m.create(b"there").unwrap();
+    let rename = |m: &mut Mount, to: &[u8], flags| {
+        let label = m.next_xattrs(&[(SELINUX, b"label")]);
+        assert_eq!(label, 0);
+        let (from, to, len) = (b"f".as_ptr(), to.as_ptr(), to.len());
+        let t = m.tick();
+        unsafe { nxfs_k_rename(m.fs, root, from, 1, root, to, len, flags, 7, 8, t, 0) }
+    };
+    let noreplace = NXFS_K_RENAME_WHITEOUT | NXFS_K_RENAME_NOREPLACE;
+    assert_eq!(rename(&mut m, b"there", noreplace), -EEXIST);
+    assert_eq!(rename(&mut m, b"g", NXFS_K_RENAME_WHITEOUT), 0);
+    let lookup = |m: &Mount, name: &[u8]| {
+        let mut a = NxfsKAttr::default();
+        let rc = unsafe { nxfs_k_lookup(m.fs, root, name.as_ptr(), name.len(), &mut a) };
+        assert_eq!(rc, 0);
+        a
+    };
+    assert_eq!(lookup(&m, b"g").ino, f);
+    assert_eq!(m.get(f, SELINUX), None);
+    let w = lookup(&m, b"f");
+    assert_eq!((w.mode, w.rdev, w.uid, w.gid), (0o020_000, 0, 7, 8));
+    assert_eq!(m.get(w.ino, SELINUX).unwrap(), b"label");
+    // A rename without a whiteout drops what was meant for one.
+    assert_eq!(rename(&mut m, b"h", 0), 0);
+    let plain = m.create(b"plain").unwrap();
+    assert_eq!(m.get(plain, SELINUX), None);
+}
+
 const SELINUX: &[u8] = b"security.selinux";
 const SMACK64: &[u8] = b"security.SMACK64";
 const SMACK_TX: &[u8] = b"security.SMACK64TRANSMUTE";

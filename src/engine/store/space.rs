@@ -401,6 +401,22 @@ impl<D: BlockDevice> Store<D> {
         Ok((before, after))
     }
 
+    /// The end of the extent that `block` is in, and how many files and snapshots
+    /// refer to it, as of the last commit. `u64::MAX` and 1 if it is newer.
+    pub(crate) fn references(&self, block: u64) -> Result<(u64, u64)> {
+        let key = Key::new(block, T_EXTENT, u64::MAX);
+        self.seek_le_with_shared(EXTENT_TREE, &key, |hit| {
+            if let Some((k, v)) = hit
+                && k.ty == T_EXTENT
+                && let Some(end) = k.objectid.checked_add(k.offset)
+                && block < end
+            {
+                return Ok((end, ExtentItem::decode(k, v)?.refcount));
+            }
+            Ok((u64::MAX, 1))
+        })
+    }
+
     /// Repair: an extent item for blocks in use that have none (start, length, item). The
     /// bitmaps show them as used already, and they overlap no other extent.
     pub(crate) fn add_extent_item(&mut self, item: &(u64, u64, ExtentItem)) -> Result<()> {

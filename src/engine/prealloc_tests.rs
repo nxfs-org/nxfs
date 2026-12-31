@@ -9,7 +9,7 @@ use super::format::*;
 use super::fs::*;
 use super::fs_tests::{clean, vol};
 use crate::error::NxfsError;
-use crate::storage::MemoryDisk;
+use crate::storage::{BlockDevice, MemoryDisk};
 
 const B: u64 = BLOCK as u64;
 
@@ -478,4 +478,144 @@ fn random_unaligned_prealloc_operations_keep_the_volume_consistent() {
             assert!(read(&mut v, f, 0, model.len()) == model);
         }
     }
+}
+
+/// All runs of a file, as FIEMAP asks for them.
+fn runs(v: &Volume<MemoryDisk>, f: InodeRef) -> alloc::vec::Vec<FileRun> {
+    let mut all = alloc::vec::Vec::new();
+    let mut off = 0;
+    while let Some(run) = v.next_run(f, off).unwrap() {
+        assert!(run.start + run.len > off, "no progress at {off}: {run:?}");
+        off = run.start + run.len;
+        all.push(run);
+    }
+    all
+}
+
+/// What `next_run` names as the place of a block holds what a read returns.
+fn runs_hold_the_data(v: &mut Volume<MemoryDisk>, f: InodeRef) {
+    let blocks = v.getattr(f).unwrap().size.div_ceil(B);
+    let runs = runs(v, f);
+    for fb in 0..blocks {
+        let seen = read(v, f, fb * B, BLOCK);
+        let run = runs
+            .iter()
+            .find(|r| r.start <= fb * B && fb * B < r.start + r.len);
+        match run {
+            Some(r) if !r.unwritten => {
+                let at = (r.device.unwrap() + fb * B - r.start) / B;
+                let mut raw = [0u8; BLOCK];
+                v.store.dev.read_block(at, &mut raw).unwrap();
+                assert_eq!(raw[..seen.len()], seen[..], "block {fb}");
+            }
+            _ => assert!(seen.iter().all(|&x| x == 0), "block {fb}: {run:?}"),
+        }
+    }
+}
+
+#[test]
+fn next_run_names_holes_prealloc_and_the_place_on_the_device() {
+    let mut v = vol(4096, 1024);
+    let root = v.root().unwrap();
+    let f = v.create(root, b"f", 0o644).unwrap();
+    assert_eq!(v.next_run(f, 0).unwrap(), None);
+    v.write_at(f, 4 * B, &vec![1; 3 * BLOCK]).unwrap();
+    v.fallocate(f, 0, 16 * B, 4 * B).unwrap();
+    v.write_at(f, 40 * B, &vec![2; BLOCK + 100]).unwrap();
+    v.sync().unwrap();
+    let all = runs(&v, f);
+    let shape: alloc::vec::Vec<_> = all
+        .iter()
+        .map(|r| (r.start / B, r.len / B, r.unwritten, r.shared))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (4, 3, false, false),
+            (16, 4, true, false),
+            (40, 2, false, false)
+        ]
+    );
+    assert!(
+        all.iter()
+            .all(|r| !r.compressed && !r.encrypted && r.device.is_some())
+    );
+    // From the middle of a run: the rest of it.
+    let mid = v.next_run(f, 5 * B + 7).unwrap().unwrap();
+    assert_eq!((mid.start, mid.len), (5 * B, 2 * B));
+    assert_eq!(mid.device, all[0].device.map(|d| d + B));
+    assert_eq!(v.next_run(f, 42 * B).unwrap(), None);
+    assert_eq!(v.next_run(f, u64::MAX).unwrap(), None);
+    runs_hold_the_data(&mut v, f);
+    assert!(matches!(v.next_run(root, 0), Err(NxfsError::Invalid)));
+}
+
+#[test]
+fn next_run_tells_shared_blocks_from_others() {
+    let mut v = vol(4096, 1024);
+    let root = v.root().unwrap();
+    let f = v.create(root, b"f", 0o644).unwrap();
+    let g = v.create(root, b"g", 0o644).unwrap();
+    let data: alloc::vec::Vec<u8> = (0..16 * BLOCK).map(|i| (i / 97) as u8).collect();
+    v.write_at(f, 0, &data).unwrap();
+    v.sync().unwrap();
+    // The middle only: what is shared is counted for the extent as a whole.
+    assert_eq!(v.clone_range(f, 4 * B, g, 0, 8 * B).unwrap(), 8 * B);
+    v.sync().unwrap();
+    let shape: alloc::vec::Vec<_> = runs(&v, f)
+        .iter()
+        .map(|r| (r.start / B, r.len / B, r.shared))
+        .collect();
+    assert_eq!(shape, [(0, 16, true)]);
+    let other = runs(&v, g);
+    assert!(other.iter().all(|r| r.shared));
+    assert_eq!(
+        other[0].device,
+        v.next_run(f, 4 * B).unwrap().unwrap().device
+    );
+    runs_hold_the_data(&mut v, f);
+    runs_hold_the_data(&mut v, g);
+
+    v.unlink(root, b"g").unwrap();
+    v.sync().unwrap();
+    assert!(runs(&v, f).iter().all(|r| !r.shared));
+    // A snapshot shares all that is older than it.
+    v.snapshot(b"s", true).unwrap();
+    v.write_at(f, 0, &data[..BLOCK]).unwrap();
+    v.sync().unwrap();
+    let after = runs(&v, f);
+    assert!(!after[0].shared && after[0].len == B);
+    assert!(after[1..].iter().all(|r| r.shared));
+    runs_hold_the_data(&mut v, f);
+    clean(&mut v);
+}
+
+#[test]
+fn next_run_of_small_and_compressed_files() {
+    let mut v = Volume::format_features(
+        MemoryDisk::new(4096),
+        super::tests::UUID,
+        super::tests::HKEY,
+        (1000, 0),
+        1024,
+        WITH_INLINE | WITH_LZ4,
+    )
+    .unwrap();
+    let root = v.root().unwrap();
+    let f = v.create(root, b"small", 0o644).unwrap();
+    v.write_at(f, 0, b"twelve bytes").unwrap();
+    let run = v.next_run(f, 3).unwrap().unwrap();
+    assert_eq!((run.start, run.len, run.device), (0, 12, None));
+    assert_eq!(v.next_run(f, 12).unwrap(), None);
+
+    let g = v.create(root, b"g", 0o644).unwrap();
+    v.set_compression(g, true).unwrap();
+    v.write_at(g, 0, &vec![7; 64 * BLOCK]).unwrap();
+    v.sync().unwrap();
+    let all = runs(&v, g);
+    assert!(all.iter().all(|r| r.compressed && r.device.is_some()));
+    assert_eq!(all.iter().map(|r| r.len).sum::<u64>(), 64 * B);
+    // A place inside a compressed extent has no address: the whole extent.
+    let mid = v.next_run(g, 5 * B).unwrap().unwrap();
+    assert_eq!(mid, all[0]);
 }

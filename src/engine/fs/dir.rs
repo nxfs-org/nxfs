@@ -36,6 +36,15 @@ impl WayUp {
     }
 }
 
+/// What is listed goes to programs, which trust it. (Repair looks at the items
+/// itself.)
+fn fit_to_list(ino: u64, name: &[u8]) -> Result<()> {
+    if ino < ROOT_INO || valid_name(name).is_err() {
+        return Err(NxfsError::Corrupted);
+    }
+    Ok(())
+}
+
 impl<D: BlockDevice> Volume<D> {
     pub(super) fn name_hash(&self, name: &[u8]) -> Result<u64> {
         Ok(siphash24(&self.store.dir_hash_key_for_selected()?, name) & self.hash_mask)
@@ -242,7 +251,7 @@ impl<D: BlockDevice> Volume<D> {
     }
 
     /// Remove a located entry. With `keep_index` the DIR_INDEX item is left
-    /// for the caller to overwrite at the same index (same-directory rename).
+    /// for the caller to overwrite at the same index (rename).
     pub(super) fn remove_located_entry_keep(
         &mut self,
         dir: u64,
@@ -422,12 +431,12 @@ impl<D: BlockDevice> Volume<D> {
             v.remove_ref(se.ino, sdir.ino, sname)?;
             v.remove_ref(de.ino, ddir.ino, dname)?;
             if sdir.ino == ddir.ino {
-                // Retain each entry's directory index in place so an active
-                // readdir scan does not revisit swapped entries at the tail.
-                v.add_entry_at_index(sdir.ino, sname, de.ino, de.ty, de.index, false)?;
-                v.add_ref(de.ino, sdir.ino, de.index, sname)?;
-                v.add_entry_at_index(ddir.ino, dname, se.ino, se.ty, se.index, false)?;
-                v.add_ref(se.ino, ddir.ino, se.index, dname)?;
+                // Each name keeps its place in the directory: a listing that is
+                // under way meets both names exactly once.
+                v.add_entry_at_index(sdir.ino, sname, de.ino, de.ty, se.index, false)?;
+                v.add_ref(de.ino, sdir.ino, se.index, sname)?;
+                v.add_entry_at_index(ddir.ino, dname, se.ino, se.ty, de.index, false)?;
+                v.add_ref(se.ino, ddir.ino, de.index, dname)?;
             } else {
                 let i1 = v.add_entry_to_inode(&mut sd, sdir.ino, sname, de.ino, de.ty)?;
                 v.add_ref(de.ino, sdir.ino, i1, sname)?;
@@ -577,6 +586,7 @@ impl<D: BlockDevice> Volume<D> {
         let mut out = Vec::new();
         for (k, v) in self.store.range_shared(SV, lo, hi, limit)? {
             let (ino, ty, name) = decode_index(&v)?;
+            fit_to_list(ino, &name)?;
             out.push(DirEntry {
                 name,
                 ino,
@@ -623,6 +633,7 @@ impl<D: BlockDevice> Volume<D> {
         let hi = Key::new(dir.ino, T_DIR_INDEX + 1, 0);
         self.store.range_visit_shared(SV, lo, hi, limit, |k, v| {
             let (ino, ty, name) = decode_index_ref(v)?;
+            fit_to_list(ino, name)?;
             visit(DirEntryRef {
                 name,
                 ino,

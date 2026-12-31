@@ -354,10 +354,10 @@ fn directories_rename_link_symlink() {
         names,
         vec![
             b"a".to_vec(),
-            // Same-directory rename retains `f-link`'s original directory index (between `a` and `sym`).
-            b"g".to_vec(),
             b"sym".to_vec(),
             b"b2".to_vec(),
+            // The replaced name keeps its place, not that of `f-link` before `sym`.
+            b"g".to_vec(),
         ]
     );
     v.unlink(d2, b"f").unwrap();
@@ -1739,7 +1739,8 @@ fn readdir_same_dir_rename_does_not_livelock_across_batch_sizes() {
 
 #[test]
 fn readdir_same_dir_overwrite_and_exchange_preserve_cookies() {
-    // Overwriting rename inside the same directory: source keeps its index, victim's is retired.
+    // Overwriting rename inside the same directory: the target name keeps its index, the source's
+    // is retired. The listing has seen "n0" before the call and must still meet "n5".
     for batch_size in [1usize, 3, 16] {
         let mut v = vol(4096, 1024);
         v.set_hash_mask_for_tests(0);
@@ -1765,33 +1766,22 @@ fn readdir_same_dir_overwrite_and_exchange_preserve_cookies() {
             .next
             - 1;
         v.rename(d, &first.name, d, victim_name, 0).unwrap();
-        // Subsequent readdir from `first.next` must not revisit `first.ino` at victim_idx or tail.
         let mut cookie = first.next;
-        let mut rest_inos = Vec::new();
+        let mut rest = Vec::new();
         loop {
             let chunk = v.readdir(d, cookie, batch_size).unwrap();
             if chunk.is_empty() {
                 break;
             }
             for e in &chunk {
-                assert_ne!(
-                    e.ino, files[0].1.ino,
-                    "renamed source revisited after overwrite"
-                );
-                rest_inos.push(e.ino);
+                rest.push((e.name.clone(), e.ino, e.next - 1));
                 cookie = e.next;
             }
         }
-        assert_eq!(
-            rest_inos,
-            vec![
-                files[1].1.ino,
-                files[2].1.ino,
-                files[3].1.ino,
-                files[4].1.ino
-            ]
-        );
-        // Victim index and first index are never reused on subsequent creations.
+        let names: Vec<_> = rest.iter().map(|(n, ..)| n.as_slice()).collect();
+        assert_eq!(names, [b"n1", b"n2", b"n3", b"n4", b"n5"]);
+        assert_eq!((rest[4].1, rest[4].2), (files[0].1.ino, victim_idx));
+        // Neither index is used again by a later creation.
         let next_before = v.getattr(d).unwrap().next_index;
         let fresh = v.create(d, b"fresh", 0o644).unwrap();
         let fresh_idx = v
@@ -1806,7 +1796,7 @@ fn readdir_same_dir_overwrite_and_exchange_preserve_cookies() {
         clean(&mut v);
     }
 
-    // Same-directory RENAME_EXCHANGE retains se.index -> (se.ino, dname) & de.index -> (de.ino, sname)
+    // Same-directory RENAME_EXCHANGE: each name keeps its index and gets the other inode,
     // across collision chains and long names (INODE_EXTREF paths), with zero new index allocations.
     for batch_size in [1usize, 4, 32] {
         let mut v = vol(4096, 1024);
@@ -1831,35 +1821,84 @@ fn readdir_same_dir_overwrite_and_exchange_preserve_cookies() {
         assert_eq!(after.len(), 3);
         assert_eq!(
             (after[0].ino, after[0].next - 1, after[0].name.as_slice()),
-            (a.ino, a_idx, b_name.as_slice())
+            (b.ino, a_idx, a_name.as_slice())
         );
         assert_eq!(
             (after[1].ino, after[1].next - 1, after[1].name.as_slice()),
-            (b.ino, b_idx, a_name.as_slice())
+            (a.ino, b_idx, b_name.as_slice())
         );
         assert_eq!(after[2].ino, c.ino);
 
         let mut cookie = page1.last().unwrap().next;
-        let mut tail_inos = Vec::new();
+        let mut names: Vec<_> = page1.iter().map(|e| e.name.clone()).collect();
         loop {
             let chunk = v.readdir(d, cookie, batch_size).unwrap();
             if chunk.is_empty() {
                 break;
             }
             for e in &chunk {
-                tail_inos.push(e.ino);
+                names.push(e.name.clone());
                 cookie = e.next;
             }
         }
-        assert!(
-            tail_inos
-                .iter()
-                .all(|&ino| tail_inos.iter().filter(|&&x| x == ino).count() == 1)
-        );
+        assert_eq!(names, [a_name.clone(), b_name.clone(), b"c".to_vec()]);
         assert_eq!(v.lookup(d, &a_name).unwrap().ino, b.ino);
         assert_eq!(v.lookup(d, &b_name).unwrap().ino, a.ino);
         clean(&mut v);
     }
+}
+
+/// A file that is replaced again and again by a rename, as programs save their
+/// files, keeps its place in the listing, also if it comes from another directory.
+#[test]
+fn a_replaced_name_keeps_its_place_in_the_listing() {
+    let mut v = vol(4096, 1024);
+    let root = v.root().unwrap();
+    let (d, other) = (
+        v.mkdir(root, b"d", 0o755).unwrap(),
+        v.mkdir(root, b"other", 0o755).unwrap(),
+    );
+    for name in [&b"first"[..], b"target", b"last"] {
+        v.create(d, name, 0o644).unwrap();
+    }
+    let place = |v: &mut Volume<MemoryDisk>| {
+        let all = v.readdir(d, 0, 16).unwrap();
+        assert_eq!(all.len(), 3);
+        all.into_iter().find(|e| e.name == b"target").unwrap()
+    };
+    let before = place(&mut v).next;
+    for from in [d, other, d, other] {
+        let new = v.create(from, b"new", 0o644).unwrap();
+        v.rename(from, b"new", d, b"target", 0).unwrap();
+        let now = place(&mut v);
+        assert_eq!((now.next, now.ino), (before, new.ino));
+        clean(&mut v);
+    }
+    // The same with an empty directory as the target.
+    v.mkdir(d, b"dir", 0o755).unwrap();
+    let at = |v: &mut Volume<MemoryDisk>| v.readdir(d, 0, 16).unwrap()[3].next;
+    let before = at(&mut v);
+    v.mkdir(other, b"new", 0o755).unwrap();
+    v.rename(other, b"new", d, b"dir", 0).unwrap();
+    assert_eq!(at(&mut v), before);
+    clean(&mut v);
+}
+
+/// `remount` of a volume that is writable already changes nothing, also while a
+/// batch is open.
+#[test]
+fn remount_of_a_writable_volume_keeps_the_open_batch() {
+    let mut v = batched_volume();
+    let root = v.root().unwrap();
+    v.create(root, b"f", 0o644).unwrap();
+    assert!(v.batch_pending());
+    v.remount(false, (3000, 0)).unwrap();
+    assert!(v.batch_pending());
+    v.remount(true, (3001, 0)).unwrap();
+    assert!(!v.batch_pending());
+    v.remount(false, (3002, 0)).unwrap();
+    v.lookup(root, b"f").unwrap();
+    clean(&mut v);
 }
 
 #[test]

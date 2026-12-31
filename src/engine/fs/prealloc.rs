@@ -325,4 +325,76 @@ impl<D: BlockDevice> Volume<D> {
             }
         }
     }
+
+    /// Where the file is on the device, for programs that show it: the first run
+    /// that ends behind `off`, preallocated space behind the end of the file too.
+    /// `None`: only holes follow. Space that a batch still changes counts as at
+    /// the last commit.
+    pub fn next_run(&self, r: InodeRef, off: u64) -> Result<Option<FileRun>> {
+        let i = self.checked(r)?;
+        if i.mode & S_IFMT != S_IFREG {
+            return Err(NxfsError::Invalid);
+        }
+        if self.inline_data(r.ino)?.is_some() {
+            return Ok((off < i.size).then_some(FileRun {
+                start: 0,
+                len: i.size,
+                device: None,
+                unwritten: false,
+                compressed: false,
+                encrypted: self.selected_is_encrypted(),
+                shared: false,
+            }));
+        }
+        let mut fb = off / BLOCK as u64;
+        loop {
+            let Some((s, e)) = self.extent_any_at(r.ino, fb)? else {
+                let next = self.first_extent(r.ino, fb, |k, _| extent_block(k))?;
+                match next {
+                    Some(next) if next > fb => fb = next,
+                    Some(_) => return Err(NxfsError::Corrupted),
+                    None => return Ok(None),
+                }
+                continue;
+            };
+            let end = s + e.lblocks();
+            if !e.is_mapped() {
+                fb = end; // lost: it has no place
+                continue;
+            }
+            let compressed = e.compression != 0;
+            let (from, skip) = if compressed { (s, 0) } else { (fb, fb - s) };
+            let device = e.disk_start + skip;
+            let (behind, references) = self.store.references(device)?;
+            let mut len = end - from;
+            if !compressed {
+                len = len.min(behind - device);
+            }
+            return Ok(Some(FileRun {
+                start: from * BLOCK as u64,
+                len: len * BLOCK as u64,
+                device: Some(device * BLOCK as u64),
+                unwritten: e.kind == EXT_PREALLOC,
+                compressed,
+                encrypted: self.selected_is_encrypted(),
+                shared: references > 1 || e.generation <= self.sv_last_snapshot,
+            }));
+        }
+    }
+}
+
+/// See `Volume::next_run`. All numbers are bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileRun {
+    pub start: u64,
+    /// Whole blocks, also at the end of the file.
+    pub len: u64,
+    /// `None`: a small file, whose data is in the tree.
+    pub device: Option<u64>,
+    /// Preallocated: reads as zeros.
+    pub unwritten: bool,
+    pub compressed: bool,
+    pub encrypted: bool,
+    /// Another file has blocks of the same extent, or a snapshot could.
+    pub shared: bool,
 }

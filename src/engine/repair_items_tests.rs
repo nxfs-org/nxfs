@@ -2232,3 +2232,45 @@ fn a_mapping_that_is_too_long_does_not_change_the_extent_item() {
     assert_eq!(v.read_at(f, 0, &mut b), Ok(b.len()));
     assert!(b.iter().all(|&x| x == 7));
 }
+
+/// An image that names a file where the root belongs, or has names that no
+/// program could have made, says that it is damaged. Nothing of it is listed.
+#[test]
+fn damaged_names_and_roots_are_not_given_to_programs() {
+    let names: [&[u8]; 5] = [b".", b"..", b"a/b", b"a\0b", b"/"];
+    for (ino, name) in names
+        .iter()
+        .map(|&n| (300, n))
+        .chain([(0, &b"n"[..]), (ROOT_INO - 1, b"n")])
+    {
+        let mut s = sample();
+        let index = s.v.getattr(s.d).unwrap().next_index;
+        let at = Key::new(s.d.ino, T_DIR_INDEX, index);
+        s.v.readdir(s.d, 0, 100).unwrap();
+        put(&mut s.v, FIRST_SUBVOL, at, &encode_index(ino, 8, name));
+        assert_eq!(
+            s.v.readdir(s.d, 0, 100),
+            Err(NxfsError::Corrupted),
+            "{ino} {name:?}"
+        );
+    }
+
+    let mut s = sample();
+    let k = Key::new(ROOT_INO, T_INODE, 0);
+    let val = s.v.store.get(FIRST_SUBVOL, &k).unwrap().unwrap();
+    let mut i = InodeItem::decode(&val).unwrap();
+    i.mode = 0o100_644;
+    put(&mut s.v, FIRST_SUBVOL, k, &i.encode());
+    assert_eq!(s.v.root(), Err(NxfsError::Corrupted));
+
+    // A link whose target would be longer than one can be.
+    let mut s = sample();
+    let l = s.v.symlink(s.d, b"long", b"target").unwrap();
+    let k = Key::new(l.ino, T_INODE, 0);
+    let val = s.v.store.get(FIRST_SUBVOL, &k).unwrap().unwrap();
+    let mut i = InodeItem::decode(&val).unwrap();
+    i.size = 5000;
+    put(&mut s.v, FIRST_SUBVOL, k, &i.encode());
+    let mut buf = [0; 4096];
+    assert_eq!(s.v.readlink_into(l, &mut buf), Err(NxfsError::Corrupted));
+}

@@ -5,7 +5,7 @@ use alloc::vec;
 
 use super::crypt::SlotKey;
 use super::crypt_store_tests::create_enc_root_flags;
-use super::format::{Key, T_EXTENT_DATA, WITH_LZ4};
+use super::format::{Key, T_EXTENT_DATA, WITH_INLINE, WITH_LZ4};
 use super::fs::{
     Durability, FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE, FileExtent, InodeRef, SV,
     Volume,
@@ -466,5 +466,99 @@ fn a_clone_of_a_sparse_file_has_its_holes() {
         }
         v.unlink(root, b"src").unwrap();
         clean(&mut v);
+    }
+}
+
+/// A hole costs nothing, however long it is, and the byte limit of one call counts
+/// from the first extent of either file.
+#[test]
+fn a_clone_passes_a_long_hole_at_once() {
+    let mut v = vol(32_768, 1024);
+    let root = v.root().unwrap();
+    let block = BLOCK as u64;
+    let max = i64::MAX as u64;
+    let far = 1 << 62;
+    let src = v.create(root, b"src", 0o644).unwrap();
+    v.write_at(src, far, &data()).unwrap();
+    v.truncate(src, max).unwrap();
+    let dst = v.create(root, b"dst", 0o644).unwrap();
+    let first = v.clone_range(src, 0, dst, 0, max).unwrap();
+    assert!(first > far && first < max);
+    // Only the hole up to the end is left.
+    let rest = v.clone_range(src, first, dst, first, max).unwrap();
+    assert_eq!(first + rest, max);
+    assert_eq!(v.getattr(dst).unwrap().size, max);
+    let mut got = vec![0; data().len()];
+    v.read_at(dst, far, &mut got).unwrap();
+    assert!(got == data());
+    assert_eq!(v.seek_data(dst, 0), Ok(far));
+    clean(&mut v);
+
+    // A part of the destination in front of the data of the source is replaced.
+    let old = v.create(root, b"old", 0o644).unwrap();
+    v.write_at(old, 1000 * block, &data()).unwrap();
+    assert_eq!(v.unmapped_bytes(old, 0, max), Ok(1000 * block));
+    assert_eq!(v.unmapped_bytes(old, 1, max), Ok(0));
+    let mut done = 0;
+    let mut calls = 0;
+    while done < max {
+        done += v.clone_range(src, done, old, done, max - done).unwrap();
+        calls += 1;
+    }
+    assert!(calls <= 4, "{calls}");
+    assert_eq!(v.seek_data(old, 0), Ok(far));
+    assert_eq!(
+        v.getattr(old).unwrap().blocks,
+        v.getattr(src).unwrap().blocks
+    );
+    // The end of the destination has to be a place in a file.
+    let small = v.create(root, b"small", 0o644).unwrap();
+    assert_eq!(
+        v.clone_range(src, 0, small, far, max),
+        Err(NxfsError::FileTooLarge)
+    );
+    clean(&mut v);
+}
+
+/// The last block of a clone is only part of one. It is left out where both files have
+/// nothing, and never where the source keeps its bytes inside the inode.
+#[test]
+fn the_partial_end_of_a_clone_is_copied_unless_it_is_a_hole() {
+    for features in [0, WITH_INLINE] {
+        let mut v = Volume::format_features(
+            MemoryDisk::new(4096),
+            [1; 16],
+            [2; 16],
+            (1, 0),
+            1024,
+            features,
+        )
+        .unwrap();
+        let root = v.root().unwrap();
+        let block = BLOCK as u64;
+        let small = v.create(root, b"small", 0o644).unwrap();
+        v.write_at(small, 0, b"twelve bytes").unwrap();
+        let sparse = v.create(root, b"sparse", 0o644).unwrap();
+        v.write_at(sparse, 0, &data()[..BLOCK]).unwrap();
+        v.truncate(sparse, 9 * block + 5).unwrap();
+        for (n, src) in [small, sparse].into_iter().enumerate() {
+            let want = read(&mut v, src);
+            let len = want.len() as u64;
+            for old in [0, 3, BLOCK, 12 * BLOCK] {
+                let dst = v.create(root, b"dst", 0o644).unwrap();
+                v.write_at(dst, 0, &vec![0xee; old]).unwrap();
+                assert_eq!(v.clone_range(src, 0, dst, 0, len), Ok(len));
+                let got = read(&mut v, dst);
+                assert!(got[..want.len()] == want, "{features} {n} {old}");
+                assert!(got[want.len()..].iter().all(|&b| b == 0xee));
+                assert_eq!(got.len(), old.max(want.len()));
+                // (A destination with its bytes inside the inode is copied to.)
+                if n == 1 && (old == BLOCK || features == 0 && old < BLOCK) {
+                    assert_eq!(v.getattr(dst).unwrap().blocks, 1, "{features} {old}");
+                }
+                v.unlink(root, b"dst").unwrap();
+                clean(&mut v);
+            }
+        }
     }
 }

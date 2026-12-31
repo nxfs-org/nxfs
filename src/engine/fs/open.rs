@@ -485,8 +485,12 @@ impl<D: BlockDevice> Volume<D> {
             if self.sv_read_only {
                 return Err(NxfsError::ReadOnly);
             }
+            let writable = !self.store.is_read_only();
             let (extra, n) = self.session_bytes();
             self.store.remount_rw(self.now, &extra[..n])?;
+            if writable {
+                return Ok(()); // nothing to do, perhaps with an open batch
+            }
             if let Err(e) = self.remember_strangers() {
                 // (Nothing else may be written before: it can be tried again.)
                 self.store.remount_ro()?;
@@ -544,6 +548,9 @@ impl<D: BlockDevice> Volume<D> {
             return Err(NxfsError::NoDefaultSubvolume);
         }
         let i = self.inode(ROOT_INO)?;
+        if !i.is_dir() {
+            return Err(NxfsError::Corrupted);
+        }
         Ok(InodeRef {
             ino: ROOT_INO,
             generation: i.generation,
