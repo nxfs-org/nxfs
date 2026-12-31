@@ -2134,9 +2134,11 @@ impl<D: BlockDevice> Store<D> {
         self.forget_full();
         self.pool_chunks = chunks.to_vec();
         self.pool_blocked = b;
-        // Use per kind from the numbers in the groups. (Without them it can still be read:
-        // `begin_session`.)
-        but_no_mem(self.load_groups())?;
+        // Use per kind from the numbers in the groups. Without them it can still be read
+        // (`begin_session`), and nothing counts as available.
+        if but_no_mem(self.load_groups())?.is_none() {
+            self.kind_used = self.caps();
+        }
         self.count_kinds();
         Ok(())
     }

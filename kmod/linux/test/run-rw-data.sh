@@ -251,6 +251,7 @@ for how in 0 1 2; do
   mkdir $N/more 2> /dev/null && fail "$how: a change after it"
   { echo x >> $N/old$how/f; } 2> /dev/null && fail "$how: a write after it"
   touch -c $N/old$how/f 2> /dev/null && fail "$how: times after it"
+  fstrim $N 2> /dev/null && fail "$how: a trim after it"
   sync; data shutdown $N $how again
   um; rw commit=60
   cmp /tmp/r $N/old$how/f || fail "$how: data from before"
@@ -312,6 +313,8 @@ rm $N/f[2-9] $N/f1[0-2]; for i in 1 2 3 4 5 6; do mkdir $N/d$i; sync; done; um' 
   run_guest "$1" 'rw commit=1; head -c 8000000 /dev/urandom > /tmp/r
 fstrim -v $N || fail fstrim
 fstrim -o 1000000000000 $N 2> /dev/null && fail "a start behind the end"
+fstrim -o $((65530 * 4096)) $N 2> /dev/null && fail "a start in the last labels"
+fstrim -o $((65510 * 4096)) $N || fail "the last blocks"
 fstrim -l 100 $N 2> /dev/null && fail "less than a block"
 fstrim -m 2G $N 2> /dev/null && fail "a least length that no run can have"
 fstrim -v -m 1G $N | grep -q ": 0 bytes" || fail "runs shorter than the least length"
@@ -321,7 +324,10 @@ cp /tmp/r $N/r || fail "cp r"
 data workload $N 7 '"$ops"'
 : > /tmp/stop; wait
 cmp /tmp/r $N/r || fail r
-um; mount -t nxfs -o ro /dev/vda $N; fstrim $N 2> /dev/null && fail "read-only"
+um; mount -t nxfs -o norecovery /dev/vda $N 2> /dev/null && fail "norecovery without ro"
+mount -t nxfs -o ro,norecovery /dev/vda $N || fail "ro,norecovery"
+mount -o remount,rw,norecovery $N 2> /dev/null && fail "norecovery with remount,rw"
+fstrim $N 2> /dev/null && fail "read-only"
 cmp /tmp/r $N/r || fail "r after a new mount"
 list; um' "$1/a.img"
   after=$(du -k "$1/a.img" | cut -f1)

@@ -304,6 +304,7 @@ fn a_pool_with_a_damaged_leaf_of_groups_can_only_be_read() {
         }
         let r = v.create(root, b"new", 0o644);
         assert_eq!(r.err(), Some(NxfsError::ReadOnly));
+        assert_eq!(v.store.data_available(), v.store.growable());
     }
 }
 

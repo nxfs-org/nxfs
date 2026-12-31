@@ -214,7 +214,7 @@ impl<D: BlockDevice> Store<D> {
             }
             groups += 1;
             let group_end = group_end.min(end);
-            // (A run in one piece, for `min` and for the rows of a raidz chunk.)
+            // (The whole run, to compare it with `min`.)
             while let Some((s, e)) = self.open_group(start)?.free_run(at, group_end, u64::MAX) {
                 if told == TELL || blocks >= BLOCKS || looked == LOOK {
                     return Ok((s, blocks));
@@ -224,11 +224,18 @@ impl<D: BlockDevice> Store<D> {
                     Some((a, b)) => (a.max(s), b),
                     None => (e, e),
                 };
-                if gap_end - s >= min.max(1) {
-                    told += 1;
-                    blocks += self.discard_uncovered(s, gap_end)?;
-                }
                 at = next;
+                if gap_end - s >= min.max(1) {
+                    // A long run in pieces, if what is left is still long enough. (Not in
+                    // a pool: a cut in a row of a raidz chunk would leave that row out.)
+                    let cut = s.saturating_add(BLOCKS);
+                    let mut piece_end = gap_end;
+                    if !self.is_pool() && cut < gap_end && gap_end - cut >= min {
+                        (piece_end, at) = (cut, cut);
+                    }
+                    told += 1;
+                    blocks += self.discard_uncovered(s, piece_end)?;
+                }
             }
             at = at.max(group_end);
         }

@@ -282,6 +282,9 @@ impl<D: BlockDevice> Volume<D> {
     /// not know of yet (`MountOptions::discards`). Returns how many still wait. Commits
     /// nothing.
     pub fn discard_pending(&mut self, ranges: usize) -> usize {
+        if self.changes_lost() {
+            return 0;
+        }
         self.store.discard_pending(ranges)
     }
 

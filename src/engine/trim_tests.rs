@@ -191,6 +191,13 @@ fn trim_takes_a_long_run_as_one_and_stops_after_a_shutdown() {
     assert!(min > 30_000);
     assert_eq!(trim(&mut v, 0, 70_000, min), longest.unwrap());
     assert_eq!(v.store.dev.discard_log.len(), 1);
+    // In pieces when none of them is too short, and the volume can be used in between.
+    let all = trim(&mut v, 0, 70_000, 1);
+    assert_eq!(all, v.store.free_runs().unwrap().iter().map(|r| r.1).sum());
+    let told = &v.store.dev.discard_log[1..];
+    assert_eq!(told.iter().map(|r| r.1).sum::<u64>(), all);
+    assert_eq!(told.iter().map(|r| r.1).max(), Some(32_768));
+    v.store.dev.discard_log.truncate(1);
     v.shut_down();
     assert_eq!(v.trim(0, 70_000, 1), Err(NxfsError::Io));
     assert_eq!(v.store.dev.discard_log.len(), 1);

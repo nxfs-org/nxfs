@@ -62,6 +62,7 @@ struct nxfs_k_statfs {
 	nxfs_u64_t free_blocks;
 	nxfs_u64_t available_blocks;
 	nxfs_u64_t generation;
+	nxfs_u64_t end_block;	/* behind the last block that files can use */
 	nxfs_u32_t block_size;
 };
 

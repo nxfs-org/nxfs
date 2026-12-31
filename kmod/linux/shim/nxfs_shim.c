@@ -218,6 +218,7 @@ struct nxfs_fs_context {
 	bool nodiratime;
 	bool discard;
 	bool sync_mount;
+	bool norecovery;	/* what "ro" means here in any case */
 };
 
 struct nxfs_sb_info {
@@ -5314,7 +5315,7 @@ static int nxfs_trim(struct super_block *sb, struct fstrim_range __user *arg)
 	nxfs_unlock(sbi);
 	if (ret)
 		return ret;
-	size = stat.total_blocks * NXFS_K_BLOCK_SIZE;
+	size = stat.end_block * NXFS_K_BLOCK_SIZE;
 	r.minlen = max_t(u64, r.minlen, bdev_discard_granularity(sb->s_bdev));
 	if (r.start >= size || r.len < NXFS_K_BLOCK_SIZE ||
 	    r.minlen > NXFS_TRIM_MAX_MINLEN)
@@ -5622,6 +5623,7 @@ enum {
 	Opt_relatime,
 	Opt_strictatime,
 	Opt_nodiratime,
+	Opt_norecovery,
 };
 
 static const struct fs_parameter_spec nxfs_fs_parameters[] = {
@@ -5631,6 +5633,7 @@ static const struct fs_parameter_spec nxfs_fs_parameters[] = {
 	fsparam_flag("relatime", Opt_relatime),
 	fsparam_flag("strictatime", Opt_strictatime),
 	fsparam_flag("nodiratime", Opt_nodiratime),
+	fsparam_flag("norecovery", Opt_norecovery),
 	{}
 };
 
@@ -5677,6 +5680,9 @@ static int nxfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		ctx->nodiratime = true;
 		fc->sb_flags |= SB_NODIRATIME;
 		fc->sb_flags_mask |= SB_NODIRATIME;
+		return 0;
+	case Opt_norecovery:
+		ctx->norecovery = true;
 		return 0;
 	default:
 		return -EINVAL;
@@ -5776,6 +5782,8 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	u64 sectors, blocks;
 	int ret;
 
+	if (ctx->norecovery && !rdonly)
+		return invalf(fc, "nxfs: norecovery requires ro");
 	if (!rdonly && bdev_read_only(sb->s_bdev))
 		return -EACCES;
 
@@ -5981,6 +5989,8 @@ static int nxfs_reconfigure(struct fs_context *fc)
 				((sb->s_flags & SB_NODIRATIME) != 0));
 	int ret;
 
+	if (ctx->norecovery && !want_ro)
+		return invalf(fc, "nxfs: norecovery requires ro");
 	if (!want_ro) {
 		if (nxfs_is_over(sbi))
 			return -EIO;

@@ -100,6 +100,7 @@ skipped by setting its variable to 0.
 | `run-rw-panic.sh` | `RUN_RW_PANIC` | A panic of the Rust core at a random allocation, during writing, reading, mounting and unmounting: the call fails, the mount turns read-only, nothing hangs, and a new mount in the same kernel holds all data confirmed by `fsync`. |
 | `run-rw-range.sh` | `RUN_RW_RANGE` | `fallocate` (default, `KEEP_SIZE`, `PUNCH_HOLE`, `ZERO_RANGE`), `SEEK_DATA`/`SEEK_HOLE`, and `FICLONE`/`FICLONERANGE`, including dirty pages, shared mappings, `RLIMIT_FSIZE`, privilege stripping, two-inode locking, full volumes, abort/read-only behavior, and FUSE parity. |
 | `run-rw-model.sh` | `RUN_RW_MODEL` | Reserved-space writes on full volumes beside concurrent `fsync`, `sync`, and another writer; stale-error isolation (`old-errors`); and randomized file operations against an in-memory model on roomy and nearly full volumes. |
+| `run-xfstests.sh` | not part of `run-tests.sh` | The generic group of xfstests, about two hours. Requires a built tree of xfstests (`XFSTESTS`). The known failures are listed in `TODO.md`. |
 | `run-rw-soak.sh` | not part of `run-tests.sh` | Mixed load for `HOURS`, with power loss at random times and a check after each. |
 
 `fsx` requires `FSX_SRC=.../xfstests-dev/ltp/fsx.c`. To test with a lockdep
@@ -145,8 +146,9 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
   `security.*` labels (SELinux, Smack) via `security_inode_init_security()` in
   the same transaction as creation.
 - Mount options: `ro`, `rw`, `sync`, `dirsync`, `commit=SECONDS`, `discard`,
-  `nodiscard`, `noatime`, `relatime`, `strictatime`, `nodiratime`. Remount in
-  both directions, `fsfreeze`.
+  `nodiscard`, `noatime`, `relatime`, `strictatime`, `nodiratime`, and with `ro`
+  also `norecovery`: a read-only mount never writes to the device. Remount in both
+  directions, `fsfreeze`.
 - Replacing a file by renaming a new one over it: the data of the new file is
   written before the rename, so that programs that do not call `fsync` do not
   leave an empty file after a crash.

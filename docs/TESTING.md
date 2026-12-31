@@ -49,7 +49,7 @@ limit should be run on an otherwise idle machine.
 - **Forward compatibility.** Volumes with items, trees and features that do not exist yet
   (`v1/COMPATIBILITY.md` 7) must remain intact under all operations of this version.
 - **Independent reader.** `v1/model/independent` is a Python reader written from the format specification alone.
-- **External test suites.** pjdfstest, and xfstests (`fsx` in every full run; the generic group as root).
+- **External test suites.** pjdfstest, and xfstests (`fsx` in every full run; the generic group as root through FUSE, and in a virtual machine on the kernel module).
 - **The kernel module,** in virtual machines: `kmod/linux/test`.
 
 Randomised tests print their seed. `NXFS_FUZZ_SEED` reproduces most of them, and `NXFS_FUZZ_ITERS`

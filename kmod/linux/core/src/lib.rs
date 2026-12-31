@@ -306,6 +306,8 @@ pub struct NxfsKStatfs {
     pub free_blocks: u64,
     pub available_blocks: u64,
     pub generation: u64,
+    /// Behind the last block that files can use.
+    pub end_block: u64,
     pub block_size: u32,
 }
 
@@ -1028,6 +1030,7 @@ pub unsafe extern "C" fn nxfs_k_statfs(fs: *mut NxfsK, out: *mut NxfsKStatfs) ->
             free_blocks: free,
             available_blocks: fs.volume.store.data_available().min(free),
             generation,
+            end_block: fs.volume.store.data_end(),
             block_size: nxfs::BLOCK_SIZE as u32,
         };
         0
@@ -4014,7 +4017,7 @@ mod tests {
     #[test]
     fn extern_api_read_only_operations() {
         assert_eq!(core::mem::size_of::<NxfsKAttr>(), 120);
-        assert_eq!(core::mem::size_of::<NxfsKStatfs>(), 40);
+        assert_eq!(core::mem::size_of::<NxfsKStatfs>(), 48);
         assert_eq!(core::mem::size_of::<NxfsKFault>(), 24);
         let (mut image, nblocks) = image();
         let fs = unsafe { mount(&mut image, nblocks) };
