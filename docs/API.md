@@ -125,7 +125,8 @@ return `Stale`. `inode_ref` creates a reference from a number alone.
 - **Open files:** a file deleted between `open` and `release` keeps its data until `release`.
 - **Data:** `read_at`, `write_at`, `truncate`, `fallocate` (`FALLOC_KEEP_SIZE`, `FALLOC_PUNCH_HOLE`,
   `FALLOC_ZERO_RANGE`),
-  `clone_range` (copies by sharing blocks), `dedupe_range` (shares the blocks of ranges that are equal already),
+  `clone_range` (copies by sharing blocks), `dedupe_range` (shares the blocks of ranges that the caller
+  has compared and found equal),
   `seek_data`, `seek_hole`, `set_compression`,
   `set_compress`, `compress_enabled`, `has_lz4_feature`.
 - **Removing privileges on modification:** within `with_strip(strip, f)`, each change of data, size or owner

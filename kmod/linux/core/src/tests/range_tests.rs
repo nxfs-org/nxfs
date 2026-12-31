@@ -918,3 +918,30 @@ fn dedupe_range_shares_equal_blocks_only() {
     assert_eq!(m.umount(), 0);
     assert_fsck(m.disk());
 }
+
+/// The option is for new data, can change with a remount, and is refused without LZ4.
+#[test]
+fn compress_is_an_option_of_volumes_with_lz4() {
+    reset_write_hook();
+    let compressed = |m: &mut Mount, name: &[u8], more: u32| {
+        let opts = rw_opts(NXFS_K_MNT_DEFER_RECLAIM | more, m.tick(), 0);
+        let rc = unsafe { nxfs_k_remount(m.fs, &opts) };
+        let ino = m.create(name);
+        assert_eq!(m.write(ino, 0, &[7; 16 * PAGE]), 0);
+        assert_eq!(m.read_all(ino), [7; 16 * PAGE]);
+        (rc, m.next_run(ino, 0).unwrap().unwrap().flags & 0x8 != 0)
+    };
+    let mut m = Mount::new(formatted_disk(4096), NXFS_K_MNT_COMPRESS);
+    assert_eq!(compressed(&mut m, b"a", NXFS_K_MNT_COMPRESS), (0, true));
+    assert_eq!(compressed(&mut m, b"b", 0), (0, false));
+    assert_eq!(compressed(&mut m, b"c", NXFS_K_MNT_COMPRESS), (0, true));
+    assert_eq!(m.umount(), 0);
+    assert_fsck(m.disk());
+
+    let plain = Volume::format(MemoryDisk::new(4096), UUID, HKEY, (1000, 0)).unwrap();
+    let mut m = Mount::new(plain.unmount().unwrap(), 0);
+    let refused = compressed(&mut m, b"a", NXFS_K_MNT_COMPRESS);
+    assert_eq!(refused, (-EOPNOTSUPP, false));
+    assert_eq!(m.umount(), 0);
+    assert_fsck(m.disk());
+}

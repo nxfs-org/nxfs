@@ -92,12 +92,13 @@ impl<D: BlockDevice> Volume<D> {
         Ok(done)
     }
 
-    /// Let `dst` use the blocks of `src` in a range in which both have the same data
-    /// already. Nothing else about `dst` changes, its times and privileges neither. What
-    /// cannot be shared, compressed or inline data of the source, stays as it is.
+    /// Let `dst` use the blocks of `src` in a range in which both have the same data: the
+    /// caller has compared it. Nothing else about `dst` changes, its times and privileges
+    /// neither. What cannot be shared (compressed data of the source, or if either is inline)
+    /// stays as it is.
     ///
-    /// Returns how many bytes are done, shared or left alone. What is to be shared is compared
-    /// once more, by the checksums where that is possible: fewer bytes than asked for, also
+    /// Returns how many bytes are done, shared or left alone. What is to be shared is checked
+    /// once more, but where possible by the checksums only, which have 32 bits: fewer bytes than asked for, also
     /// none, if it differs behind them, or if it was a lot to read. The range has to be in both
     /// files, and of whole blocks, but for the last one if both files end there.
     pub fn dedupe_range(

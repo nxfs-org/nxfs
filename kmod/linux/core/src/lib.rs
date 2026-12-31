@@ -50,13 +50,15 @@ pub const NXFS_K_MNT_NOATIME: u32 = 1 << 3;
 pub const NXFS_K_MNT_STRICTATIME: u32 = 1 << 4;
 pub const NXFS_K_MNT_NODIRATIME: u32 = 1 << 5;
 pub const NXFS_K_MNT_DISCARD: u32 = 1 << 6;
+pub const NXFS_K_MNT_COMPRESS: u32 = 1 << 7;
 const NXFS_K_MNT_ALL: u32 = NXFS_K_MNT_RDONLY
     | NXFS_K_MNT_SYNC
     | NXFS_K_MNT_DEFER_RECLAIM
     | NXFS_K_MNT_NOATIME
     | NXFS_K_MNT_STRICTATIME
     | NXFS_K_MNT_NODIRATIME
-    | NXFS_K_MNT_DISCARD;
+    | NXFS_K_MNT_DISCARD
+    | NXFS_K_MNT_COMPRESS;
 
 pub const NXFS_K_ATTR_MODE: u32 = 1 << 0;
 pub const NXFS_K_ATTR_UID: u32 = 1 << 1;
@@ -832,6 +834,7 @@ struct ParsedMountOpts {
     atime: AtimeMode,
     no_dir_atime: bool,
     discards: Discards,
+    compress: bool,
     durability: Durability,
     now: (u64, u32),
 }
@@ -877,6 +880,7 @@ fn parse_mount_opts(opts: &NxfsKMountOpts) -> Result<ParsedMountOpts, i32> {
         atime,
         no_dir_atime,
         discards,
+        compress: opts.flags & NXFS_K_MNT_COMPRESS != 0,
         durability,
         now: (opts.now_sec as u64, opts.now_nsec),
     })
@@ -1912,6 +1916,7 @@ pub unsafe extern "C" fn nxfs_k_mount_ex(
         mopts.atime = parsed.atime;
         mopts.no_dir_atime = parsed.no_dir_atime;
         mopts.discards = parsed.discards;
+        mopts.compress = parsed.compress;
         // Always read-only first: a mount that is refused below has written nothing.
         let mut volume = match Volume::mount_with(
             KernelDevice {
@@ -1989,6 +1994,10 @@ pub unsafe extern "C" fn nxfs_k_remount(fs: *mut NxfsK, opts: *const NxfsKMountO
             Ok(parsed) => parsed,
             Err(errno) => return errno,
         };
+        // The only option that can be refused: before anything else has changed.
+        if parsed.compress && !fs.volume.has_lz4_feature() {
+            return -EOPNOTSUPP;
+        }
         if parsed.read_only {
             if let Err(err) = fs.volume.remount(true, parsed.now) {
                 return linux_errno(err);
@@ -1996,7 +2005,10 @@ pub unsafe extern "C" fn nxfs_k_remount(fs: *mut NxfsK, opts: *const NxfsKMountO
             fs.volume.store.dev.writable = false;
             fs.volume.set_atime_mode(parsed.atime, parsed.no_dir_atime);
             fs.volume.set_discards(parsed.discards);
-            return 0;
+            return fs
+                .volume
+                .set_compress(parsed.compress)
+                .map_or_else(linux_errno, |()| 0);
         }
         if fs.volume.is_aborted() {
             return -EIO;
@@ -2016,7 +2028,9 @@ pub unsafe extern "C" fn nxfs_k_remount(fs: *mut NxfsK, opts: *const NxfsKMountO
         }
         // Last: after an error the options are those from before.
         fs.volume.set_discards(parsed.discards);
-        0
+        fs.volume
+            .set_compress(parsed.compress)
+            .map_or_else(linux_errno, |()| 0)
     })
 }
 

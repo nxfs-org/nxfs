@@ -87,6 +87,7 @@ struct nxfs_k_subvol {
 #define NXFS_K_MNT_STRICTATIME		(1U << 4)
 #define NXFS_K_MNT_NODIRATIME		(1U << 5)
 #define NXFS_K_MNT_DISCARD		(1U << 6)	/* in each commit */
+#define NXFS_K_MNT_COMPRESS		(1U << 7)	/* new data, with LZ4 */
 
 struct nxfs_k_mount_opts {
 	nxfs_u32_t flags;

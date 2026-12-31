@@ -630,6 +630,7 @@ static void test_dedupe(const char *dir)
 	static unsigned char buf[16 * PAGE], got[16 * PAGE];
 	char ps[PATH_MAX], pd[PATH_MAX];
 	struct dedupe_race race = { 0 };
+	struct rlimit limit, small;
 	struct statvfs v0, v1;
 	struct stat before, after;
 	unsigned char *map, *big;
@@ -782,6 +783,17 @@ static void test_dedupe(const char *dir)
 	      "big, behind the end");
 	CHECK(do_dedupe(src, 0, src, 9 << 20, 10 << 20, &done) == -EINVAL,
 	      "big overlap");
+	/* A limit for the size inside a block: no answer for what is behind it. */
+	signal(SIGXFSZ, SIG_IGN);
+	CHECK(!getrlimit(RLIMIT_FSIZE, &limit), "getrlimit");
+	small = limit;
+	small.rlim_cur = (16 << 20) + 100;
+	write_all(dst, "x", 1, RANGE_BIG - 5, "differs behind the limit");
+	CHECK(!setrlimit(RLIMIT_FSIZE, &small), "setrlimit");
+	ret = do_dedupe(src, 0, dst, 0, RANGE_BIG, &done);
+	CHECK(!setrlimit(RLIMIT_FSIZE, &limit), "setrlimit back");
+	CHECK(ret == -EFBIG, "behind RLIMIT_FSIZE: %d", ret);
+	write_all(dst, big + RANGE_BIG - 5, 1, RANGE_BIG - 5, "back 2");
 	drop_caches();
 	for (i = 0; i < RANGE_BIG; i += 16 * PAGE)
 		CHECK(read_all(dst, got, 16 * PAGE, i, "big") == 16 * PAGE &&

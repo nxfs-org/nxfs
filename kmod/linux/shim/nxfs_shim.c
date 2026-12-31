@@ -232,6 +232,7 @@ struct nxfs_fs_context {
 	bool atime_set;
 	bool nodiratime;
 	bool discard;
+	bool compress;
 	bool sync_mount;
 	bool norecovery;	/* what "ro" means here in any case */
 	/* One of them at most; with neither the default subvolume. */
@@ -253,6 +254,7 @@ struct nxfs_sb_info {
 	/* True while the engine is mounted/remounting read-write. */
 	bool writable;
 	bool discard;
+	bool compress;
 	bool sync_mount;
 	bool nodiratime;
 	/* As it was asked for, for show_options: NULL and 0 is the default one. */
@@ -4113,9 +4115,15 @@ static loff_t nxfs_remap_file_range(struct file *file_in, loff_t pos_in,
 			}
 			break;
 		}
-		/* The rest of a block at the end of only one of the files. */
-		if (!ret && !step)
+		if (!ret && !step) {
+			/*
+			 * The rest of a block at the end of only one of the
+			 * files; or RLIMIT_FSIZE is inside the next block.
+			 */
+			if (left >= PAGE_SIZE)
+				ret = -EFBIG;
 			break;
+		}
 		/* Not 0: copy_file_range() would take it for the end of file. */
 		if (!ret && !args.cloned)
 			ret = dedupe ? -EBADE : -EIO;
@@ -6265,6 +6273,8 @@ static int nxfs_show_options(struct seq_file *m, struct dentry *root)
 		seq_printf(m, ",commit=%u", sbi->commit_secs);
 	if (sbi->discard)
 		seq_puts(m, ",discard");
+	if (sbi->compress)
+		seq_puts(m, ",compress");
 	if (sbi->atime_mode == 2)
 		seq_puts(m, ",strictatime");
 	/* So that mount(8) can pass it on again: it ends an option at a comma. */
@@ -6472,6 +6482,7 @@ static const struct super_operations nxfs_super_ops = {
 enum {
 	Opt_commit,
 	Opt_discard,
+	Opt_compress,
 	Opt_noatime,
 	Opt_relatime,
 	Opt_strictatime,
@@ -6484,6 +6495,7 @@ enum {
 static const struct fs_parameter_spec nxfs_fs_parameters[] = {
 	fsparam_u32("commit", Opt_commit),
 	fsparam_flag_no("discard", Opt_discard),
+	fsparam_flag_no("compress", Opt_compress),
 	fsparam_flag("noatime", Opt_noatime),
 	fsparam_flag("relatime", Opt_relatime),
 	fsparam_flag("strictatime", Opt_strictatime),
@@ -6515,6 +6527,9 @@ static int nxfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		return 0;
 	case Opt_discard:
 		ctx->discard = !result.negated;
+		return 0;
+	case Opt_compress:
+		ctx->compress = !result.negated;
 		return 0;
 	case Opt_noatime:
 		ctx->atime_mode = 1;
@@ -6566,8 +6581,9 @@ static int nxfs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 }
 
 static void nxfs_build_core_opts(struct nxfs_k_mount_opts *kopts,
-				 bool rdonly, bool sync_mount, bool discard,
-				 bool nodiratime, const struct timespec64 *ts)
+				 bool rdonly, bool sync_mount, bool nodiratime,
+				 const struct nxfs_fs_context *ctx,
+				 const struct timespec64 *ts)
 {
 	memset(kopts, 0, sizeof(*kopts));
 	/*
@@ -6585,8 +6601,10 @@ static void nxfs_build_core_opts(struct nxfs_k_mount_opts *kopts,
 	}
 	if (nodiratime)
 		kopts->flags |= NXFS_K_MNT_NODIRATIME;
-	if (discard)
+	if (ctx->discard)
 		kopts->flags |= NXFS_K_MNT_DISCARD;
+	if (ctx->compress)
+		kopts->flags |= NXFS_K_MNT_COMPRESS;
 	kopts->max_dirty_nodes = NXFS_DEFAULT_MAX_DIRTY_NODES;
 	kopts->cache_mib = clamp(totalram_pages() >> (20 - PAGE_SHIFT + 6),
 				 NXFS_CACHE_MIN_MIB, NXFS_CACHE_MAX_MIB);
@@ -6623,7 +6641,8 @@ static int nxfs_do_mount(struct nxfs_sb_info *sbi, void *opaque)
 }
 
 /* The number alone does not tell a user what to do. */
-static void nxfs_mount_failed(struct super_block *sb, int err, int flags)
+static void nxfs_mount_failed(struct super_block *sb, int err, int flags,
+			      bool compress)
 {
 	const char *why;
 
@@ -6638,7 +6657,9 @@ static void nxfs_mount_failed(struct super_block *sb, int err, int flags)
 		why = "the volume is damaged: 'nxfs fsck' tells more";
 		break;
 	case -EOPNOTSUPP:
-		why = "it uses something that this version does not know; 'nxfs features' names it";
+		why = compress ?
+		      "compress needs a volume made with --lz4, or it uses something that this version does not know" :
+		      "it uses something that this version does not know; 'nxfs features' names it";
 		break;
 	case -ENOKEY:
 		why = "the subvolume is encrypted";
@@ -6692,7 +6713,7 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	/* A partition need not end on a block: FUSE leaves the rest unused, too. */
 	blocks = sectors >> 3;
 	if (!blocks) {
-		nxfs_mount_failed(sb, -EINVAL, fc->sb_flags);
+		nxfs_mount_failed(sb, -EINVAL, fc->sb_flags, false);
 		return -EINVAL;
 	}
 
@@ -6723,6 +6744,7 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	INIT_WORK(&sbi->gone_work, nxfs_gone_work_fn);
 	sbi->writable = !rdonly;
 	sbi->discard = ctx->discard;
+	sbi->compress = ctx->compress;
 	sbi->sync_mount = sync_mount;
 	sbi->commit_secs = ctx->commit_secs;
 	sbi->atime_mode = (sb->s_flags & SB_NOATIME) ? 1 : ctx->atime_mode;
@@ -6758,8 +6780,8 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	ktime_get_coarse_real_ts64(&ts);
 	margs->blocks = blocks;
-	nxfs_build_core_opts(&margs->kopts, rdonly, sync_mount, ctx->discard,
-			     sbi->nodiratime, &ts);
+	nxfs_build_core_opts(&margs->kopts, rdonly, sync_mount, sbi->nodiratime,
+			     ctx, &ts);
 	nxfs_which_subvol(&margs->which, ctx);
 	margs->kopts.subvol = &margs->which;
 
@@ -6806,7 +6828,7 @@ static int nxfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	return 0;
 
 out_core:
-	nxfs_mount_failed(sb, ret, fc->sb_flags);
+	nxfs_mount_failed(sb, ret, fc->sb_flags, ctx->compress);
 	if (sbi->shrinker) {
 		shrinker_free(sbi->shrinker);
 		sbi->shrinker = NULL;
@@ -6973,14 +6995,17 @@ static int nxfs_reconfigure(struct fs_context *fc)
 
 	ktime_get_coarse_real_ts64(&ts);
 	args.want_ro = want_ro;
-	nxfs_build_core_opts(&args.kopts, want_ro, want_sync, ctx->discard,
-			     want_nodiratime, &ts);
+	nxfs_build_core_opts(&args.kopts, want_ro, want_sync, want_nodiratime,
+			     ctx, &ts);
 	ret = nxfs_run_on_worker(sbi, nxfs_do_remount, &args, 0, 0);
+	if (ret == -EOPNOTSUPP && ctx->compress)
+		errorf(fc, "nxfs: compress needs a volume made with --lz4");
 	if (ret)
 		return ret;
 
 	sbi->commit_secs = ctx->commit_secs;
 	sbi->discard = ctx->discard;
+	sbi->compress = ctx->compress;
 	sbi->sync_mount = want_sync;
 	sbi->nodiratime = want_nodiratime;
 	if (ctx->atime_set)
@@ -7022,6 +7047,7 @@ static int nxfs_init_fs_context(struct fs_context *fc)
 
 		ctx->commit_secs = sbi->commit_secs;
 		ctx->discard = sbi->discard;
+		ctx->compress = sbi->compress;
 		ctx->sync_mount = sbi->sync_mount;
 		ctx->atime_mode = sbi->atime_mode;
 		ctx->nodiratime = sbi->nodiratime;

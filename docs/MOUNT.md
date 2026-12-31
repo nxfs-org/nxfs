@@ -32,6 +32,8 @@ all earlier ones. No check is required before the next mount.
   space is available at that point, `msync`, `fsync` or `close` returns `ENOSPC` or `EIO`.
 - **`-o writeback`** allows the kernel to aggregate writes, which makes small writes several times faster. In return, data
   can remain in memory for about 35 seconds instead of 5 unless `fsync` is called.
+  The kernel passes a change of the size (`ftruncate`) to NXFS before the data that is still in memory. After a power
+  loss, a file that was not synchronised with `fsync` can therefore have its full size and contain zeros.
 
 **Wait until `nxfs mount` has exited before disconnecting a drive.** `fusermount3 -u` returns earlier and cannot report a
 failed final commit. Only `nxfs mount` reports it, with a message and its exit status.

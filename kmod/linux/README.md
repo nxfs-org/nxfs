@@ -165,7 +165,8 @@ require a kernel with `failslab`; without it, that part reports `skipped`.
   `security.*` labels (SELinux, Smack) via `security_inode_init_security()` in
   the same transaction as creation.
 - Mount options: `ro`, `rw`, `sync`, `dirsync`, `commit=SECONDS`, `discard`,
-  `nodiscard`, `noatime`, `relatime`, `strictatime`, `nodiratime`, and with `ro`
+  `nodiscard`, `compress` and `nocompress` (new data with LZ4, on a volume made with
+  `--lz4`), `noatime`, `relatime`, `strictatime`, `nodiratime`, and with `ro`
   also `norecovery`: a read-only mount never writes to the device; `subvol=NAME`,
   `subvolid=N`. Remount in both directions, `fsfreeze`.
 - Replacing a file by renaming a new one over it: the data of the new file is

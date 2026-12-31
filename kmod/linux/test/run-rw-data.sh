@@ -481,6 +481,40 @@ through_fuse /dev/vdb rw check clear' "$1/a.img" "$1/b.img"
   detail=$(grep -a -o 'FLAGS-OK.*' "$1/vm.log" | head -1)
 }
 
+# The option compress: new data only, given and taken back while mounted, and refused by a
+# volume that was made without LZ4.
+compress_option() { # CASEDIR
+  "$nxfs" mkfs "$1/a.img" 16384 --force --lz4 > /dev/null
+  "$nxfs" mkfs "$1/b.img" 16384 --force > /dev/null
+  run_guest "$1" 'opts() { grep " $N " /proc/mounts; }
+free() { sync; stat -f -c %f $N; }
+fill() { # NAME: a file of 4 MiB; "taken": the blocks it has taken
+  taken=$(free); yes "the same line again" | head -c 4194304 > $N/$1; taken=$((taken - $(free)))
+}
+rw compress; opts | grep -q ",compress" || fail "no option in $(opts)"
+fill a; [ $taken -lt 300 ] || fail "a takes $taken blocks"
+mount -o remount,nocompress $N || fail "remount,nocompress"
+opts | grep -q compress && fail "option in $(opts)"
+fill b; [ $taken -ge 1000 ] || fail "b takes $taken blocks"
+mount -o remount,compress $N || fail "remount,compress"
+mount -o remount,ro $N || fail "remount,ro"; mount -o remount,rw $N || fail "remount,rw"
+opts | grep -q ",compress" || fail "the option is lost: $(opts)"
+fill c; [ $taken -lt 300 ] || fail "c takes $taken blocks"
+drop; cmp $N/a $N/b && cmp $N/a $N/c || fail "content"
+data workload $N 11 1000
+um
+mount -t nxfs -o compress /dev/vdb $N 2> /dev/null && fail "compress without --lz4"
+mount -t nxfs /dev/vdb $N || fail "mount b"
+mount -o remount,compress $N 2> /dev/null && fail "remount,compress without --lz4"
+opts | grep -q compress && fail "option in $(opts)"
+fill a; [ $taken -ge 1000 ] || fail "without LZ4 a takes $taken blocks"; um
+echo COMPRESS-OK' "$1/a.img" "$1/b.img"
+  want "$1" COMPRESS-OK
+  fsck_clean "$1" "$1/a.img"
+  fsck_clean "$1" "$1/b.img"
+  detail="3 files of 4 MiB, one of them not compressed"
+}
+
 # Snapshots of the mounted volume, taken and deleted by the program and while files are
 # written; then each one that is left, and what stays free when all are gone.
 snapshots() { # CASEDIR
@@ -819,6 +853,7 @@ run_case 37-flags file_flags
 run_case 38-snapshots snapshots
 run_case 39-snapshot-lost snapshot_lost
 run_case 40-send send_mounted
+run_case 41-compress compress_option
 if have_fsx; then # with mappings: run-rw-mmap.sh
   run_case 10-fsx fsx 1 "-W -l 400000 -o 60000"
   run_case 12-fsx-busy fsx 3 "-W -l 300000 -o 50000" busy
