@@ -13,7 +13,7 @@ use core::cell::{Cell, RefCell};
 
 use super::fallible::{Noted, but_no_mem, no_mem_count, try_boxed_zero_block, try_push};
 use super::format::*;
-use super::fsck_windows::WindowPlan;
+use super::fsck_windows::{LEAVES, WindowPlan};
 use super::node::{Body, Node};
 use super::store::{
     BackRef, EXT_LZ4, EXT_META, ExtentItem, JOINED_FILL, SLOT_WORK, Store, is_new_tree_id,
@@ -494,6 +494,33 @@ pub struct CheckOptions {
 /// extents are.
 pub const DEFAULT_WINDOW_BLOCKS: u64 = 1 << 20;
 
+/// The most free runs that the bitmaps of a window can have, and some more for a damaged
+/// volume: between two of them is a block in use. Bitmaps of nobody knows whom could
+/// have gigabytes of them.
+pub(super) fn most_free_runs(held: usize, groups: usize) -> usize {
+    let most = held.saturating_add(groups);
+    #[cfg(test)]
+    if TEST_NO_MORE_RUNS.get() {
+        return most;
+    }
+    most.saturating_mul(2).saturating_add(1 << 16)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// No free runs above what an undamaged volume can have.
+    pub(super) static TEST_NO_MORE_RUNS: core::cell::Cell<bool> =
+        const { core::cell::Cell::new(false) };
+}
+
+/// The finding for a group with which there are more.
+pub(super) fn too_many_free_runs(group: u64) -> String {
+    format!(
+        "block group {group}: far more free runs than the blocks in use can separate; the \
+         space map is not compared there"
+    )
+}
+
 /// One verification window: blocks [start, end) (whole groups) and the key
 /// range that selects items keyed by block address in it. The first window
 /// starts at `Key::MIN` and the last ends at `Key::MAX`, so items keyed
@@ -520,7 +547,7 @@ impl Window {
 pub fn windows<D: BlockDevice>(s: &Store<D>, opts: &CheckOptions) -> Result<Vec<Window>> {
     let root = but_no_mem(s.root_ptr_shared(EXTENT_TREE))?
         .map(|root| Store::<D>::root_expect_pub(EXTENT_TREE, root));
-    let mut plan = WindowPlan::new(opts, s.group_size(), s.alloc_end(), root)?;
+    let mut plan = WindowPlan::new(opts, s.group_size(), s.alloc_end(), root, LEAVES)?;
     while plan.step::<D>(|exp| s.load_node(exp))? {}
     plan.windows()
 }
@@ -1264,7 +1291,9 @@ fn check_inner<D: BlockDevice>(s: &mut Store<D>, opts: &CheckOptions) -> Report 
             .chain(bitmaps.iter().copied().filter(|b| w.holds(b.0)))
             .chain(own.iter().map(|&(b, _)| (b, 1)))
             .collect();
-        for (k, v) in groups.iter().filter(|(k, _)| w.holds(k.objectid)) {
+        let here = groups.iter().filter(|(k, _)| w.holds(k.objectid));
+        let most = most_free_runs(held.len(), here.clone().count());
+        for (k, v) in here {
             let b = match s.group_on_disk(k, v) {
                 Ok(b) => b,
                 Err(e) => {
@@ -1291,8 +1320,13 @@ fn check_inner<D: BlockDevice>(s: &mut Store<D>, opts: &CheckOptions) -> Report 
                 }
                 taken.blocks()
             } else {
-                while let Some((from, to)) = b.free_run(at, end, u64::MAX) {
+                while free.len() <= most
+                    && let Some((from, to)) = b.free_run(at, end, u64::MAX)
+                {
                     free.push((from, to - from));
+                    if free.len() > most {
+                        r.bad(too_many_free_runs(b.start));
+                    }
                     at = to;
                 }
                 s.counted(&b)
@@ -1308,8 +1342,14 @@ fn check_inner<D: BlockDevice>(s: &mut Store<D>, opts: &CheckOptions) -> Report 
         r.free_runs += free.len() as u64;
 
         // Extents, the volume's own nodes, bitmaps and free runs partition the group space exactly.
+        let too_many = free.len() > most;
+        if too_many {
+            cur = cur.max(w.end.min(space_end));
+            free = Vec::new();
+        }
         let mut all: Vec<(u64, u64, bool)> = held
             .iter()
+            .filter(|_| !too_many)
             .map(|&(a, l)| (a, l, true))
             .chain(free.iter().map(|&(a, l)| (a, l, false)))
             .collect();

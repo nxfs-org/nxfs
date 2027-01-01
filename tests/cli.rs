@@ -1925,7 +1925,15 @@ fn fsck_fails_when_the_newest_commit_is_damaged() {
     let (good_exit, out) = nxfs(&["fsck", &img]);
     assert!(!good_exit && out.contains("valid but differ"), "{out}");
 
+    // One copy is enough to work with, and the next mount that writes makes the other one.
     write_blk(&img, backup, &[0; 4096]);
+    let (good_exit, out) = nxfs(&["fsck", &img]);
+    assert!(
+        !good_exit && out.contains("one of its two copies is lost"),
+        "{out}"
+    );
+    assert!(out.contains("1 corruption finding(s)"), "{out}");
+    ok(&["write", &img, "/c", "three"]);
     let out = ok(&["fsck", &img]);
     assert!(out.contains("0 corruption finding(s), 0 leak(s)"), "{out}");
     std::fs::remove_dir_all(&dir).unwrap();

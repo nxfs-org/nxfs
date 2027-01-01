@@ -251,7 +251,9 @@ fn run() -> Result<(), String> {
                     format!("nxfs fsck --online requires a mountpoint or control socket\n{USAGE}")
                 })?;
                 #[cfg(target_os = "linux")]
-                module::refuse(mount, "fsck --online")?;
+                if let Some(on) = module::open(mount) {
+                    return module::check(&on);
+                }
                 let mut stream = ctl::connect(mount)?;
                 ctl::write_request(&mut stream, &["fsck"])
                     .map_err(|e| format!("write control request: {e}"))?;

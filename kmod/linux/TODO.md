@@ -9,8 +9,8 @@ that must be met before the module can leave preview status.
 | Item | Reason | Completion criteria |
 |---|---|---|
 | Long-term tests | The suites run for minutes. Races and leaks can take days to appear. `test/run-rw-soak.sh` runs for any time; no run of several days has been made. | Several days of mixed load with interspersed power loss; each volume passes `nxfs fsck` and matches the record of written data. |
-| Debugging kernels | All write suites pass on a kernel with lockdep, `DEBUG_VM`, slab debugging and `failslab`. With KASAN, all suites pass, but only the C part is instrumented, not the Rust core. KMSAN, UBSAN and kmemleak have not been used. | All suites run on such kernels without reports. |
-| xfstests | The generic group runs in a virtual machine: of 796 tests, 534 pass, 4 fail and 258 do not apply (see below). The setup is `test/run-xfstests.sh`. | It runs with every change. |
+| Debugging kernels | All write suites pass on a kernel with lockdep, `DEBUG_VM`, slab debugging and `failslab`. With KASAN, which checks the C part and the Rust core, all suites pass without a report. KMSAN, UBSAN and kmemleak have not been used. | All suites run on such kernels without reports. |
+| xfstests | The generic group runs in a virtual machine: of 799 tests, 566 pass, 5 fail and 228 do not apply (see below). The setup is `test/run-xfstests.sh`. | It runs with every change. |
 | Physical devices | All tests use a virtual disk. | Power loss and disconnection tests with a USB drive, an SSD and a hard disk. |
 | Review by a VFS expert | No review so far has been carried out by a kernel developer. | All findings are resolved. |
 
@@ -26,15 +26,16 @@ that must be met before the module can leave preview status.
 
 The tests that do not apply require features that NXFS does not have, mainly quotas,
 encryption through `fscrypt`, `COLLAPSE_RANGE`, `INSERT_RANGE`, exchange
-of file ranges, NFS export, ID-mapped mounts, and other block sizes than 4 KiB,
-or programs and devices that the virtual machine does not have.
+of file ranges, delayed allocation, swap files, `fsverity`, ID-mapped mounts, and other
+block sizes than 4 KiB, or programs and devices that the virtual machine does not have.
 
 ## Features
 
 | Item | Notes |
 |---|---|
 | Several subvolumes of one volume at the same time | A volume has one superblock, which shows one subvolume (`subvol=NAME`, `subvolid=N`). A second one needs an anonymous device number of its own, and inodes that are found by subvolume and number. |
-| `receive` and `fsck --online` on a mounted volume | `fsck --online` is available through the control socket of FUSE only. `receive` always requires an unmounted volume. |
+| `receive` on a mounted volume | `receive` always requires an unmounted volume. |
+| Check of names and data on a mounted volume | `fsck --online` checks the metadata only, as with FUSE. |
 | Pools | The module opens a single device. Pools require the member set, degraded reads, and repair. |
 | Encrypted subvolumes | Require a mechanism for passing the key, and the kernel ciphers. |
 | NFS export | It has been tested with one client on the same machine (`test/run-nfs.sh`). A network, several clients and long use have not. |

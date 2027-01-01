@@ -7,6 +7,10 @@
  *                                 the last KEEP stay; their names go to <names>
  *   check <mnt> <name>            is this snapshot, mounted at <mnt>, right?
  *   calls <mnt>                   what the calls refuse
+ *   ends <mnt> <id> <size>        a stream of more than <size> bytes, and the report
+ *                                 of a check, are read to the end after /tmp/go is
+ *                                 there, which waits for /tmp/ready: the core has
+ *                                 all of them by then
  *
  * Each writer changes one file and then a second one in the same way, one with
  * pwrite(2) and one through a mapping. A snapshot may show the first of the two
@@ -360,6 +364,41 @@ static void calls(void)
 	printf("SNAP-OK calls\n");
 }
 
+static size_t rest(int fd, const char *what)
+{
+	static char buf[1 << 16];
+	size_t all = 0;
+	ssize_t n;
+
+	while ((n = read(fd, buf, sizeof(buf))) > 0)
+		all += n;
+	if (n)
+		die(what);
+	return all;
+}
+
+static void ends(uint64_t id, size_t size)
+{
+	struct nxfs_ioc_send send = { .id = id };
+	struct nxfs_ioc_check check = { 0 };
+	int dir = open(".", O_RDONLY | O_DIRECTORY);
+	int stream = ioctl(dir, NXFS_IOC_SEND, &send);
+	int report = ioctl(dir, NXFS_IOC_CHECK, &check);
+	char c;
+
+	if (dir < 0 || stream < 0 || report < 0)
+		die("ends: begin");
+	if (read(stream, &c, 1) != 1 || read(report, &c, 1) != 1)
+		die("ends: first byte");
+	close(file("/tmp/ready", O_CREAT));
+	while (access("/tmp/go", F_OK))
+		usleep(10000);
+	if (rest(stream, "ends: stream") < size || !rest(report, "ends: report")) {
+		errno = 0;
+		die("ends: too short");
+	}
+}
+
 int main(int argc, char **argv)
 {
 	setbuf(stdout, NULL);
@@ -371,6 +410,8 @@ int main(int argc, char **argv)
 		check(argv[3]);
 	else if (!strcmp(argv[1], "calls"))
 		calls();
+	else if (!strcmp(argv[1], "ends") && argc == 5)
+		ends(strtoull(argv[3], NULL, 10), strtoul(argv[4], NULL, 10));
 	else
 		return 2;
 	return 0;

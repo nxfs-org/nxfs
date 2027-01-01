@@ -453,6 +453,7 @@ impl<D: BlockDevice> Store<D> {
     /// The most blocks that the running transaction has allocated once it is
     /// committed, if a call costs no more than `cost`.
     #[cfg(test)]
+    #[inline(never)]
     pub(crate) fn test_limit(&self, cost: &Cost) -> u64 {
         // (This is not to be counted.)
         let ops = TEST_TREE_OPS.with(|ops| *ops.borrow());
@@ -469,6 +470,7 @@ impl<D: BlockDevice> Store<D> {
 
     /// The call took no more than `limit`.
     #[cfg(test)]
+    #[inline(never)]
     pub(crate) fn test_check_limit(&self, limit: u64, cost: &Cost) {
         if TEST_COSTS_MORE.with(core::cell::Cell::get) {
             return;

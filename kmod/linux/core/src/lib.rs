@@ -6,6 +6,7 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::ptr;
@@ -19,6 +20,8 @@ use nxfs::engine::fs::{
     MountOptions, Piece, RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT, S_IFDIR, S_IFMT,
     S_IFREG, SetAttr, XATTR_VALUE_MAX,
 };
+use nxfs::engine::fsck::{CheckOptions, format_report};
+use nxfs::engine::fsck_online::OnlineCheckCursor;
 use nxfs::engine::send::{SendCursor, SendOptions};
 use nxfs::{BlockDevice, InodeRef, NxfsError, Volume};
 
@@ -33,6 +36,7 @@ const EINVAL: i32 = 22;
 const EROFS: i32 = 30;
 const ERANGE: i32 = 34;
 const EOPNOTSUPP: i32 = 95;
+const ECANCELED: i32 = 125;
 const ENOKEY: i32 = 126;
 
 const ACL_ACCESS: &[u8] = b"system.posix_acl_access";
@@ -1432,6 +1436,136 @@ pub unsafe extern "C" fn nxfs_k_send_end(fs: *mut NxfsK, send: *mut NxfsKSend) {
             // SAFETY: it comes from `Box::into_raw`, and the caller gives it up.
             let send = unsafe { Box::from_raw(send) };
             fs.volume.send_end(send.cursor);
+        }
+    })
+}
+
+/// A check of the volume while it is in use (`nxfs_k_check_begin`).
+pub struct NxfsKCheck {
+    /// `None`: the check has ended, and `report` is what it has found.
+    cursor: Option<OnlineCheckCursor>,
+    report: String,
+    fetched: usize,
+    /// What the caller gets after the report.
+    end: i32,
+}
+
+/// The volume is locked while so many nodes are read.
+const CHECK_STEP: usize = 32;
+
+#[unsafe(no_mangle)]
+/// Begin a check of the metadata of the last commit. The volume can be used and changed
+/// meanwhile, and nothing is written. `-EBUSY`: there is another one already.
+///
+/// # Safety
+/// `fs` and `out` must be valid. Each check that `out` receives must be given to
+/// `nxfs_k_check_end` once, and be used with this `fs` only.
+pub unsafe extern "C" fn nxfs_k_check_begin(fs: *mut NxfsK, out: *mut *mut NxfsKCheck) -> i32 {
+    guarded(fs, -EIO, move || {
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(errno) => return errno,
+        };
+        let (fs, out) = match (checked_mut(fs), checked_mut(out)) {
+            (Ok(fs), Ok(out)) => (fs, out),
+            _ => return -EINVAL,
+        };
+        match fs.volume.check_online_begin(&CheckOptions::default()) {
+            Ok(cursor) => {
+                *out = Box::into_raw(Box::new(NxfsKCheck {
+                    cursor: Some(cursor),
+                    report: String::new(),
+                    fetched: 0,
+                    end: 0,
+                }));
+                0
+            }
+            Err(NxfsError::Invalid) => -EBUSY,
+            Err(err) => linux_errno(err),
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+/// The next bytes of the report: up to `*len`, which receives how many there are.
+/// `-EAGAIN`: the check goes on, call again. After the last bytes: 0 and none if the
+/// volume is in order, `-EUCLEAN` if there are findings, `-ENOMEM` if memory was short.
+/// Without a report: `-ENOSPC` if writes needed the space that the check had kept, and
+/// `-ECANCELED` if the volume has changed so that the check could not go on.
+///
+/// # Safety
+/// `fs`, `check` and `len` must be valid, and `out` writable for `*len` bytes.
+pub unsafe extern "C" fn nxfs_k_check_read(
+    fs: *mut NxfsK,
+    check: *mut NxfsKCheck,
+    out: *mut u8,
+    len: *mut usize,
+) -> i32 {
+    let room = match checked_mut(len) {
+        Ok(len) => core::mem::take(len),
+        Err(_) => return -EINVAL,
+    };
+    guarded(fs, -EIO, move || {
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(errno) => return errno,
+        };
+        let (fs, check, len) = match (checked_mut(fs), checked_mut(check), checked_mut(len)) {
+            (Ok(fs), Ok(check), Ok(len)) => (fs, check, len),
+            _ => return -EINVAL,
+        };
+        if out.is_null() {
+            return -EINVAL;
+        }
+        if let Some(mut cursor) = check.cursor.take() {
+            let step = fs.volume.check_online_step(&mut cursor, CHECK_STEP);
+            if step == Ok(false) {
+                check.cursor = Some(cursor);
+                return -EAGAIN;
+            }
+            let report = fs.volume.check_online_end(cursor);
+            check.end = match step {
+                Err(NxfsError::Invalid) => -ECANCELED,
+                Err(err) => linux_errno(err),
+                Ok(_) => {
+                    check.report = format_report(&report);
+                    match report.ok() {
+                        true => 0,
+                        false if report.no_memory => -ENOMEM,
+                        false => linux_errno(NxfsError::Corrupted),
+                    }
+                }
+            };
+        }
+        let rest = &check.report.as_bytes()[check.fetched..];
+        if rest.is_empty() {
+            return check.end;
+        }
+        // SAFETY: `out` has room for `room` bytes, and is not memory of the core.
+        *len = unsafe { give(rest, out, room) };
+        check.fetched += *len;
+        0
+    })
+}
+
+#[unsafe(no_mangle)]
+/// End a check, complete or not. (After an internal error, its memory stays.)
+///
+/// # Safety
+/// `fs` must be valid, and `check` one of its checks that was not ended.
+pub unsafe extern "C" fn nxfs_k_check_end(fs: *mut NxfsK, check: *mut NxfsKCheck) {
+    guarded(fs, (), move || {
+        let _ctx = match AllocCtxGuard::try_changing() {
+            Ok(ctx) => ctx,
+            Err(_) => return,
+        };
+        let Ok(fs) = checked_mut(fs) else { return };
+        if !check.is_null() {
+            // SAFETY: it comes from `Box::into_raw`, and the caller gives it up.
+            let mut check = unsafe { Box::from_raw(check) };
+            if let Some(cursor) = check.cursor.take() {
+                fs.volume.check_online_end(cursor);
+            }
         }
     })
 }

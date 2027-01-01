@@ -71,16 +71,46 @@ impl<D: BlockDevice> Volume<D> {
         long_tail: &mut bool,
     ) -> Result<(bool, u64, InodeItem)> {
         let (class, cost) = self.truncate_cost(r, size)?;
-        // (Not as the result of the transaction, as in `setattr_as`.)
-        let mut done = None;
-        let mut change = |v: &mut Self| {
-            done = Some(v.truncate_to(r, size, a, &cost, long_tail)?);
-            Ok(())
-        };
         match class {
-            Class::Freeing => self.removing(cost, &mut change)?,
-            _ => self.txn(class, cost, &mut change)?,
+            Class::Freeing => self.truncate_freeing(r, size, a, &cost, long_tail),
+            _ => self.truncate_changing(class, r, size, a, &cost, long_tail),
         }
+    }
+
+    /// (Not as the result of the transaction, as in `setattr_as`. And apart from the
+    /// other one: `removing` needs much of the stack, and here the last block is written.)
+    #[inline(never)]
+    fn truncate_changing(
+        &mut self,
+        class: Class,
+        r: InodeRef,
+        size: u64,
+        a: &SetAttr,
+        cost: &Cost,
+        long_tail: &mut bool,
+    ) -> Result<(bool, u64, InodeItem)> {
+        let mut done = None;
+        self.txn(class, *cost, |v| {
+            done = Some(v.truncate_to(r, size, a, cost, long_tail)?);
+            Ok(())
+        })?;
+        done.ok_or(NxfsError::Invalid)
+    }
+
+    #[inline(never)]
+    fn truncate_freeing(
+        &mut self,
+        r: InodeRef,
+        size: u64,
+        a: &SetAttr,
+        cost: &Cost,
+        long_tail: &mut bool,
+    ) -> Result<(bool, u64, InodeItem)> {
+        let mut done = None;
+        self.removing(*cost, |v| {
+            done = Some(v.truncate_to(r, size, a, cost, long_tail)?);
+            Ok(())
+        })?;
         done.ok_or(NxfsError::Invalid)
     }
 

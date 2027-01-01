@@ -85,15 +85,18 @@ impl<D: BlockDevice> Store<D> {
             .map_or(self.committed.generation, |t| t.tgen)
     }
 
+    /// (On the heap and out of line, as what belongs to it: it is not to count as stack of
+    /// the calls that the tests measure.)
     #[cfg(test)]
-    pub(crate) fn test_txn_snapshot(&self) -> Option<TxnSnapshot> {
+    #[inline(never)]
+    pub(crate) fn test_txn_snapshot(&self) -> Option<Box<TxnSnapshot>> {
         if !TEST_ORACLE_ENABLED.with(core::cell::Cell::get) {
             return None;
         }
         self.txn.clone().map(|mut txn| {
             txn.undo = None;
-            TxnSnapshot {
-                txn: *txn,
+            Box::new(TxnSnapshot {
+                txn,
                 chunks: self.all_chunks(),
                 zones: ZoneSnapshot {
                     excl: [
@@ -106,7 +109,7 @@ impl<D: BlockDevice> Store<D> {
                     caps: self.zones.caps,
                     typed: self.zones.typed,
                 },
-            }
+            })
         })
     }
 
@@ -126,7 +129,12 @@ impl<D: BlockDevice> Store<D> {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_record_txn_changes(&self, expected: &Option<TxnSnapshot>, context: &str) {
+    #[inline(never)]
+    pub(crate) fn test_record_txn_changes(
+        &self,
+        expected: &Option<Box<TxnSnapshot>>,
+        context: &str,
+    ) {
         let Some(expected) = expected else {
             return;
         };
@@ -149,7 +157,12 @@ impl<D: BlockDevice> Store<D> {
     }
 
     #[cfg(test)]
-    pub(crate) fn test_assert_txn_restored(&self, expected: &Option<TxnSnapshot>, context: &str) {
+    #[inline(never)]
+    pub(crate) fn test_assert_txn_restored(
+        &self,
+        expected: &Option<Box<TxnSnapshot>>,
+        context: &str,
+    ) {
         match (self.txn.as_ref(), expected) {
             (Some(actual), Some(expected)) => {
                 actual.assert_test_eq(&expected.txn, context);

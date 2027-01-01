@@ -25,13 +25,13 @@ Rules for all three:
 
 ## 2. What `check` compares
 
-It works in windows of whole groups, so memory depends on a window, not on the volume. All trees are read for each window. A window therefore has about the same number of extents (some 300,000) and not a fixed size: a large volume with few files is checked in one pass. If an inner node of the extent tree cannot be read, the windows are 4 GiB each.
+It works in windows of whole groups, so memory depends on a window, not on the volume. All trees are read for each window. A window therefore has about the same number of extents (some 300,000; 75,000 in a check of a mounted volume) and not a fixed size: a large volume with few files is checked in one pass. If an inner node of the extent tree cannot be read, the windows are 4 GiB each.
 
-- **Labels, rings:** copies, places, slots that differ, places that cannot be read.
+- **Labels, rings:** copies, places, slots that differ, places that cannot be read. On a single device, after a clean unmount: the newest commit is in both rings (FORMAT 8, step 9). After a power cut one of them may lack it.
 - **Slot:** ranges; `used_blocks`, numbers of nodes and of items against the trees; the heights and flag 2 (may say too much, never too little); `next_subvol_id`; features in use against what is found; record 3, and zeros in the blocks before each old end.
 - **Nodes:** as in FORMAT 5, each proved by its pointer; `fill` in the pointer against the node; the joining rule in the extent and device tree (`SPACE.md` 5).
 - **Extent tree:** items inside one group, no two overlap; reference count (below); level, owner, generation and CRC of nodes as in pointer and node; every mapping inside one item, whose owner kind fits (FORMAT 7.2); the generation of data not larger than that of any mapping of it.
-- **Bitmaps:** each bit against extent tree, volume trees, bitmaps, and blocks outside the data region.
+- **Bitmaps:** each bit against extent tree, volume trees, bitmaps, and blocks outside the data region. Between two free runs is a block in use; if a bitmap has far more runs than that, this is one finding, and the space of the window is not compared.
 - **Checksum tree:** the rule of FORMAT 7.4; every block that has a checksum is read and compared. A wrong block that no mapping covers is reported as harmless, unless its extent counts more references than there are and something unknown of a later version (a tree, or an item of the root tree or of a subvolume) can have them. A block that cannot be read is always told as that.
 - **Unknown trees** (16 – 255): an extent item without any reference, or a count that is higher than what is found, is no finding then. It is listed as "may belong to tree N". Its checksums are compared like others.
 - **Root tree:** a subvolume with flag 5 (FORMAT 9) has nothing in it that needs an `incompat` feature, and the volume has none that is not local; `DEFAULT_SUBVOL` names a plain subvolume that is not being deleted; `last_snapshot` of a subvolume is not smaller than the generation at which any living snapshot of it was taken, nor, if it is a snapshot itself (its `parent` is not 0), than its number of birth, and not larger than that of the commit.

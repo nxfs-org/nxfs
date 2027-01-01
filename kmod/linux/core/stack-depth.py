@@ -38,6 +38,11 @@ ROUNDS = {
     "::prealloc_blocks_in": 2,       # once more, up to the end of the file
     "::reclaim_all": 2,              # once more, without a limit
     "::clone_subtree": 12,           # a map of 6^12 entries
+    "::pinned_root_ptr": 3,          # a tag tree, its subvolume, the root tree
+    "::pinned_tag_tree_root": 1,     # called by it for the first of them
+    # A message of the check, a value in it with a message of its own (WhyReadOnly), and
+    # one round to spare. All functions of the formatter count in each round.
+    "core::fmt::": 3,
 }
 
 # Functions with a call that nothing in the object explains, and what it may take: they wipe
@@ -125,17 +130,19 @@ def main():
                 extra[g] |= to
     for g, to in extra.items():
         graph[g] |= to
-    # Nobody here says what these call: a function that is kept in the volume, or one of
-    # the shim. Each of them was looked at; it takes less than what KEPT allows.
-    for f in indirect & frame.keys() - extra.keys():
-        n = subprocess.run(["c++filt", f], capture_output=True, text=True).stdout.strip()
-        if not any(k in re.sub(r"\[[0-9a-f]{12,16}\]", "", n) + "$" for k in KEPT):
-            print("calls something unknown:", n[:200])
-            unknown = True
-        frame[f] += KEPT_BYTES
-
     names = subprocess.run(["c++filt"], input="\n".join(frame), capture_output=True, text=True).stdout.splitlines()
     name = {f: re.sub(r"\[[0-9a-f]{12,16}\]", "", n) for f, n in zip(frame, names)}
+    # The formatter gets the functions for its values in a list: it can call each of them.
+    formats = {f for f in frame if "core::fmt::" in name[f]}
+    for f in indirect & formats:
+        graph[f] |= formats
+    # Nobody here says what these call: a function that is kept in the volume, or one of
+    # the shim. Each of them was looked at; it takes less than what KEPT allows.
+    for f in indirect & frame.keys() - extra.keys() - formats:
+        if not any(k in name[f] + "$" for k in KEPT):
+            print("calls something unknown:", name[f][:200])
+            unknown = True
+        frame[f] += KEPT_BYTES
 
     # Strongly connected parts (Tarjan), callees first.
     sys.setrecursionlimit(1 << 20)

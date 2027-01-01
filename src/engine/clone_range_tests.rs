@@ -4,7 +4,7 @@
 use alloc::vec;
 
 use super::crypt::SlotKey;
-use super::crypt_store_tests::create_enc_root_flags;
+use super::crypt_store_tests::{create_enc_root_flags, vol_features};
 use super::format::{Key, T_EXTENT_DATA, WITH_INLINE, WITH_LZ4};
 use super::fs::{
     Durability, FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE, FileExtent, InodeRef, SV,
@@ -603,7 +603,7 @@ fn a_clone_of_a_whole_file_shares_its_last_block() {
 #[test]
 fn a_clone_behind_the_data_of_a_small_file_copies_nothing() {
     const B: u64 = BLOCK as u64;
-    let mut v = super::inline_tests::ivol();
+    let mut v = vol_features(4096, 1024, WITH_INLINE);
     let root = v.root().unwrap();
     let src = v.create(root, b"src", 0o644).unwrap();
     v.write_at(src, 2000 * B, &data()).unwrap();

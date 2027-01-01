@@ -70,6 +70,12 @@ struct Send {
 
 const SEND_LZ4: u32 = 1 << 0;
 
+#[repr(C)]
+struct Check {
+    flags: u32,
+    reserved: u32,
+}
+
 const WRITE: u32 = 1;
 const READ_WRITE: u32 = 3;
 
@@ -82,6 +88,7 @@ const IOC_SNAPSHOT: u32 = code::<Snapshot>(READ_WRITE, 1);
 const IOC_DELETE: u32 = code::<Delete>(WRITE, 2);
 const IOC_LIST: u32 = code::<List>(READ_WRITE, 3);
 const IOC_SEND: u32 = code::<Send>(WRITE, 4);
+const IOC_CHECK: u32 = code::<Check>(WRITE, 5);
 
 const _: () = assert!(size_of::<Subvol>() == 296 && size_of::<Snapshot>() == 272);
 
@@ -93,17 +100,6 @@ pub(super) fn open(dir: &str) -> Option<File> {
     // SAFETY: as above; the descriptor is open.
     let rc = unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) };
     (rc == 0 && st.f_type as u32 == MAGIC).then_some(file)
-}
-
-/// For the commands that only the socket of a FUSE mount answers.
-pub(super) fn refuse(dir: &str, what: &str) -> Result<(), String> {
-    match open(dir) {
-        Some(_) => Err(format!(
-            "{what}: not available for a volume mounted by the kernel module; \
-             unmount it and specify the image or the device"
-        )),
-        None => Ok(()),
-    }
 }
 
 /// `T` must be the structure that `code` was made from.
@@ -189,4 +185,38 @@ pub(super) fn send(file: &File, id: u64, parent: Option<u64>, lz4: bool) -> io::
     let fd = call(file, IOC_SEND, &mut req)?;
     // SAFETY: the call returned it, and nobody else has it.
     Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+/// Check the metadata of the last commit while the volume is in use, and print the report.
+pub(super) fn check(file: &File) -> Result<(), String> {
+    let fail = |e: io::Error| {
+        match e.raw_os_error() {
+        Some(libc::EBUSY) => "fsck: an online check is already running".into(),
+        Some(libc::ENOTTY) => "fsck --online: the kernel module is too old for this".into(),
+        Some(libc::EUCLEAN) => "nxfs fsck: problems found".into(),
+        Some(libc::ENOMEM) => "nxfs fsck: not enough memory".into(),
+        Some(libc::ENOSPC) => {
+            "fsck: stopped because writes needed the space that the check had kept; run it again later".into()
+        }
+        Some(libc::ECANCELED) => "fsck: stopped because volume state changed; retry".into(),
+        _ => format!("fsck --online: {e}"),
+    }
+    };
+    let mut req = Check {
+        flags: 0,
+        reserved: 0,
+    };
+    let fd = call(file, IOC_CHECK, &mut req).map_err(fail)?;
+    // SAFETY: the call returned it, and nobody else has it.
+    let mut report = unsafe { File::from_raw_fd(fd) };
+    let mut out = io::stdout().lock();
+    let mut buf = [0; 4096];
+    loop {
+        match report.read(&mut buf).map_err(fail)? {
+            0 => return out.flush().map_err(|e| format!("write stdout: {e}")),
+            n => out
+                .write_all(&buf[..n])
+                .map_err(|e| format!("write stdout: {e}"))?,
+        }
+    }
 }

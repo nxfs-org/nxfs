@@ -937,6 +937,44 @@ fn fsck_tells_a_damaged_commit_ring_from_a_power_cut() {
     }
 }
 
+/// After a clean unmount both rings hold the newest commit: one copy alone is damage,
+/// and the next mount that may write makes the other again.
+#[test]
+fn fsck_finds_a_lost_copy_of_the_newest_commit() {
+    let mut v = vol(4096, 1024);
+    let root = v.root().unwrap();
+    for i in 0..RING_SLOTS as u8 + 3 {
+        v.create(root, &[b'A' + i], 0o644).unwrap();
+    }
+    let good = |d: MemoryDisk| {
+        let mut v = Volume::mount(d, true, (3, 0)).unwrap();
+        clean(&mut v);
+        (v.store.generation(), v.into_dev())
+    };
+    let (newest, dev) = good(v.unmount().unwrap());
+    for b in slot_blocks(dev.total_blocks(), newest % RING_SLOTS) {
+        for left in [[0u8; BLOCK], [0x5a; BLOCK]] {
+            let mut d = dev.clone();
+            d.write_block(b, &left).unwrap();
+            let mut v = Volume::mount(d, true, (3, 0)).unwrap();
+            assert_eq!(v.store.generation(), newest);
+            let r = v.check();
+            assert_eq!(r.problems.len(), 1, "{:#?}", r.problems);
+            assert!(r.problems[0].contains("one of its two copies is lost"));
+            let v = Volume::mount(v.into_dev(), false, (4, 0)).unwrap();
+            good(v.into_dev());
+        }
+    }
+    // Without the whole first ring no mount writes: that is the one finding.
+    let mut d = dev;
+    for i in 0..RING_SLOTS {
+        d.write_block(RING_A + i, &[0x5a; BLOCK]).unwrap();
+    }
+    let r = Volume::mount(d, true, (3, 0)).unwrap().check();
+    assert_eq!(r.problems.len(), 1, "{:#?}", r.problems);
+    assert!(!r.problems[0].contains("one of its two copies is lost"));
+}
+
 /// A reference count that is higher than the references found stays while an
 /// item that may hold the missing one cannot be read.
 #[test]

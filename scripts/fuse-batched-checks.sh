@@ -2521,6 +2521,8 @@ GETFLAGS, SETFLAGS = 0x80086601, 0x40086602
 FSGETXATTR, FSSETXATTR = 0x801c581f, 0x401c5820
 FSXATTR_LEN = 28
 COMPR, IMMUTABLE, APPEND = 0x4, 0x10, 0x20
+# The encrypted subvolume of these checks does not allow compression.
+C = 0 if enc else COMPR
 X_IMMUTABLE, X_APPEND = 0x8, 0x10
 FALLOC_KEEP_SIZE, FALLOC_PUNCH_HOLE, FALLOC_ZERO_RANGE = 0x01, 0x02, 0x10
 RENAME_EXCHANGE = 2
@@ -2574,8 +2576,8 @@ with open(reg, "wb") as f:
     f.write(b"data")
 fd = os.open(reg, os.O_RDONLY)
 assert flags_of(fd) == 0 and xflags_of(fd) == 0
-assert set_flags(fd, COMPR) == 0 and flags_of(fd) == COMPR
-assert set_xflags(fd, 0) == 0 and flags_of(fd) == COMPR
+assert set_flags(fd, COMPR) == (errno.EOPNOTSUPP if enc else 0) and flags_of(fd) == C
+assert set_xflags(fd, 0) == 0 and flags_of(fd) == C
 assert set_flags(fd, 0x40) == errno.EOPNOTSUPP
 assert set_xflags(fd, 0x1) == errno.EOPNOTSUPP
 assert set_xflags(fd, 0, extra=1) == errno.EOPNOTSUPP
@@ -2605,12 +2607,12 @@ if os.geteuid() != 0:
 
 # Root checks: ioctls on files.
 fd = os.open(reg, os.O_RDONLY)
-assert set_flags(fd, COMPR | IMMUTABLE | APPEND) == 0
-assert flags_of(fd) == (COMPR | IMMUTABLE | APPEND)
+assert set_flags(fd, C | IMMUTABLE | APPEND) == 0
+assert flags_of(fd) == (C | IMMUTABLE | APPEND)
 assert xflags_of(fd) == (X_IMMUTABLE | X_APPEND)
 assert set_xflags(fd, X_IMMUTABLE) == 0
-assert flags_of(fd) == (COMPR | IMMUTABLE) and xflags_of(fd) == X_IMMUTABLE
-assert set_xflags(fd, 0) == 0 and flags_of(fd) == COMPR and xflags_of(fd) == 0
+assert flags_of(fd) == (C | IMMUTABLE) and xflags_of(fd) == X_IMMUTABLE
+assert set_xflags(fd, 0) == 0 and flags_of(fd) == C and xflags_of(fd) == 0
 assert set_flags(fd, 0) == 0
 os.close(fd)
 

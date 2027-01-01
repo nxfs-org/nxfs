@@ -325,6 +325,28 @@ fn a_lost_first_ring_is_written_again_by_repair_only() {
     }
 }
 
+/// After a clean unmount both copies of the newest commit must be there. The commits
+/// of the next session promise that only for themselves: a check during it does not go
+/// by how the volume was unmounted before.
+#[test]
+fn one_copy_of_a_commit_in_use_is_not_a_lost_copy() {
+    let disk = Disk::new(4096);
+    let v = Volume::format(disk.clone(), UUID, HKEY, T).unwrap();
+    v.unmount().unwrap();
+    let mut v = Volume::mount(disk.clone(), false, T).unwrap();
+    assert!(v.was_clean());
+    save(&mut v, "a", b"data");
+    v.sync().unwrap();
+    let place = v.store.generation() % RING_SLOTS;
+    let [_, second] = slot_blocks(4096, place);
+    disk.cache
+        .borrow_mut()
+        .write_block(second, &[0; BLOCK])
+        .unwrap();
+    let r = v.check();
+    assert!(r.ok(), "{:#?}", r.problems);
+}
+
 /// If a place of the lost ring cannot be read, a newer commit may still be there:
 /// then repair writes nothing either.
 #[test]

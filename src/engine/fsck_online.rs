@@ -19,9 +19,10 @@ use super::format::*;
 use super::fsck::{
     CheckOptions, CryptRootCheck, DamagedNode, Fills, MAX_DAMAGED_NODES, Report, SeenCounts,
     SubvolMeta, Window, check_crypt_root_item, check_labels, check_old_ends, check_slots_readable,
-    check_uses, child_pointers, finish_crypt_root_checks, unjoined, what_it_is,
+    check_uses, child_pointers, finish_crypt_root_checks, most_free_runs, too_many_free_runs,
+    unjoined, what_it_is,
 };
-use super::fsck_windows::WindowPlan;
+use super::fsck_windows::{LEAVES_ONLINE, WindowPlan};
 use super::node::{Body, Expect, HeldNode};
 use super::sort;
 use super::store::{
@@ -108,10 +109,30 @@ struct WindowState {
     extents: Vec<(u64, u64, ExtentItem)>,
     /// Items of a later version.
     later: Vec<(u64, u64)>,
+    closing: Option<Box<Closing>>,
+}
+
+/// The end of a window: all that was read is compared, in steps, as each of them keeps
+/// a lock.
+struct Closing {
+    extents: Vec<(u64, u64, ExtentItem)>,
+    own: Vec<(u64, u64)>,
+    /// Blocks in use, whoever uses them.
+    held: Vec<(u64, u64)>,
+    free: Vec<(u64, u64)>,
+    most_free: usize,
+    /// The next block group, and the next extent, to be looked at.
+    group: usize,
+    extent: usize,
+    space_done: bool,
+    meta_ext: BTreeSet<u64>,
 }
 
 /// Extent items that one step reads: they are only copied and compared.
 const ITEMS_PER_STEP: usize = 2048;
+
+/// Extents that one step compares with nodes in memory.
+const EXTENTS_PER_STEP: usize = 16384;
 
 impl WindowState {
     fn new(wi: usize) -> Self {
@@ -128,6 +149,7 @@ impl WindowState {
             items: Items::First,
             extents: Vec::new(),
             later: Vec::new(),
+            closing: None,
         }
     }
 }
@@ -305,8 +327,11 @@ fn advance<D: BlockDevice>(
             if done_win && !matches!(ctx.ws.items, Items::None) {
                 read_extents(s, cursor.pin_id, &mut ctx, &mut cursor.report)?;
                 cursor.phase = Phase::Running(ctx);
+            } else if done_win
+                && !close_window(s, cursor.pin_id, &mut ctx, &mut cursor.report, remaining)?
+            {
+                cursor.phase = Phase::Running(ctx);
             } else if done_win {
-                finish_window(s, cursor.pin_id, &mut ctx, &mut cursor.report)?;
                 let next_wi = ctx.ws.wi + 1;
                 if next_wi < ctx.wins.len() {
                     ctx.ws = WindowState::new(next_wi);
@@ -464,7 +489,13 @@ fn pinned_plan<D: BlockDevice>(
 ) -> Result<WindowPlan> {
     let root = but_no_mem(s.pinned_root_ptr(pin_id, EXTENT_TREE))?
         .map(|root| Store::<D>::root_expect_pub(EXTENT_TREE, root));
-    WindowPlan::new(opts, s.group_size(), s.pinned_alloc_end(pin_id)?, root)
+    WindowPlan::new(
+        opts,
+        s.group_size(),
+        s.pinned_alloc_end(pin_id)?,
+        root,
+        LEAVES_ONLINE,
+    )
 }
 
 #[inline(never)]
@@ -1154,27 +1185,52 @@ fn read_extents<D: BlockDevice>(
     Ok(())
 }
 
+/// Device blocks of the bitmaps of one group, at most, as nodes of a budget.
+const GROUP_NODES: usize = 8;
+
+/// The next step of the end of a window. `true`: there is nothing left to do.
 #[inline(never)]
-fn finish_window<D: BlockDevice>(
+fn close_window<D: BlockDevice>(
     s: &Store<D>,
     pin_id: u64,
     ctx: &mut CheckCtx,
     r: &mut Report,
-) -> Result<()> {
+    remaining: &mut usize,
+) -> Result<bool> {
     let Some(&w) = ctx.wins.get(ctx.ws.wi) else {
-        return Ok(());
+        return Ok(true);
     };
+    let Some(mut c) = ctx.ws.closing.take() else {
+        ctx.ws.closing = Some(begin_closing(ctx, &w, r)?);
+        return Ok(false);
+    };
+    let done = if c.group < ctx.groups.len() {
+        read_group_maps(s, pin_id, ctx, &w, &mut c, r, remaining)?;
+        false
+    } else if !c.space_done {
+        compare_space(s, pin_id, ctx, &w, &mut c, r)?;
+        c.space_done = true;
+        false
+    } else if c.extent < c.extents.len() {
+        compare_meta_extents(s, pin_id, ctx, &mut c, r, remaining)?;
+        false
+    } else {
+        compare_nodes(ctx, &w, &c, r);
+        true
+    };
+    ctx.ws.closing = Some(c);
+    Ok(done)
+}
+
+/// What the items and nodes of the window say is in use.
+#[inline(never)]
+fn begin_closing(ctx: &mut CheckCtx, w: &Window, r: &mut Report) -> Result<Box<Closing>> {
     let g = ctx.group_blocks;
     let data_end = ctx.data_end;
     let gid = |x: u64| x / g;
     let in_region = |a: u64, l: u64| {
         a >= FIRST_DATA_BLOCK && l > 0 && a.checked_add(l).is_some_and(|e| e <= data_end)
     };
-    let skip_gap = |c: u64, spaces: &[(u64, u64)]| -> u64 {
-        let next = spaces.get(spaces.partition_point(|&(_, end)| end <= c));
-        next.map_or(c, |&(from, _)| c.max(from))
-    };
-
     let mut extents = core::mem::take(&mut ctx.ws.extents);
     let later = core::mem::take(&mut ctx.ws.later);
     r.extents += extents.len() as u64;
@@ -1202,7 +1258,6 @@ fn finish_window<D: BlockDevice>(
         ok
     });
 
-    let mut free: Vec<(u64, u64)> = Vec::new();
     // (These can be too large to be allocated without fail.)
     let mut held: Vec<(u64, u64)> =
         try_vec_with_capacity(extents.len() + later.len() + ctx.bitmaps.len() + own.len())?;
@@ -1214,8 +1269,42 @@ fn finish_window<D: BlockDevice>(
             .chain(ctx.bitmaps.iter().copied().filter(|b| w.holds(b.0)))
             .chain(own.iter().map(|&(b, _)| (b, 1))),
     );
+    let here = |k: &Key| w.holds(k.objectid);
+    let groups = ctx.groups.iter().filter(|(k, _)| here(k)).count();
+    super::fallible::try_box(Closing {
+        most_free: most_free_runs(held.len(), groups),
+        extents,
+        own,
+        held,
+        free: Vec::new(),
+        group: 0,
+        extent: 0,
+        space_done: false,
+        meta_ext: BTreeSet::new(),
+    })
+}
 
-    for (k, v) in ctx.groups.iter().filter(|(k, _)| w.holds(k.objectid)) {
+/// The bitmaps of the next groups of the window: what they show as free.
+#[inline(never)]
+fn read_group_maps<D: BlockDevice>(
+    s: &Store<D>,
+    pin_id: u64,
+    ctx: &mut CheckCtx,
+    w: &Window,
+    c: &mut Closing,
+    r: &mut Report,
+    remaining: &mut usize,
+) -> Result<()> {
+    let gid = |x: u64| x / ctx.group_blocks;
+    let (held, free, most) = (&c.held, &mut c.free, c.most_free);
+    while *remaining > 0
+        && let Some((k, v)) = ctx.groups.get(c.group)
+    {
+        c.group += 1;
+        if !w.holds(k.objectid) {
+            continue;
+        }
+        *remaining = remaining.saturating_sub(GROUP_NODES);
         let b = match s.pinned_group_on_disk(pin_id, k, v) {
             Ok(b) => b,
             Err(NxfsError::NoMem) => return Err(NxfsError::NoMem),
@@ -1236,14 +1325,19 @@ fn finish_window<D: BlockDevice>(
             while at < end {
                 let (from, to) = taken.first_overlap(at, end).unwrap_or((end, end));
                 if at < from {
-                    try_push(&mut free, (at, from - at))?;
+                    try_push(free, (at, from - at))?;
                 }
                 at = to;
             }
             taken.blocks()
         } else {
-            while let Some((from, to)) = b.free_run(at, end, u64::MAX) {
-                try_push(&mut free, (from, to - from))?;
+            while free.len() <= most
+                && let Some((from, to)) = b.free_run(at, end, u64::MAX)
+            {
+                try_push(free, (from, to - from))?;
+                if free.len() > most {
+                    r.bad(too_many_free_runs(b.start));
+                }
                 at = to;
             }
             s.pinned_counted(pin_id, &b)?
@@ -1256,7 +1350,31 @@ fn finish_window<D: BlockDevice>(
             ));
         }
     }
+    Ok(())
+}
+
+/// Extents, the volume's own nodes, bitmaps and free runs fill the space exactly, and
+/// each is in the right kind of space.
+#[inline(never)]
+fn compare_space<D: BlockDevice>(
+    s: &Store<D>,
+    pin_id: u64,
+    ctx: &mut CheckCtx,
+    w: &Window,
+    c: &mut Closing,
+    r: &mut Report,
+) -> Result<()> {
+    let skip_gap = |c: u64, spaces: &[(u64, u64)]| -> u64 {
+        let next = spaces.get(spaces.partition_point(|&(_, end)| end <= c));
+        next.map_or(c, |&(from, _)| c.max(from))
+    };
+    let (mut held, mut free) = (core::mem::take(&mut c.held), core::mem::take(&mut c.free));
+    let (own, extents) = (&c.own, &c.extents);
     r.free_runs += free.len() as u64;
+    if free.len() > c.most_free {
+        ctx.cur = ctx.cur.max(w.end.min(ctx.space_end));
+        (held, free) = (Vec::new(), Vec::new());
+    }
 
     let mut all: Vec<(u64, u64, bool)> = try_vec_with_capacity(held.len() + free.len())?;
     all.extend(held.iter().map(|&(a, l)| (a, l, true)));
@@ -1288,7 +1406,7 @@ fn finish_window<D: BlockDevice>(
             ));
         }
     }
-    for &(a, l, e) in &extents {
+    for &(a, l, e) in extents {
         let (kind, typed) = s.pinned_zone_kind(pin_id, a)?;
         let meta = e.flags & EXT_META != 0;
         let ok = match (meta, kind) {
@@ -1307,8 +1425,26 @@ fn finish_window<D: BlockDevice>(
         }
     }
 
-    let mut meta_ext: BTreeSet<u64> = BTreeSet::new();
-    for &(a, l, e) in &extents {
+    Ok(())
+}
+
+/// The next extent items of nodes against the nodes that were found.
+#[inline(never)]
+fn compare_meta_extents<D: BlockDevice>(
+    s: &Store<D>,
+    pin_id: u64,
+    ctx: &CheckCtx,
+    c: &mut Closing,
+    r: &mut Report,
+    remaining: &mut usize,
+) -> Result<()> {
+    let meta_ext = &mut c.meta_ext;
+    let from = c.extent;
+    for &(a, l, e) in c.extents.iter().skip(from).take(EXTENTS_PER_STEP) {
+        if *remaining == 0 {
+            break;
+        }
+        c.extent += 1;
         if e.flags & EXT_META != 0 {
             match (l, e.backref) {
                 (1, BackRef::Meta { owner, level }) => {
@@ -1325,6 +1461,7 @@ fn finish_window<D: BlockDevice>(
                         {
                             let root = (sm.root.block == a).then_some(&sm.root);
                             let at = (a, level, e.generation);
+                            *remaining -= 1;
                             if let Err(err) = s.pinned_check_closed(pin_id, owner, at, e.crc, root)
                             {
                                 if err == NxfsError::NoMem {
@@ -1383,6 +1520,13 @@ fn finish_window<D: BlockDevice>(
             }
         }
     }
+    Ok(())
+}
+
+/// Nodes without an extent item.
+#[inline(never)]
+fn compare_nodes(ctx: &CheckCtx, w: &Window, c: &Closing, r: &mut Report) {
+    let meta_ext = &c.meta_ext;
     for (&id, sm) in &ctx.root_subvols {
         if ctx.locked_encrypted.contains(&id)
             && sm.flags & super::fs::SUBVOL_DELETING == 0
@@ -1402,7 +1546,6 @@ fn finish_window<D: BlockDevice>(
             ));
         }
     }
-    Ok(())
 }
 
 fn finish_check(ctx: &CheckCtx, r: &mut Report) {

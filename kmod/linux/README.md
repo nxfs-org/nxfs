@@ -147,6 +147,8 @@ A report of KASAN makes the test fail.
   while the volume is in use. The volume stays mounted, and the snapshot cannot be
   deleted, until the command ends. The calls (`ioctl`) are described in
   [`shim/nxfs_ioctl.h`](shim/nxfs_ioctl.h) and require `CAP_SYS_ADMIN`.
+- `nxfs fsck --online DIR` as root: a check of the metadata of the last commit while the
+  volume is in use. Names and the contents of files are not checked. Nothing is written.
 - `FIEMAP` (`filefrag`): the place of a file on the device, with the marks for
   compressed, shared, preallocated and inline data. "Shared" includes data that a
   snapshot could still refer to.
@@ -193,7 +195,7 @@ A report of KASAN makes the test fail.
 | Pools (several devices) | mount: `EOPNOTSUPP` |
 | Encrypted subvolumes | mount: `ENOKEY` |
 | `rw` for a read-only snapshot | mount: `EROFS` (`mount` then mounts it read-only) |
-| `receive` and `fsck --online` on a mounted volume | `nxfs` reports an error; `receive` and `fsck` work on the unmounted volume |
+| `receive` on a mounted volume | `nxfs` reports an error; it works on the unmounted volume |
 | `rw` on a volume whose newest commit is unusable, or that is read-only | mount: `EROFS` |
 | `fallocate` (`COLLAPSE_RANGE`, `INSERT_RANGE`, `UNSHARE_RANGE`, `NO_HIDE_STALE`, `PUNCH_HOLE` without `KEEP_SIZE`, `PUNCH_HOLE` with `ZERO_RANGE`) | `EOPNOTSUPP` |
 | `nex.*` attributes | readable; writing returns `EPERM` |

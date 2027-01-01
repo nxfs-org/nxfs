@@ -945,3 +945,103 @@ fn compress_is_an_option_of_volumes_with_lz4() {
     assert_eq!(m.umount(), 0);
     assert_fsck(m.disk());
 }
+
+fn begin_check(m: &Mount) -> Result<*mut NxfsKCheck, i32> {
+    let mut check = ptr::null_mut();
+    match unsafe { nxfs_k_check_begin(m.fs, &mut check) } {
+        0 => Ok(check),
+        rc => {
+            assert!(check.is_null());
+            Err(rc)
+        }
+    }
+}
+
+/// `meanwhile` runs between the steps. The report, and what comes after it.
+fn run_check(m: &mut Mount, room: usize, mut meanwhile: impl FnMut(&mut Mount)) -> (String, i32) {
+    let check = begin_check(m).unwrap();
+    let (mut buf, mut out) = (alloc::vec![0; room], Vec::new());
+    let end = loop {
+        let mut len = room;
+        match unsafe { nxfs_k_check_read(m.fs, check, buf.as_mut_ptr(), &mut len) } {
+            0 if len == 0 => break 0,
+            0 => out.extend_from_slice(&buf[..len]),
+            rc if rc == -EAGAIN => meanwhile(m),
+            rc => break rc,
+        }
+    };
+    // The end stays the end.
+    let mut len = room;
+    let again = unsafe { nxfs_k_check_read(m.fs, check, buf.as_mut_ptr(), &mut len) };
+    assert_eq!((again, len), (end, 0));
+    unsafe { nxfs_k_check_end(m.fs, check) };
+    (String::from_utf8(out).unwrap(), end)
+}
+
+/// It sees the commit with which it began, whatever is written meanwhile, and there is
+/// one at a time.
+#[test]
+fn a_volume_is_checked_while_it_is_in_use() {
+    reset_write_hook();
+    let mut m = Mount::new(formatted_disk(16_384), 0);
+    for i in 0..600 {
+        let ino = m.create(alloc::format!("file{i}").as_bytes());
+        assert_eq!(m.write(ino, 0, &[i as u8; 5000]), 0);
+    }
+    assert_eq!(m.commit(), 0);
+    let mut n = 0;
+    for room in [7, 65_536] {
+        let mut steps = 0;
+        let (text, end) = run_check(&mut m, room, |m| {
+            steps += 1;
+            n += 1;
+            assert_eq!(begin_check(m), Err(-EBUSY));
+            let ino = m.create(alloc::format!("while{n}").as_bytes());
+            assert_eq!(m.write(ino, 0, &[1; 9000]), 0);
+            assert_eq!(m.commit(), 0);
+        });
+        assert!(steps > 3, "{steps} steps");
+        assert_eq!(end, 0, "{text}");
+        assert!(text.contains("nxfs fsck: 0 corruption"), "{text}");
+    }
+    // One that ends early makes room for the next one, and so does an unmount.
+    let check = begin_check(&m).unwrap();
+    unsafe { nxfs_k_check_end(m.fs, check) };
+    let check = begin_check(&m).unwrap();
+    let ro = rw_opts(NXFS_K_MNT_RDONLY, m.tick(), 0);
+    assert_eq!(unsafe { nxfs_k_remount(m.fs, &ro) }, 0);
+    let (mut buf, mut len) = ([0; 100], 100);
+    let rc = loop {
+        match unsafe { nxfs_k_check_read(m.fs, check, buf.as_mut_ptr(), &mut len) } {
+            rc if rc == -EAGAIN => len = 100,
+            rc => break rc,
+        }
+    };
+    // (Read-only from here on: nothing is missing for a check, or it says so.)
+    assert!(rc == -ECANCELED || rc == 0 && len > 0, "{rc}");
+    unsafe { nxfs_k_check_end(m.fs, check) };
+    let (text, end) = run_check(&mut m, 4096, |_| {});
+    assert_eq!(end, 0, "{text}");
+    assert_eq!(m.umount(), 0);
+    assert_fsck(m.disk());
+}
+
+/// The report names the damage, and the error after it says that there is some.
+#[test]
+fn a_check_of_a_mounted_volume_finds_damage() {
+    reset_write_hook();
+    let mut m = Mount::new(formatted_disk(4096), 0);
+    // The copies of the label and of the commits at the end.
+    let end = m.nblocks;
+    for b in end - 32..end {
+        let mut disk = m.img.disk.lock().unwrap();
+        disk.write_block(b, &[0x5a; PAGE]).unwrap();
+    }
+    let (text, end) = run_check(&mut m, 50, |_| {});
+    assert_eq!(end, linux_errno(NxfsError::Corrupted), "{text}");
+    assert!(
+        text.contains("CORRUPT: ") && text.contains("label"),
+        "{text}"
+    );
+    m.umount();
+}

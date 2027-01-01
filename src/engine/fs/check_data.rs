@@ -7,6 +7,12 @@ use crate::format::items::check_item;
 use crate::format::items::window::{Checksums, Tags};
 use crate::format::node::Tree;
 
+/// Checksum items in memory at a time.
+#[cfg(not(test))]
+const SUMS_AT_ONCE: usize = 4096;
+#[cfg(test)]
+const SUMS_AT_ONCE: usize = 3;
+
 impl<D: BlockDevice> Volume<D> {
     /// Volume-wide data pass: data extent
     /// refcounts against the mapping items of all subvolumes,
@@ -261,11 +267,19 @@ impl<D: BlockDevice> Volume<D> {
             }
             // Checksum items of this part: well formed, and only for allocated
             // data (mapped blocks, or those that an extent keeps).
-            let sums = match self.store.has_csum_tree()? {
-                true => self.store.range(CSUM_TREE, w.lo, w.hi, usize::MAX)?,
-                false => Vec::new(),
-            };
-            for (k, v) in sums {
+            // (A few at a time: those of a full window can take a GiB.)
+            let mut from = self.store.has_csum_tree()?.then_some(w.lo);
+            let mut sums = Vec::new().into_iter();
+            loop {
+                let Some((k, v)) = sums.next() else {
+                    let Some(lo) = from.take() else { break };
+                    let some = self.store.range(CSUM_TREE, lo, w.hi, SUMS_AT_ONCE)?;
+                    if some.len() == SUMS_AT_ONCE {
+                        from = some.last().and_then(|(k, _)| k.next());
+                    }
+                    sums = some.into_iter();
+                    continue;
+                };
                 if let Err(why @ FormatError::Unsupported { .. }) =
                     check_item(&vol, Tree::Plain(CSUM_TREE), k, &v)
                 {

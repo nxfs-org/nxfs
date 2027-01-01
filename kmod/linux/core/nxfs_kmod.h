@@ -38,6 +38,7 @@ extern "C" {
 
 struct nxfs_k;
 struct nxfs_k_send;
+struct nxfs_k_check;
 
 struct nxfs_k_attr {
 	nxfs_u64_t ino;
@@ -211,6 +212,21 @@ int nxfs_k_send_begin(struct nxfs_k *fs, nxfs_u64_t id, nxfs_u64_t parent,
 int nxfs_k_send_read(struct nxfs_k *fs, struct nxfs_k_send *send,
 		     unsigned char *out, nxfs_size_t *len);
 void nxfs_k_send_end(struct nxfs_k *fs, struct nxfs_k_send *send);
+/*
+ * A check of the metadata of the last commit, while the volume is in use.
+ * -EBUSY: there is another one already.
+ */
+int nxfs_k_check_begin(struct nxfs_k *fs, struct nxfs_k_check **out);
+/*
+ * The next bytes of the report: up to *@len, which receives how many. -EAGAIN:
+ * the check goes on, call again. After the last bytes: 0 and none if all is in
+ * order, -EUCLEAN with findings, -ENOMEM if memory was short. Without a report:
+ * -ENOSPC if writes needed the space that the check had kept, -ECANCELED if the
+ * volume has changed so that the check could not go on.
+ */
+int nxfs_k_check_read(struct nxfs_k *fs, struct nxfs_k_check *check,
+		      unsigned char *out, nxfs_size_t *len);
+void nxfs_k_check_end(struct nxfs_k *fs, struct nxfs_k_check *check);
 int nxfs_k_statfs(struct nxfs_k *fs, struct nxfs_k_statfs *out);
 /* The 16 bytes by which users and other programs know the volume. */
 int nxfs_k_public_uuid(struct nxfs_k *fs, unsigned char *out);

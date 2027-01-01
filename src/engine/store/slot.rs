@@ -696,6 +696,30 @@ impl<D: BlockDevice> Store<D> {
         false
     }
 
+    /// Whether the newest commit is that of a clean unmount and is in only one of the
+    /// two rings, although the other place can be read. This is damage: such a commit
+    /// is reported only when both are on the disk (FORMAT 8, step 9). Always `false` for
+    /// a pool: there a commit counts when enough members have it (POOLS 4).
+    #[inline(never)]
+    pub(crate) fn slot_copy_lost(&self) -> bool {
+        if self.dev.pool().is_some() || self.committed.flags & SLOT_CLEAN == 0 {
+            return false;
+        }
+        let generation = self.committed.generation;
+        let Ok(mut buf) = try_boxed_zero_block() else {
+            return false;
+        };
+        let place = generation % RING_SLOTS;
+        let mut there = [None; 2];
+        for (ring, there) in there.iter_mut().enumerate() {
+            *there = self.read_ring(ring, place, &mut buf).ok().map(|()| {
+                SlotRef::parse(&buf, &self.label.volume_uuid, place)
+                    .is_ok_and(|s| s.generation() == generation)
+            });
+        }
+        matches!(there, [Some(a), Some(b)] if a != b)
+    }
+
     /// A copy of `block` is on a pool member that is missing or being rebuilt.
     pub(crate) fn copies_missing(&self, block: u64) -> bool {
         self.dev.copies_missing(block)

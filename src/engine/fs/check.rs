@@ -217,6 +217,13 @@ impl<D: BlockDevice> Volume<D> {
             r.bad(format!(
                 "commit slot of generation {newest}: its two copies are valid but differ"
             ));
+        } else if r.fallback_from.is_none()
+            && self.store.first_ring_lost().is_none()
+            && self.store.slot_copy_lost()
+        {
+            r.bad_apart(format!(
+                "commit slot of generation {newest}: one of its two copies is lost (the next mount that may write makes it again)"
+            ));
         }
     }
 

@@ -1496,7 +1496,7 @@ struct ZoneSnapshot {
 
 #[cfg(test)]
 pub(crate) struct TxnSnapshot {
-    txn: Txn,
+    txn: Box<Txn>,
     chunks: Vec<ChunkItem>,
     zones: ZoneSnapshot,
 }

@@ -65,6 +65,11 @@ struct nxfs_ioc_send {
 	__u32 reserved;
 };
 
+struct nxfs_ioc_check {
+	__u32 flags;		/* 0 */
+	__u32 reserved;
+};
+
 /*
  * What was written before the call is in the snapshot, also from a mapping.
  * EIO: data of some file was lost since the last call. This is said once; the
@@ -82,5 +87,15 @@ struct nxfs_ioc_send {
  * closed. A read that fails ends the stream: the kernel log says where.
  */
 #define NXFS_IOC_SEND		_IOW(0xe9, 4, struct nxfs_ioc_send)
+
+/*
+ * Returns a descriptor from which the report of a check of the metadata is
+ * read, as text. The reads do the work, while the volume is in use. Behind the
+ * report: the end if all is in order, EUCLEAN if there are findings, ENOMEM if
+ * memory was short. ENOSPC: writes needed the space that the check had kept.
+ * ECANCELED: the volume has changed so that the check could not go on. The call
+ * gives EBUSY if there is another check already.
+ */
+#define NXFS_IOC_CHECK		_IOW(0xe9, 5, struct nxfs_ioc_check)
 
 #endif /* NXFS_IOCTL_H */

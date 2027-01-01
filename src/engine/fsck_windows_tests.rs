@@ -10,7 +10,9 @@ use alloc::vec::Vec;
 use super::format::{BLOCK, EXTENT_TREE, Key};
 use super::fs::Volume;
 use super::fs_tests::vol;
-use super::fsck::{CheckOptions, DEFAULT_WINDOW_BLOCKS, Report, Window, check_with, windows};
+use super::fsck::{
+    CheckOptions, DEFAULT_WINDOW_BLOCKS, Report, TEST_NO_MORE_RUNS, Window, check_with, windows,
+};
 use super::fsck_windows::TEST_LEAVES;
 use super::review4_tests::Sparse;
 use super::tests::{HKEY, UUID};
@@ -127,4 +129,40 @@ fn a_damaged_inner_node_of_the_extent_tree_is_found() {
             r.problems
         );
     }
+}
+
+/// Between two free runs is a block in use, so a good volume is always below the limit.
+/// A bitmap with a right checksum and far more of them is one finding, not a list that
+/// fills the memory.
+#[test]
+fn a_bitmap_with_too_many_free_runs_is_one_finding() {
+    let mut v = many_extents();
+    TEST_NO_MORE_RUNS.set(true);
+    for leaves in [None, Some(1)] {
+        TEST_LEAVES.set(leaves);
+        let (a, b) = (v.check(), online(&mut v, 3));
+        assert!(a.ok() && b.ok(), "{:#?} {:#?}", a.problems, b.problems);
+        assert_eq!(a.free_runs, b.free_runs);
+    }
+    let mut v = vol(16_384, 1024);
+    let run = v.store.free_runs().unwrap();
+    let run = run.into_iter().max_by_key(|r| r.1).unwrap();
+    assert!(run.1 > 600, "{run:?}");
+    let every_other: Vec<_> = (run.0..run.0 + run.1).step_by(2).map(|b| (b, 1)).collect();
+    v.store.test_mark(&every_other, true).unwrap();
+    let many = |r: &Report| {
+        let of = |what: &str| r.problems.iter().filter(|p| p.contains(what)).count();
+        (of("far more free runs"), of("space map: "))
+    };
+    // As many as they are: each is a leak.
+    TEST_NO_MORE_RUNS.set(false);
+    let (a, b) = (v.check(), online(&mut v, 3));
+    assert_eq!((many(&a).0, many(&b).0), (0, 0));
+    assert!(many(&a).1 > 0 && many(&b).1 > 0);
+    // One finding: the space is not compared where it is.
+    TEST_NO_MORE_RUNS.set(true);
+    TEST_LEAVES.set(None);
+    let (a, b) = (v.check(), online(&mut v, 3));
+    assert_eq!((many(&a), many(&b)), ((1, 0), (1, 0)), "{:#?}", a.problems);
+    TEST_NO_MORE_RUNS.set(false);
 }

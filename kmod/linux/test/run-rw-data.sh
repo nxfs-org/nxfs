@@ -271,18 +271,31 @@ echo SHUTDOWN-OK' "$1/a.img"
 
 # The device is taken away under the mount: reads and changes fail, also of what is in
 # the cache, and nothing hangs. The kernel writes everything before, as this removal is
-# an orderly one. With the device back, a new mount has it.
+# an orderly one. With the device back, a new mount has it. A sent stream that is complete
+# in memory ends without an error, and a check does not take failed reads for damage.
 device_gone() { # CASEDIR
   "$nxfs" mkfs "$1/a.img" 32768 --force --lz4 > /dev/null
-  run_guest "$1" 'head -c 3000000 /dev/urandom > /tmp/r
+  GUEST_FILES="$(program_files)" run_guest "$1" 'use_program
+head -c 3000000 /dev/urandom > /tmp/r
 dev=$(basename $(readlink -f /sys/block/vda/device))
 for how in ro rw; do
   [ $how = ro ] || rw commit=60
-  [ $how = rw ] || { rw; cp /tmp/r $N/first; um; mount -t nxfs -o ro /dev/vda $N; }
+  [ $how = rw ] || { rw; head -c 80000 /tmp/r > $N/small; /nxfs snapshot --mount $N snap --read-only || fail snapshot; cp /tmp/r $N/first; um; mount -t nxfs -o ro /dev/vda $N; }
   [ $how = ro ] || { cp /tmp/r $N/new; mkdir $N/dir; }
   exec 3< $N/first
   head -c 5000 <&3 | cmp - /tmp/r -n 5000 || fail "$how: read before"
+  rm -f /tmp/ready /tmp/go /tmp/ended
+  ( /vm-rw-snap ends $N 257 80000 && : > /tmp/ended ) & ends=$!
+  while [ ! -e /tmp/ready ] && kill -0 $ends 2> /dev/null; do usleep 100000; done
+  [ -e /tmp/ready ] || fail "$how: no stream"
+  ( while /nxfs fsck --online $N > /tmp/report 2> /tmp/cerr; do :; done ) &
+  checks=$!; sleep 1
   echo $dev > /sys/bus/virtio/drivers/virtio_blk/unbind || fail unbind
+  wait $checks
+  grep -q "^CORRUPT" /tmp/report && { cat /tmp/report; fail "$how: failed reads were reported as damage"; }
+  grep -q "os error 5" /tmp/cerr || { cat /tmp/cerr; fail "$how: how the check ended"; }
+  : > /tmp/go; wait $ends
+  [ -e /tmp/ended ] || fail "$how: a stream or report that was complete did not end well"
   cat <&3 > /dev/null 2>&1 && fail "$how: an open file was read"
   exec 3<&-
   cat $N/first > /dev/null 2>&1 && fail "$how: a file was read"
@@ -449,7 +462,7 @@ list; um' "$1/a.img"
   # (Some of the files that were deleted last can be there: pending is fine.)
   fsck_clean "$1" "$1/a.img" ""
   same_through_fuse "$1" "$1/a.img"
-  detail=$(grep -a -o 'changed [0-9]* times\|found [0-9]*' "$1/vm.log" | paste -sd' ')
+  detail=$(grep -a -o 'changed [0-9]* times\|found [0-9]*' "$1/vm.log" | paste -sd' ' || true)
 }
 
 # chattr +i and +a: what they forbid, also after a new mount and in a snapshot.
@@ -484,7 +497,7 @@ through_fuse /dev/vdb rw check clear' "$1/a.img" "$1/b.img"
   run_guest "$1" 'rw; flags clear $N; um; rw subvol=snap; flags clear $N; um' "$1/a.img"
   [ "$(grep -c 'FLAGS-OK clear' "$1/vm.log" || true)" = 2 ] || reasons+=("clear is missing")
   fsck_clean "$1" "$1/a.img"
-  detail=$(grep -a -o 'FLAGS-OK.*' "$1/vm.log" | head -1)
+  detail="$(found "$1/vm.log" 'FLAGS-OK.*')"
 }
 
 # The option compress: new data only, given and taken back while mounted, and refused by a
@@ -532,7 +545,7 @@ echo new > $N/f
 /nxfs subvols --mount $N | grep -q "read-only .*by-name" || fail "nxfs subvols"
 /nxfs snapshot --mount $N by-name 2>&1 | grep -q "File exists" || fail "a second by-name"
 /nxfs delete-subvol --mount $N 256 2>&1 | grep -q "is currently mounted" || fail "delete 256"
-/nxfs fsck --online $N 2>&1 | grep -q "kernel module" || fail "nxfs fsck --online"
+/nxfs fsck --online $N > /tmp/report 2>&1 || { cat /tmp/report; fail "nxfs fsck --online"; }
 um; mount -t nxfs -o ro,subvol=by-name /dev/vda $N || fail "mount by-name"
 [ "$(cat $N/f)" = old ] || fail "by-name is not old"
 /nxfs snapshot --mount $N no 2>&1 | grep -q "Read-only" || fail "snapshot of a read-only mount"
@@ -553,7 +566,7 @@ um' "$1/a.img"
   want "$1" "SNAP-OK calls"; want "$1" "SNAP-OK load"; want "$1" "SPACE-OK"
   [ "$(grep -c 'SNAP-OK check' "$1/vm.log" || true)" = 12 ] || reasons+=("a check is missing")
   fsck_clean "$1" "$1/a.img"
-  detail=$(grep -a -o 'load: .*' "$1/vm.log" | head -1)
+  detail="$(found "$1/vm.log" 'load: .*')"
 }
 
 # With POSIX ACLs the VFS leaves the umask to the file system.
@@ -793,6 +806,42 @@ echo "SENT-OK $(stat -c %s /tmp/one) and $(stat -c %s /tmp/two) bytes, $(cat /tm
   detail="$(found "$1/vm.log" 'SENT-OK.*')"
 }
 
+# `nxfs fsck --online` while files are written: no false finding, one that is interrupted
+# leaves nothing behind, and damage is found.
+check_mounted() { # CASEDIR
+  local blocks=65536
+  "$nxfs" mkfs "$1/a.img" $blocks --force --lz4 > /dev/null
+  GUEST_FILES="$(program_files)" VM_TIMEOUT=300 run_guest "$1" 'use_program
+rw commit=1
+for i in $(seq 1 3000); do mkdir -p $N/d$((i % 70)); echo $i > $N/d$((i % 70))/f$i; done
+dd if=/dev/urandom of=$N/big bs=1M count=30 2> /dev/null
+/nxfs snapshot --mount $N one || fail snapshot
+( i=0; while [ ! -e /tmp/stop ]; do i=$((i + 1)); dd if=/dev/urandom of=$N/w$((i % 5)) bs=64k count=20 2> /dev/null; rm -rf $N/w$(((i + 2) % 5)) $N/d$((i % 70)); done; echo $i > /tmp/rounds ) &
+for i in $(seq 1 20); do
+  /nxfs fsck --online $N > /tmp/report 2>&1 || { cat /tmp/report; fail "check $i"; }
+  grep -q "^nxfs fsck: 0 corruption finding(s), 0 leak(s)" /tmp/report || { cat /tmp/report; fail "report $i"; }
+done
+for i in $(seq 1 20); do timeout -s KILL 0.0$((i % 10))1 /nxfs fsck --online $N > /dev/null 2>&1; done
+/nxfs fsck --online $N > /dev/null || fail "after others that were killed"
+touch /tmp/stop; wait; sync
+/nxfs fsck --online $N > /dev/null || fail "at rest"
+um; mount -t nxfs -o ro /dev/vda $N || fail ro
+/nxfs fsck --online $N > /dev/null || fail "read-only"; um
+echo "CHECKED-OK beside $(cat /tmp/rounds) rounds of writes"' "$1/a.img"
+  want "$1" "CHECKED-OK"
+  detail="$(found "$1/vm.log" 'CHECKED-OK.*')"
+  fsck_clean "$1" "$1/a.img"
+  # The copies of the label and of the commits, at the end.
+  dd if=/dev/urandom of="$1/a.img" bs=4096 seek=$((blocks - 32)) count=32 conv=notrunc 2> /dev/null
+  GUEST_FILES="$(program_files)" run_guest "$1" 'use_program
+mount -t nxfs -o ro /dev/vda $N || fail "mount with a damaged copy"
+/nxfs fsck --online $N > /tmp/report 2> /tmp/err && fail "the damage was not found"
+grep -q "^CORRUPT: labels" /tmp/report || { cat /tmp/report; fail "no word about the label"; }
+grep -q "problems found" /tmp/err || { cat /tmp/err; fail "no error"; }
+um; echo FOUND-OK' "$1/a.img"
+  want "$1" "FOUND-OK"
+}
+
 # A flag of a file says that only a later version knows what is in it (NAMESPACE 1).
 # Then no write may be accepted: nothing of it could ever reach the disk.
 later_flag() { # CASEDIR
@@ -860,6 +909,7 @@ run_case 38-snapshots snapshots
 run_case 39-snapshot-lost snapshot_lost
 run_case 40-send send_mounted
 run_case 41-compress compress_option
+run_case 42-check check_mounted
 if have_fsx; then # with mappings: run-rw-mmap.sh
   run_case 10-fsx fsx 1 "-W -l 400000 -o 60000"
   run_case 12-fsx-busy fsx 3 "-W -l 300000 -o 50000" busy

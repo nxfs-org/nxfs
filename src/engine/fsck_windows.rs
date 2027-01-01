@@ -20,7 +20,11 @@ use crate::error::{NxfsError, Result};
 use crate::storage::BlockDevice;
 
 /// Leaves of the extent tree in one window: about 300,000 extents.
-const LEAVES: u64 = 4096;
+pub(super) const LEAVES: u64 = 4096;
+
+/// The same for a check beside other work: what is compared at the end of a window
+/// keeps a lock.
+pub(super) const LEAVES_ONLINE: u64 = 1024;
 
 /// Blocks in one window, for the bitmaps of the data check (32 MiB each).
 const BLOCKS: u64 = 1 << 28;
@@ -30,7 +34,7 @@ const MAX_FIXED: u64 = 4096;
 
 #[cfg(test)]
 std::thread_local! {
-    /// Instead of `LEAVES`.
+    /// Instead of `LEAVES` and `LEAVES_ONLINE`.
     pub(super) static TEST_LEAVES: core::cell::Cell<Option<u64>> =
         const { core::cell::Cell::new(None) };
 }
@@ -57,11 +61,12 @@ impl WindowPlan {
         group: u64,
         end: u64,
         root: Option<Expect>,
+        leaves: u64,
     ) -> Result<Self> {
         let mut plan = Self {
             group: group.max(1),
             end: end.max(1),
-            leaves: LEAVES,
+            leaves,
             stack: Vec::new(),
             starts: Vec::new(),
             in_window: 0,
