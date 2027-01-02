@@ -42,7 +42,7 @@ NXFS is used through the `nxfs` command and a FUSE mount.
 - ARM support has been tested under emulation; testing on physical hardware is pending.
 - Physical power-loss testing covers a USB flash drive and an NVMe drive in a USB enclosure.
   Each was disconnected twelve times during writes without losing any confirmed data
-  ([`docs/TESTING.md`](docs/TESTING.md) 6). For drives connected directly by PCIe or SATA,
+  ([`docs/TESTING.md`](docs/TESTING.md) 7). For drives connected directly by PCIe or SATA,
   power loss has only been simulated, at every individual write.
 - The encryption has not been reviewed by an independent party.
 - Encrypted subvolumes do not support snapshots, clones or send.
@@ -51,8 +51,8 @@ NXFS is used through the `nxfs` command and a FUSE mount.
 - Reads run in parallel; modifications are serialised.
 - The Linux kernel module in `kmod/linux` is an experimental preview, intended for virtual
   machines only.
-  **Warning:** The kernel module in 1.0.0-alpha can crash the system under heavy load. Use
-  FUSE until the next version.
+  **Warning:** In 1.0.0-alpha, the kernel module can crash the system under heavy load. This is
+  corrected in 1.0.1-alpha; do not use the module of 1.0.0-alpha.
 
 ## Getting started
 
@@ -60,7 +60,7 @@ NXFS requires Linux, `fusermount3` and Rust. A volume can be stored in a regular
 no spare drive is needed.
 
 ```bash
-cargo install nxfs --version 1.0.0-alpha --locked --features fuse
+cargo install nxfs --version 1.0.1-alpha --locked --features fuse
 # or, in the source directory: cargo install --locked --path . --features fuse
 
 nxfs mkfs disk.img 262144                    # 1 GiB, in blocks of 4 KiB
@@ -321,7 +321,9 @@ Cargo features: `cli` (default: the `nxfs` command), `fuse` (adds `mount`),
 ## Performance
 
 Median of five rounds on an older laptop with an NVMe drive. The FUSE mount is the supported
-interface in this release; the kernel module is a preview.
+interface; the kernel module is a preview. Measured with 1.0.0-alpha: in 1.0.1-alpha, the kernel
+module creates files about a third more slowly, and overwrites and SQLite updates are about twice as
+fast ([`docs/SPEED.md`](docs/SPEED.md) 2).
 
 | | NXFS, FUSE | NTFS, FUSE (`ntfs-3g`) | NXFS, kernel | ext4 | Btrfs | ZFS |
 |---|---:|---:|---:|---:|---:|---:|
@@ -344,8 +346,8 @@ scripts/gates.sh quick                   # required for every change
 
 `scripts/gates.sh` runs the complete verification with memory and time limits: simulated
 power loss at every write, damaged images, randomised pool histories with failing members,
-randomised file operations compared against a regular directory, and pjdfstest. The
-`v1.0.0-alpha` release passed all 9,053 jobs ([`docs/TESTING.md`](docs/TESTING.md) 6).
+randomised file operations compared against a regular directory, and pjdfstest. Results for
+`v1.0.1-alpha`: [`docs/TESTING.md`](docs/TESTING.md) 6.
 
 ## Documentation
 
@@ -353,6 +355,7 @@ randomised file operations compared against a regular directory, and pjdfstest. 
 |---|---|
 | [`docs/GUIDE.md`](docs/GUIDE.md) | User guide |
 | [`docs/FEATURES.md`](docs/FEATURES.md) | Features, limitations and roadmap |
+| [`docs/CHANGES.md`](docs/CHANGES.md) | Changes in each version, known faults |
 | [`docs/UPGRADES.md`](docs/UPGRADES.md) | Upgrades and volume compatibility |
 | [`docs/SPEED.md`](docs/SPEED.md) | Benchmarks against seven other filesystems |
 | [`docs/PLATFORMS.md`](docs/PLATFORMS.md) | x86, ARM, bare metal and UEFI |

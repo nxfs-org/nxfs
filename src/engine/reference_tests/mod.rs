@@ -334,7 +334,7 @@ fn volumes_of_this_version_can_be_used() {
     }
 }
 
-/// Before a release: `NXFS_REFERENCE_DIR=tests/fixtures/v1.0.0-alpha cargo test
+/// Before a release: `NXFS_REFERENCE_DIR=tests/fixtures/vVERSION cargo test
 /// --release --lib write_reference_volumes -- --ignored`.
 #[test]
 #[ignore = "writes the files of a release"]

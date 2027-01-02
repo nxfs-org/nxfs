@@ -105,7 +105,29 @@ drive while copying is in progress. Then:
 (image, USB, SSD …), the commands used, the output of `nxfs mount` and `nxfs fsck`, and any related lines from
 `dmesg`. Do not send private files, or images that contain them.
 
-## 6. Results for `v1.0.0-alpha`
+## 6. Results for `v1.0.1-alpha`
+
+All tests were run on x86-64 with Linux 7.0 on 1 and 2 January 2027, before the version number and the documents were
+changed for the release. After that change, `gates.sh quick` passed with 2,185 jobs, and the module was built again and passed
+two of its suites. The kernel module was tested in virtual machines only.
+
+| Test | Result |
+|---|---|
+| `gates.sh full` | 9,615 jobs: 9,614 passed. One test exceeded the time limit of 60 minutes in one of its builds and passed when it was repeated with a longer limit |
+| Long tests with random operations and simulated power loss | 8 of 8 passed |
+| Kernel module | 11 suites with 292 cases, all passed: reading and writing (46), names and attributes (9), ranges of files (11), shared memory mappings (23), internal errors of the core (40), power loss (8), comparison with a model and full volumes (13), ACLs and attributes (9), damaged volumes (91), volumes that were not closed cleanly (42) |
+| Kernel module on a debugging kernel | the same 11 suites with KASAN, UBSAN, kmemleak and lockdep: all passed, without any report |
+| Kernel module, low memory | 10 of 10 passed |
+| Kernel module, soak test | mixed load with simulated power loss at random times, and a check after each: 280 cycles, no failure. This is a few hours, not a long-term test |
+| Kernel module, xfstests, generic group | 799 tests: 566 passed, 228 do not apply, 5 failed (372, 441, 500, 546, 563). The reasons are listed in [`../kmod/linux/TODO.md`](../kmod/linux/TODO.md) |
+| pjdfstest, run as root through FUSE | 8,789 assertions passed, none failed. 9 further assertions are marked by the suite itself as not expected to pass on Linux |
+| xfstests, generic group, run as root on a FUSE mount | 224 tests with the default options: 160 passed, 61 were skipped, 3 failed (424, 732, 798). With `-o writeback`: 161 passed, 61 skipped, 2 failed (424, 732). 424 was skipped before. It expects the attributes of `chattr` in `statx`, which Linux does not pass on for FUSE. The reasons for 732 and 798 are given in section 7 |
+| Block devices, run as root | loop devices, a read-only device, and a device that returns write errors (`dm-flakey`), all passed |
+
+*Not* repeated for this version: physical power loss and ARM under emulation (section 7). *Not* run: physical power loss of
+drives connected directly by PCIe or SATA, physical ARM hardware, NFS export over a network, and use over weeks or months.
+
+## 7. Results for `v1.0.0-alpha`
 
 All tests were run on x86-64 with Linux 7.0 in December 2026:
 

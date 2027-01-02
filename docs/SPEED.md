@@ -46,12 +46,27 @@ with its default record size of 128 KiB. Higher is better, except in the last ro
 | SQLite, updates per second | 15,825 | 37,203 | 34,442 | 20,302 | 23,166 | 20,200 | 34,779 |
 | `ls -lR` of 10,000 files, cold cache, ms (lower is better) | 352 | 218 | 207 | 240 | 234 | 278 | 442 |
 
+**Version 1.0.1-alpha.** A later comparison of the kernel module in both versions, in three rounds on the same laptop with
+the processor at a lower clock speed, gave the following medians. Its values cannot be compared with the table above.
+
+| NXFS kernel module, per second | 1.0.0-alpha | 1.0.1-alpha |
+|---|---:|---:|
+| Create empty files | 39,851 | 26,409 |
+| Rename | 37,934 | 30,674 |
+| Delete | 40,048 | 32,838 |
+| Files of 4 KiB, with `sync` and `fsync` of the directory | 13,570 | 9,834 |
+| Random 4 KiB overwrites, sixth pass | 20,281 | 42,469 |
+| SQLite, updates | 11,514 | 23,783 |
+
+To prevent an overflow of the kernel stack, calls that change names now run on a separate kernel thread in nearly all
+cases, which takes additional time.
+
 With a record size of 4 KiB, ZFS performs random overwrites much faster (79,601) but reads and writes large files
 more slowly (470 and 678 MiB/s).
 
 ## 3. Through FUSE, NVMe
 
-FUSE is the supported interface of `v1.0.0-alpha`. The comparison is with `ntfs-3g` 2022.10.3, also a FUSE filesystem,
+FUSE is the supported interface. The comparison is with `ntfs-3g` 2022.10.3, also a FUSE filesystem,
 using its option `big_writes`. Both were measured together in five separate rounds. Higher is better, except in the last
 row.
 

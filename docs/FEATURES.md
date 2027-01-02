@@ -1,6 +1,6 @@
 # Features and roadmap
 
-Status of `v1.0.0-alpha`. **Available** means implemented, tested, and usable through the `nxfs` command and
+Status of `v1.0.1-alpha`. **Available** means implemented, tested, and usable through the `nxfs` command and
 the FUSE mount on Linux. Section 5 describes the maturity of the release.
 
 ## 1. Available
@@ -110,5 +110,5 @@ NXFS is alpha software. It has been tested extensively ([`TESTING.md`](TESTING.m
 production use. **Keep a second copy of all data.**
 
 Not yet tested: physical power loss of drives connected directly by PCIe or SATA (a USB flash drive and an NVMe drive
-in a USB enclosure have been tested: [`TESTING.md`](TESTING.md) 6), NFS export over a network, long-term use, and the
+in a USB enclosure have been tested: [`TESTING.md`](TESTING.md) 7), NFS export over a network, long-term use, and the
 items listed in [`PLATFORMS.md`](PLATFORMS.md).

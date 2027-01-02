@@ -9,7 +9,7 @@ that must be met before the module can leave preview status.
 | Item | Reason | Completion criteria |
 |---|---|---|
 | Long-term tests | The suites run for minutes. Races and leaks can take days to appear. `test/run-rw-soak.sh` runs for any time; no run of several days has been made. | Several days of mixed load with interspersed power loss; each volume passes `nxfs fsck` and matches the record of written data. |
-| Debugging kernels | All write suites pass on a kernel with lockdep, `DEBUG_VM`, slab debugging and `failslab`. With KASAN, which checks the C part and the Rust core, all suites pass without a report. KMSAN, UBSAN and kmemleak have not been used. | All suites run on such kernels without reports. |
+| Debugging kernels | All write suites pass on a kernel with lockdep, `DEBUG_VM`, slab debugging and `failslab`. With KASAN, which checks the C part and the Rust core, all suites pass without a report; UBSAN, kmemleak and lockdep were enabled in the same kernel. KMSAN has not been used. | All suites run on such kernels without reports. |
 | xfstests | The generic group runs in a virtual machine: of 799 tests, 566 pass, 5 fail and 228 do not apply (see below). The setup is `test/run-xfstests.sh`. | It runs with every change. |
 | Physical devices | All tests use a virtual disk. | Power loss and disconnection tests with a USB drive, an SSD and a hard disk. |
 | Review by a VFS expert | No review so far has been carried out by a kernel developer. | All findings are resolved. |

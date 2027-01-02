@@ -10,7 +10,7 @@ This guide covers NXFS on Linux. All commands that operate on image files have b
 Requirements: Rust ([rustup.rs](https://rustup.rs)) and `fusermount3` (package `fuse3`).
 
 ```bash
-cargo install nxfs --version 1.0.0-alpha --locked --features fuse
+cargo install nxfs --version 1.0.1-alpha --locked --features fuse
 # or, in the source directory: cargo install --locked --path . --features fuse
 nxfs version
 ```

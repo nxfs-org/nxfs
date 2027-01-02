@@ -28,7 +28,7 @@ There are two categories:
 Features in the second category change the structure of the whole volume. They will remain rare and always optional.
 Performance improvements, better repair and bug fixes do not require a feature and apply to every volume.
 
-(`v1.0.0-alpha` has no optional features to enable yet; its `nxfs upgrade` supports only `--drop-unused`.)
+(There are no optional features to enable yet; `nxfs upgrade` supports only `--drop-unused`.)
 
 ## 3. Using a newer volume with an older version
 
